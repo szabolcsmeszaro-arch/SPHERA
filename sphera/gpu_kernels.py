@@ -1,0 +1,1646 @@
+"""GPU acceleration (CuPy + FP64 CUDA C++ RawKernels) for opacity, spherical RT, and VEF Jacobian.
+
+Automatically initializes CuPy with bundled CUDA 12.x toolkit DLLs (if present) and
+provides transparent fallback detection via ``gpu_available()`` so CPU-only machines
+continue to run identically.
+"""
+
+from dataclasses import dataclass
+import gc
+import glob
+import math
+import os
+import site
+from typing import Dict, List, Optional, Tuple
+import warnings
+import numpy as np
+
+from .atomic_opacity import AtomicOpacityTable
+from .constants import C2_CM_K, C_LIGHT, EV_TO_CM1, EV_TO_ERG, H_PLANCK, K_BOLTZ, PI, RYD_EV, SIGMA_SB, SIGMA_THOMSON
+from .cpu_kernels import LayerGridIndexCache, pack_layer_params, pack_single_layer_into
+from .eos_chemistry import EOSState, EOSSolver
+from .exomol_opacity import MolecularOpacityTable
+from .modern_physics_data import N_CONT_CHANNELS, get_continuum_grid_table
+from .radiative_transfer import _build_spherical_rays, compute_trapezoidal_weights_cm
+
+# ---------------------------------------------------------------------------
+# CuPy / CUDA runtime discovery (supports pip nvidia-*-cu12 bundled DLLs)
+# ---------------------------------------------------------------------------
+_CUDA_INIT_DONE = False
+_HAS_GPU = False
+_GPU_INFO = "CPU only"
+_cp = None
+_DLL_HANDLES = []
+
+
+def _init_cuda() -> bool:
+    global _CUDA_INIT_DONE, _HAS_GPU, _GPU_INFO, _cp
+    if _CUDA_INIT_DONE:
+        return _HAS_GPU
+    _CUDA_INIT_DONE = True
+
+    try:
+        cache_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".cupy_cache"))
+        os.makedirs(cache_dir, exist_ok=True)
+        os.environ.setdefault("CUPY_CACHE_DIR", cache_dir)
+
+        for sp in site.getsitepackages():
+            nvrtc_dir = os.path.join(sp, "nvidia", "cuda_nvrtc")
+            if os.path.isdir(nvrtc_dir) and not os.environ.get("CUDA_PATH"):
+                os.environ["CUDA_PATH"] = nvrtc_dir
+            for bd in glob.glob(os.path.join(sp, "nvidia", "*", "bin")):
+                if os.path.isdir(bd):
+                    try:
+                        _DLL_HANDLES.append(os.add_dll_directory(bd))
+                    except OSError:
+                        pass
+                    path_cur = os.environ.get("PATH", "")
+                    if bd not in path_cur:
+                        os.environ["PATH"] = bd + os.pathsep + path_cur
+
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="CUDA path could not be detected.*")
+            import cupy as cp  # type: ignore
+
+        n_dev = cp.cuda.runtime.getDeviceCount()
+        if n_dev <= 0:
+            return False
+
+        dev = cp.cuda.Device(0)
+        props = cp.cuda.runtime.getDeviceProperties(0)
+        name = props["name"].decode("utf-8", errors="replace")
+        cc = f"{props['major']}.{props['minor']}"
+        vram_gb = dev.mem_info[1] / 1.0e9
+        _cp = cp
+        _HAS_GPU = True
+        _GPU_INFO = f"{name} ({vram_gb:.1f} GB VRAM, sm_{props['major']}{props['minor']}, CC {cc})"
+        return True
+    except Exception as exc:
+        _HAS_GPU = False
+        _GPU_INFO = f"CPU fallback ({type(exc).__name__}: {exc})"
+        return False
+
+
+def gpu_available() -> bool:
+    """Return True if a usable CUDA GPU and CuPy/NVRTC toolchain are available."""
+    return _init_cuda()
+
+
+def get_gpu_info() -> str:
+    """Return human-readable GPU device summary or fallback reason."""
+    _init_cuda()
+    return _GPU_INFO
+
+
+# ---------------------------------------------------------------------------
+# CUDA C++ RawKernel Sources (all radiative transfer & continuum in FP64)
+# ---------------------------------------------------------------------------
+_CONT_DEVICE_HELPERS = r"""
+#define PI_D 3.14159265358979323846
+#define C_LIGHT_D 2.99792458e10
+#define H_PLANCK_D 6.62607015e-27
+#define K_BOLTZ_D 1.380649e-16
+#define C2_CM_K_D (H_PLANCK_D * C_LIGHT_D / K_BOLTZ_D)
+#define EV_TO_ERG_D 1.602176634e-12
+#define EV_TO_CM1_D 8065.5439373492105
+#define RYD_EV_D 13.605693122994
+#define RYD_ERG_D (RYD_EV_D * EV_TO_ERG_D)
+#define RYD_CM1_D (RYD_EV_D * EV_TO_CM1_D)
+#define SIGMA_THOMSON_D 6.6524587321e-25
+#define A0_BOHR_D 5.29177210903e-9
+#define E_CH_D 4.80320471257e-10
+#define FOUR_PI_OVER_3_D 4.1887902047863905
+#define E_2RYD_CONST_D ((H_PLANCK_D * C_LIGHT_D) / (2.0 * RYD_ERG_D))
+#define L_CONT_STRIDE 48
+#define ATOM_IDX_STRIDE 7
+#define N_CONT_CH 29
+
+__device__ __forceinline__ double hummer_mihalas_w_dev(
+    double T, double n_eff, double n_h1, double n_he1, double n_e
+) {
+    if (n_eff <= 0.5) return 1.0;
+    double n2 = n_eff * n_eff;
+    double r_level = sqrt(2.5 * n2 * n2 + 0.5 * n2) * A0_BOHR_D;
+    double d_h = r_level + 1.7320508075688772 * A0_BOHR_D;
+    double d_he = r_level + 1.02 * A0_BOHR_D;
+    double neutral_term = n_h1 * (d_h * d_h * d_h) + n_he1 * (d_he * d_he * d_he);
+    double K = 1.0;
+    if (n_eff > 3.0) {
+        double r = n_eff / (n_eff + 1.0);
+        K = (16.0 / 3.0) * (r * r) * ((n_eff + 7.0 / 6.0) / (n2 + n_eff + 0.5));
+    }
+    double chi = RYD_ERG_D / n2;
+    double e2_sqk = (E_CH_D * E_CH_D) / (chi * sqrt(K));
+    double charged_term = 16.0 * (e2_sqk * e2_sqk * e2_sqk) * n_e;
+    double arg = FOUR_PI_OVER_3_D * (neutral_term + charged_term);
+    if (arg >= 300.0) return 0.0;
+    return exp(-arg);
+}
+
+__device__ __forceinline__ void eval_continuum_analytic(
+    double wl_nm,
+    const double* __restrict__ pl,
+    double* __restrict__ out_kap,
+    double* __restrict__ out_sig
+) {
+    double T = pl[0];
+    double P_e = pl[1];
+    double n_e = pl[2];
+    double n_h1 = pl[3];
+    double n_he1 = pl[6];
+    double n_h2 = pl[7];
+
+    double wl_um = wl_nm * 1.0e-3;
+    double wl_cm = wl_nm * 1.0e-7;
+    double kap = 0.0;
+
+    // 1) H- free-free (John 1988)
+    if (n_h1 > 0.0 && P_e > 0.0) {
+        double lam_ff = (wl_um > 0.3645) ? wl_um : ((wl_um > 0.1823) ? wl_um : 0.1823);
+        double l2 = lam_ff * lam_ff;
+        double il2 = 1.0 / l2;
+        double il4 = il2 * il2;
+        double il6 = il4 * il2;
+        double il8 = il4 * il4;
+        const double* c = (wl_um > 0.3645) ? (pl + 8) : (pl + 14);
+        double kff = c[0] * l2 + c[1] + c[2] * il2 + c[3] * il4 + c[4] * il6 + c[5] * il8;
+        if (kff > 0.0) kap += kff;
+    }
+
+    double theta = 5040.0 / ((T > 500.0) ? T : 500.0);
+
+    // 2) H2- free-free
+    if (n_h2 > 0.0 && P_e > 0.0) {
+        double lam_c = (wl_um < 0.25) ? 0.25 : ((wl_um > 40.0) ? 40.0 : wl_um);
+        double lam2 = lam_c * lam_c;
+        double k2ff = (4.8e-29 * theta + 1.1e-28 * theta * sqrt(theta)) * lam2 / (1.0 + 0.02 * lam2);
+        if (k2ff > 0.0) kap += n_h2 * P_e * k2ff;
+    }
+
+    // 3) He- free-free
+    if (n_he1 > 0.0 && P_e > 0.0) {
+        double lam_c = (wl_um > 0.2) ? wl_um : 0.2;
+        double khe = 2.0e-29 * (lam_c * lam_c) * pow(theta, 1.15) * (1.0 + 0.15 * theta);
+        kap += n_he1 * P_e * khe;
+    }
+
+    // 4) Hummer & Mihalas (1988) redward dissolved H I bound-free tail at Balmer & Paschen jumps
+    if (n_h1 > 0.0 && wl_nm < 1050.0) {
+        double e_ev = (H_PLANCK_D * (C_LIGHT_D / ((wl_cm > 1.0e-7) ? wl_cm : 1.0e-7))) / EV_TO_ERG_D;
+        double chi3 = RYD_EV_D / 9.0;
+        if (e_ev < chi3 || (wl_nm < 420.0 && e_ev < RYD_EV_D * 0.25)) {
+            double kT_ev = (K_BOLTZ_D * ((T > 100.0) ? T : 100.0)) / EV_TO_ERG_D;
+            double arg_s = e_ev / kT_ev;
+            if (arg_s > 500.0) arg_s = 500.0;
+            double stim = 1.0 - exp(-arg_s);
+
+            double chi2 = RYD_EV_D * 0.25;
+            double w2 = pl[20];
+            double pref2 = pl[22];
+            if (wl_nm < 420.0 && e_ev < chi2 && w2 > 0.0 && pref2 > 0.0) {
+                double d2 = 0.25 - e_ev / RYD_EV_D;
+                double n_eff = 1.0 / sqrt((d2 > 1.0e-12) ? d2 : 1.0e-12);
+                if (n_eff > 2.5) {
+                    double wu = hummer_mihalas_w_dev(T, n_eff, n_h1, n_he1, n_e);
+                    double frac = 1.0 - wu / w2;
+                    if (frac > 0.0) {
+                        double t_arg = (4.5 - n_eff) * 3.0;
+                        if (t_arg > 50.0) t_arg = 50.0;
+                        else if (t_arg < -50.0) t_arg = -50.0;
+                        double taper = 1.0 / (1.0 + exp(t_arg));
+                        double rat = chi2 / e_ev;
+                        kap += pref2 * 110.846 * (rat * rat * rat) * frac * taper * stim;
+                    }
+                }
+            }
+
+            double w3 = pl[21];
+            double pref3 = pl[23];
+            if (e_ev < chi3 && w3 > 0.0 && pref3 > 0.0) {
+                double d3 = (1.0 / 9.0) - e_ev / RYD_EV_D;
+                double n_eff = 1.0 / sqrt((d3 > 1.0e-12) ? d3 : 1.0e-12);
+                if (n_eff > 3.5) {
+                    double wu = hummer_mihalas_w_dev(T, n_eff, n_h1, n_he1, n_e);
+                    double frac = 1.0 - wu / w3;
+                    if (frac > 0.0) {
+                        double t_arg = (5.5 - n_eff) * 3.0;
+                        if (t_arg > 50.0) t_arg = 50.0;
+                        else if (t_arg < -50.0) t_arg = -50.0;
+                        double taper = 1.0 / (1.0 + exp(t_arg));
+                        double rat = chi3 / e_ev;
+                        kap += pref3 * 387.474 * (rat * rat * rat) * frac * taper * stim;
+                    }
+                }
+            }
+        }
+    }
+
+    // 5) Colgan+ (2016) H I / He I Rayleigh + Dalgarno & Williams (1962) H2 + Thomson scattering
+    double wl_r = (wl_nm > 130.0) ? wl_nm : 130.0;
+    double lam_A = wl_r * 10.0;
+    double il2 = 1.0 / (lam_A * lam_A);
+    double il4 = il2 * il2;
+    double il6 = il4 * il2;
+    double il8 = il4 * il4;
+
+    double e2 = E_2RYD_CONST_D / (wl_r * 1.0e-7);
+    double e2_2 = e2 * e2;
+    double e4 = e2_2 * e2_2;
+    double e6 = e4 * e2_2;
+    double e8 = e4 * e4;
+
+    double sig_h1 = SIGMA_THOMSON_D * (20.24 * e4 + 239.2 * e6 + 2256.0 * e8);
+    double sig_he = SIGMA_THOMSON_D * (1.913 * e4 + 4.52 * e6 + 7.90 * e8);
+    double sig_h2 = 8.14e-13 * il4 + 1.28e-6 * il6 + 1.61 * il8;
+    double sig = n_h1 * sig_h1 + n_h2 * sig_h2 + n_he1 * sig_he + n_e * SIGMA_THOMSON_D;
+
+    *out_kap = kap;
+    *out_sig = sig;
+}
+"""
+
+_GPU_OPACITY_ALL_LAYERS_SRC = _CONT_DEVICE_HELPERS + r"""
+extern "C" __global__ void opacity_all_layers_kernel(
+    int Nd,
+    int Nlam_sub,
+    int Nlam_full,
+    int stride,
+    const double* __restrict__ wl_full_nm,
+    const double* __restrict__ p_layer,     // (Nd, L_CONT_STRIDE)
+    const int*    __restrict__ atom_idx,    // (Nd, ATOM_IDX_STRIDE)
+    const float*  __restrict__ cont_table,  // (nTc, N_CONT_CH, Nlam_full)
+    const double* __restrict__ cont_w,      // (Nd, N_CONT_CH)
+    const int*    __restrict__ cont_act,    // (Nd, N_CONT_CH)
+    int           has_atom,
+    const float*  __restrict__ atom_ln_k,   // (nTa, nPa, Nlam_full)
+    int nPa,
+    int Nmol,
+    const float*  __restrict__ mol_flat,    // packed (nPm * nTm * Nlam_full)
+    const long long* __restrict__ mol_off,  // (Nmol,)
+    const int*    __restrict__ mol_nT,      // (Nmol,)
+    const int*    __restrict__ mol_idx,     // (Nd, Nmol, 4): ip0, ip1, it0, it1
+    const double* __restrict__ mol_w,       // (Nd, Nmol, 3): wp, wt, n_mol
+    double*       __restrict__ out_kappa,   // (Nd, Nlam_sub)
+    double*       __restrict__ out_sigma    // (Nd, Nlam_sub)
+) {
+    int l_sub = blockIdx.x * blockDim.x + threadIdx.x;
+    int k = blockIdx.y;
+    if (l_sub >= Nlam_sub || k >= Nd) return;
+    int l_full = l_sub * stride;
+
+    const double* pl = p_layer + (size_t)k * L_CONT_STRIDE;
+    double wl_nm = wl_full_nm[l_full];
+
+    double kap, sig;
+    eval_continuum_analytic(wl_nm, pl, &kap, &sig);
+
+    // 29-channel pre-tabulated continuum opacity (active channels only)
+    const int* ai_row = atom_idx + (size_t)k * ATOM_IDX_STRIDE;
+    int cT0 = ai_row[4];
+    int cT1 = ai_row[5];
+    int c_nact = ai_row[6];
+    double cwT = pl[42];
+    double cw0 = 1.0 - cwT;
+    const double* cw_row = cont_w + (size_t)k * N_CONT_CH;
+    const int* ca_row = cont_act + (size_t)k * N_CONT_CH;
+    for (int jj = 0; jj < c_nact; ++jj) {
+        int c = ca_row[jj];
+        size_t p0 = ((size_t)cT0 * N_CONT_CH + c) * Nlam_full + l_full;
+        size_t p1 = ((size_t)cT1 * N_CONT_CH + c) * Nlam_full + l_full;
+        double cv = cw0 * (double)cont_table[p0] + cwT * (double)cont_table[p1];
+        if (cv > 0.0) kap += cw_row[c] * cv;
+    }
+
+    // Atomic + H-line opacity bilinear interpolation in (T, log10 P_gas)
+    if (has_atom) {
+        int iT0 = ai_row[0];
+        int iT1 = ai_row[1];
+        int iP0 = ai_row[2];
+        int iP1 = ai_row[3];
+        double wT = pl[40];
+        double wP = pl[41];
+        size_t s00 = ((size_t)iT0 * nPa + iP0) * Nlam_full + l_full;
+        size_t s10 = ((size_t)iT1 * nPa + iP0) * Nlam_full + l_full;
+        size_t s01 = ((size_t)iT0 * nPa + iP1) * Nlam_full + l_full;
+        size_t s11 = ((size_t)iT1 * nPa + iP1) * Nlam_full + l_full;
+        double lnk = (1.0 - wT) * (1.0 - wP) * (double)atom_ln_k[s00]
+                   + wT * (1.0 - wP) * (double)atom_ln_k[s10]
+                   + (1.0 - wT) * wP * (double)atom_ln_k[s01]
+                   + wT * wP * (double)atom_ln_k[s11];
+        kap += exp(lnk);
+    }
+
+    // Molecular opacities bilinear interpolation in (log10 P_gas, T)
+    for (int m = 0; m < Nmol; ++m) {
+        int wm_off = (k * Nmol + m) * 3;
+        double n_m = mol_w[wm_off + 2];
+        if (n_m <= 1.0e-20) continue;
+        double wp = mol_w[wm_off + 0];
+        double wt = mol_w[wm_off + 1];
+        int im_off = (k * Nmol + m) * 4;
+        int ip0 = mol_idx[im_off + 0];
+        int ip1 = mol_idx[im_off + 1];
+        int it0 = mol_idx[im_off + 2];
+        int it1 = mol_idx[im_off + 3];
+        int nTm = mol_nT[m];
+        long long base = mol_off[m];
+        const float* tbl = mol_flat + base;
+        double lns;
+        if (ip0 == ip1) {
+            size_t r0 = ((size_t)ip0 * nTm + it0) * Nlam_full + l_full;
+            size_t r1 = ((size_t)ip0 * nTm + it1) * Nlam_full + l_full;
+            lns = (1.0 - wt) * (double)tbl[r0] + wt * (double)tbl[r1];
+        } else {
+            size_t r00 = ((size_t)ip0 * nTm + it0) * Nlam_full + l_full;
+            size_t r01 = ((size_t)ip0 * nTm + it1) * Nlam_full + l_full;
+            size_t r10 = ((size_t)ip1 * nTm + it0) * Nlam_full + l_full;
+            size_t r11 = ((size_t)ip1 * nTm + it1) * Nlam_full + l_full;
+            lns = (1.0 - wp) * ((1.0 - wt) * (double)tbl[r00] + wt * (double)tbl[r01])
+                + wp * ((1.0 - wt) * (double)tbl[r10] + wt * (double)tbl[r11]);
+        }
+        if (lns > 0.0) lns = 0.0;
+        kap += n_m * exp(lns);
+    }
+
+    size_t out_i = (size_t)k * Nlam_sub + l_sub;
+    out_kappa[out_i] = kap;
+    out_sigma[out_i] = sig;
+}
+"""
+
+_GPU_ROSSELAND_SINGLE_SRC = _CONT_DEVICE_HELPERS + r"""
+extern "C" __global__ void rosseland_single_layer_kernel(
+    int Nlam_sub,
+    int Nlam_full,
+    int stride,
+    const double* __restrict__ wl_full_nm,
+    const double* __restrict__ w_sub_cm,
+    const double* __restrict__ p_layer,
+    const int*    __restrict__ atom_idx,
+    const float*  __restrict__ cont_table,
+    const double* __restrict__ cont_w,
+    const int*    __restrict__ cont_act,
+    int           has_atom,
+    const float*  __restrict__ atom_ln_k,
+    int nPa,
+    int Nmol,
+    const float*  __restrict__ mol_flat,
+    const long long* __restrict__ mol_off,
+    const int*    __restrict__ mol_nT,
+    const int*    __restrict__ mol_idx,
+    const double* __restrict__ mol_w,
+    int           use_precomp_dbdt,
+    const double* __restrict__ dBdT_precomp,
+    double*       __restrict__ out_num_den
+) {
+    __shared__ double s_num[256];
+    __shared__ double s_den[256];
+    int tid = threadIdx.x;
+    int l_sub = blockIdx.x * blockDim.x + tid;
+
+    double num_i = 0.0;
+    double den_i = 0.0;
+
+    if (l_sub < Nlam_sub) {
+        int l_full = l_sub * stride;
+        double wl_nm = wl_full_nm[l_full];
+        double kap, sig;
+        eval_continuum_analytic(wl_nm, p_layer, &kap, &sig);
+
+        int cT0 = atom_idx[4], cT1 = atom_idx[5], c_nact = atom_idx[6];
+        double cwT = p_layer[42];
+        double cw0 = 1.0 - cwT;
+        for (int jj = 0; jj < c_nact; ++jj) {
+            int c = cont_act[jj];
+            size_t p0 = ((size_t)cT0 * N_CONT_CH + c) * Nlam_full + l_full;
+            size_t p1 = ((size_t)cT1 * N_CONT_CH + c) * Nlam_full + l_full;
+            double cv = cw0 * (double)cont_table[p0] + cwT * (double)cont_table[p1];
+            if (cv > 0.0) kap += cont_w[c] * cv;
+        }
+
+        if (has_atom) {
+            int iT0 = atom_idx[0], iT1 = atom_idx[1], iP0 = atom_idx[2], iP1 = atom_idx[3];
+            double wT = p_layer[40], wP = p_layer[41];
+            size_t s00 = ((size_t)iT0 * nPa + iP0) * Nlam_full + l_full;
+            size_t s10 = ((size_t)iT1 * nPa + iP0) * Nlam_full + l_full;
+            size_t s01 = ((size_t)iT0 * nPa + iP1) * Nlam_full + l_full;
+            size_t s11 = ((size_t)iT1 * nPa + iP1) * Nlam_full + l_full;
+            double lnk = (1.0 - wT) * (1.0 - wP) * (double)atom_ln_k[s00]
+                       + wT * (1.0 - wP) * (double)atom_ln_k[s10]
+                       + (1.0 - wT) * wP * (double)atom_ln_k[s01]
+                       + wT * wP * (double)atom_ln_k[s11];
+            kap += exp(lnk);
+        }
+
+        for (int m = 0; m < Nmol; ++m) {
+            double n_m = mol_w[m * 3 + 2];
+            if (n_m <= 1.0e-20) continue;
+            double wp = mol_w[m * 3 + 0];
+            double wt = mol_w[m * 3 + 1];
+            int ip0 = mol_idx[m * 4 + 0], ip1 = mol_idx[m * 4 + 1];
+            int it0 = mol_idx[m * 4 + 2], it1 = mol_idx[m * 4 + 3];
+            int nTm = mol_nT[m];
+            const float* tbl = mol_flat + mol_off[m];
+            double lns;
+            if (ip0 == ip1) {
+                size_t r0 = ((size_t)ip0 * nTm + it0) * Nlam_full + l_full;
+                size_t r1 = ((size_t)ip0 * nTm + it1) * Nlam_full + l_full;
+                lns = (1.0 - wt) * (double)tbl[r0] + wt * (double)tbl[r1];
+            } else {
+                size_t r00 = ((size_t)ip0 * nTm + it0) * Nlam_full + l_full;
+                size_t r01 = ((size_t)ip0 * nTm + it1) * Nlam_full + l_full;
+                size_t r10 = ((size_t)ip1 * nTm + it0) * Nlam_full + l_full;
+                size_t r11 = ((size_t)ip1 * nTm + it1) * Nlam_full + l_full;
+                lns = (1.0 - wp) * ((1.0 - wt) * (double)tbl[r00] + wt * (double)tbl[r01])
+                    + wp * ((1.0 - wt) * (double)tbl[r10] + wt * (double)tbl[r11]);
+            }
+            if (lns > 0.0) lns = 0.0;
+            kap += n_m * exp(lns);
+        }
+
+        double dBdT;
+        if (use_precomp_dbdt) {
+            dBdT = dBdT_precomp[l_sub];
+        } else {
+            double T = p_layer[0];
+            if (T < 100.0) T = 100.0;
+            double wl_cm = wl_nm * 1.0e-7;
+            double x = C2_CM_K_D / (wl_cm * T);
+            dBdT = 0.0;
+            if (x <= 500.0) {
+                double ex = exp(x);
+                double ex_m1 = (x > 1.0e-5) ? (ex - 1.0) : (x + 0.5 * x * x);
+                double wl5 = wl_cm * wl_cm * wl_cm * wl_cm * wl_cm;
+                double B = (2.0 * H_PLANCK_D * C_LIGHT_D * C_LIGHT_D / wl5) / ex_m1;
+                double fac = (x > 1.0e-5) ? (x * ex / ex_m1) : (1.0 + 0.5 * x);
+                dBdT = B * fac / T;
+            }
+        }
+
+        double chi = kap + sig;
+        if (chi < 1.0e-35) chi = 1.0e-35;
+        double w = w_sub_cm[l_sub];
+        num_i = (dBdT / chi) * w;
+        den_i = dBdT * w;
+    }
+
+    s_num[tid] = num_i;
+    s_den[tid] = den_i;
+    __syncthreads();
+
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            s_num[tid] += s_num[tid + s];
+            s_den[tid] += s_den[tid + s];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        atomicAdd(&out_num_den[0], s_num[0]);
+        atomicAdd(&out_num_den[1], s_den[0]);
+    }
+}
+"""
+
+_GPU_PLANCK_AND_ROSS_ALL_SRC = r"""
+#define C_LIGHT_D 2.99792458e10
+#define H_PLANCK_D 6.62607015e-27
+#define K_BOLTZ_D 1.380649e-16
+#define C2_CM_K_D (H_PLANCK_D * C_LIGHT_D / K_BOLTZ_D)
+
+extern "C" __global__ void planck_all_layers_kernel(
+    int Nd,
+    int Nlam_sub,
+    const double* __restrict__ wl_sub_nm,
+    const double* __restrict__ T_arr,
+    double* __restrict__ out_B,
+    double* __restrict__ out_dBdT
+) {
+    int l_sub = blockIdx.x * blockDim.x + threadIdx.x;
+    int k = blockIdx.y;
+    if (l_sub >= Nlam_sub || k >= Nd) return;
+
+    double T = T_arr[k];
+    if (T < 100.0) T = 100.0;
+    double wl_cm = wl_sub_nm[l_sub] * 1.0e-7;
+    double x = C2_CM_K_D / (wl_cm * T);
+    double B = 0.0;
+    double dBdT = 0.0;
+    if (x <= 500.0) {
+        double ex = exp(x);
+        double ex_m1 = (x > 1.0e-5) ? (ex - 1.0) : (x + 0.5 * x * x);
+        double wl5 = wl_cm * wl_cm * wl_cm * wl_cm * wl_cm;
+        B = (2.0 * H_PLANCK_D * C_LIGHT_D * C_LIGHT_D / wl5) / ex_m1;
+        double fac = (x > 1.0e-5) ? (x * ex / ex_m1) : (1.0 + 0.5 * x);
+        dBdT = B * fac / T;
+    }
+    size_t idx = (size_t)k * Nlam_sub + l_sub;
+    out_B[idx] = B;
+    out_dBdT[idx] = dBdT;
+}
+
+extern "C" __global__ void rosseland_all_layers_kernel(
+    int Nd,
+    int Nlam_sub,
+    const double* __restrict__ kappa,
+    const double* __restrict__ sigma,
+    const double* __restrict__ rho,
+    const double* __restrict__ dBdT,
+    const double* __restrict__ w_sub_cm,
+    double* __restrict__ out_chi_ross
+) {
+    __shared__ double s_num[256];
+    __shared__ double s_den[256];
+    int k = blockIdx.x;
+    int tid = threadIdx.x;
+    if (k >= Nd) return;
+
+    double num = 0.0;
+    double den = 0.0;
+    size_t row = (size_t)k * Nlam_sub;
+    for (int l = tid; l < Nlam_sub; l += 256) {
+        double chi = kappa[row + l] + sigma[row + l];
+        if (chi < 1.0e-35) chi = 1.0e-35;
+        double db = dBdT[row + l];
+        double w = w_sub_cm[l];
+        num += (db / chi) * w;
+        den += db * w;
+    }
+
+    s_num[tid] = num;
+    s_den[tid] = den;
+    __syncthreads();
+
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            s_num[tid] += s_num[tid + s];
+            s_den[tid] += s_den[tid + s];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        double n_v = (s_num[0] > 1.0e-300) ? s_num[0] : 1.0e-300;
+        double r_k = (rho[k] > 1.0e-30) ? rho[k] : 1.0e-30;
+        out_chi_ross[k] = (s_den[0] / n_v) / r_k;
+    }
+}
+"""
+
+_GPU_SPHERICAL_FEAUTRIER_TMPL = r"""
+#define MAX_ND __MAX_ND__
+
+extern "C" __global__ void spherical_feautrier_kernel(
+    int Nd,
+    int Nlam,
+    int Nray,
+    const double* __restrict__ r,
+    const int*    __restrict__ k_max_ray,
+    const unsigned char* __restrict__ is_core_ray,
+    const double* __restrict__ dz_grid,         // (Nray, Nd-1)
+    const double* __restrict__ mu_grid,         // (Nd, Nray)
+    const double* __restrict__ mu_weights_J,    // (Nd, Nray)
+    const double* __restrict__ mu_weights_K,    // (Nd, Nray)
+    const double* __restrict__ mu_weights_H_mid,// (Nd-1, Nray)
+    const double* __restrict__ kappa,           // (Nd, Nlam)
+    const double* __restrict__ sigma,           // (Nd, Nlam)
+    const double* __restrict__ B_lam,           // (Nd, Nlam)
+    const double* __restrict__ dBdT_lam,        // (Nd, Nlam)
+    double dT_dr_bot,
+    double*       __restrict__ J_out,           // (Nd, Nlam)
+    double*       __restrict__ K_out,           // (Nd, Nlam)
+    double*       __restrict__ H_mid_out,       // (Nd-1, Nlam)
+    double*       __restrict__ H_surf_out,      // (Nlam,)
+    double*       __restrict__ H_layer_out      // (Nd, Nlam)
+) {
+    int lam_i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (lam_i >= Nlam) return;
+
+    double chi[MAX_ND];
+    double eps[MAX_ND];
+    double B_col[MAX_ND];
+    double max_scat = 0.0;
+
+    for (int k = 0; k < Nd; ++k) {
+        size_t idx = (size_t)k * Nlam + lam_i;
+        double kk = kappa[idx];
+        double ss = sigma[idx];
+        double cc = kk + ss;
+        if (cc < 1.0e-35) cc = 1.0e-35;
+        chi[k] = cc;
+        double ep = kk / cc;
+        eps[k] = ep;
+        if (1.0 - ep > max_scat) max_scat = 1.0 - ep;
+        B_col[k] = B_lam[idx];
+    }
+
+    double dtau_rad_bot = 0.5 * (chi[Nd - 2] + chi[Nd - 1]) * (r[Nd - 2] - r[Nd - 1]);
+    if (dtau_rad_bot < 1.0e-8) dtau_rad_bot = 1.0e-8;
+    double dB_dtau_bot = (B_col[Nd - 1] - B_col[Nd - 2]) / dtau_rad_bot;
+    if (dB_dtau_bot < 0.0) {
+        dB_dtau_bot = dBdT_lam[(size_t)(Nd - 1) * Nlam + lam_i] * dT_dr_bot / chi[Nd - 1];
+    }
+
+    double J_cur[MAX_ND];
+    double J_fs[MAX_ND];
+    double K_cur[MAX_ND];
+    double H_mid[MAX_ND];
+    double lam_diag[MAX_ND];
+    double inv_b[MAX_ND];
+    double d[MAX_ND];
+    double dtau[MAX_ND];
+
+    for (int k = 0; k < Nd; ++k) J_cur[k] = B_col[k];
+    double H_surf = 0.0;
+
+    int n_scat_iter = (max_scat > 1.0e-3) ? 10 : 1;
+
+    for (int sc_it = 0; sc_it < n_scat_iter; ++sc_it) {
+        for (int k = 0; k < Nd; ++k) {
+            J_fs[k] = 0.0;
+            K_cur[k] = 0.0;
+            lam_diag[k] = 0.0;
+        }
+        for (int k = 0; k < Nd - 1; ++k) H_mid[k] = 0.0;
+        H_surf = 0.0;
+
+        for (int j = 0; j < Nray; ++j) {
+            int Kmax = k_max_ray[j];
+            if (Kmax < 1) continue;
+
+            const double* dz_row = dz_grid + (size_t)j * (Nd - 1);
+            for (int k = 0; k < Kmax; ++k) {
+                double dt = 0.5 * (chi[k] + chi[k + 1]) * dz_row[k];
+                if (dt < 1.0e-7) dt = 1.0e-7;
+                dtau[k] = dt;
+            }
+
+            double dt0 = dtau[0];
+            double b0 = 1.0 + dt0 + 0.5 * dt0 * dt0;
+            inv_b[0] = 1.0 / b0;
+            double s0 = eps[0] * B_col[0] + (1.0 - eps[0]) * J_cur[0];
+            d[0] = 0.5 * dt0 * dt0 * s0;
+            double c_prev = -1.0;
+
+            for (int k = 1; k < Kmax; ++k) {
+                double dtm = dtau[k - 1];
+                double dtp = dtau[k];
+                double dtavg = 0.5 * (dtm + dtp);
+                double am = -1.0 / dtm;
+                double cp = -1.0 / dtp;
+                double bk = dtavg - am - cp;
+                double sk = eps[k] * B_col[k] + (1.0 - eps[k]) * J_cur[k];
+                if (sc_it == 0 && n_scat_iter > 1) {
+                    lam_diag[k] += mu_weights_J[(size_t)k * Nray + j] * (dtavg / bk);
+                }
+                double w = am * inv_b[k - 1];
+                inv_b[k] = 1.0 / (bk - w * c_prev);
+                d[k] = dtavg * sk - w * d[k - 1];
+                c_prev = cp;
+            }
+
+            double dtL = dtau[Kmax - 1];
+            double bL;
+            double dL;
+            double sL = eps[Kmax] * B_col[Kmax] + (1.0 - eps[Kmax]) * J_cur[Kmax];
+            if (is_core_ray[j] == 1) {
+                double mu_bot = mu_grid[(size_t)Kmax * Nray + j];
+                double I_plus_bot = B_col[Kmax] + mu_bot * dB_dtau_bot;
+                bL = 1.0 + dtL + 0.5 * dtL * dtL;
+                dL = 0.5 * dtL * dtL * sL + dtL * I_plus_bot;
+            } else {
+                bL = 1.0 + 0.5 * dtL * dtL;
+                dL = 0.5 * dtL * dtL * sL;
+            }
+            double wL = (-1.0) * inv_b[Kmax - 1];
+            double inv_bL = 1.0 / (bL - wL * c_prev);
+            d[Kmax] = (dL - wL * d[Kmax - 1]) * inv_bL;
+
+            if (sc_it == 0 && n_scat_iter > 1) {
+                lam_diag[0] += mu_weights_J[j] / (1.0 + 2.0 / dt0 + 2.0 / (dt0 * dt0));
+                lam_diag[Kmax] += mu_weights_J[(size_t)Kmax * Nray + j] / (1.0 + 2.0 / (dtL * dtL));
+            }
+
+            for (int i = Kmax - 1; i >= 1; --i) {
+                double ci = -1.0 / dtau[i];
+                d[i] = (d[i] - ci * d[i + 1]) * inv_b[i];
+            }
+            d[0] = (d[0] + d[1]) * inv_b[0];
+
+            H_surf += mu_grid[j] * mu_weights_J[j] * d[0];
+            for (int k = 0; k <= Kmax; ++k) {
+                size_t mk = (size_t)k * Nray + j;
+                J_fs[k] += mu_weights_J[mk] * d[k];
+                K_cur[k] += mu_weights_K[mk] * d[k];
+            }
+            for (int k = 0; k < Kmax; ++k) {
+                double h_ray_mid = (d[k + 1] - d[k]) / dtau[k];
+                H_mid[k] += mu_weights_H_mid[(size_t)k * Nray + j] * h_ray_mid;
+            }
+        }
+
+        if (n_scat_iter == 1) {
+            for (int k = 0; k < Nd; ++k) J_cur[k] = J_fs[k];
+            break;
+        }
+
+        double max_rel = 0.0;
+        for (int k = 0; k < Nd; ++k) {
+            double dJ = J_fs[k] - J_cur[k];
+            double ld = (lam_diag[k] < 0.99) ? lam_diag[k] : 0.99;
+            double denom = 1.0 - (1.0 - eps[k]) * ld;
+            if (denom < 1.0e-3) denom = 1.0e-3;
+            double J_new_k = J_cur[k] + dJ / denom;
+            if (J_new_k < 0.0) J_new_k = 0.5 * J_fs[k];
+            double an = fabs(J_new_k);
+            if (an < 1.0e-300) an = 1.0e-300;
+            double rel = fabs(J_new_k - J_cur[k]) / an;
+            if (rel > max_rel) max_rel = rel;
+            J_cur[k] = J_new_k;
+        }
+        if (max_rel < 1.0e-5 && sc_it >= 1) break;
+    }
+
+    H_layer_out[lam_i] = H_surf;
+    for (int k = 1; k < Nd - 1; ++k) {
+        H_layer_out[(size_t)k * Nlam + lam_i] = 0.5 * (H_mid[k - 1] + H_mid[k]);
+    }
+    H_layer_out[(size_t)(Nd - 1) * Nlam + lam_i] = H_mid[Nd - 2];
+
+    for (int k = 0; k < Nd; ++k) {
+        size_t idx = (size_t)k * Nlam + lam_i;
+        J_out[idx] = J_cur[k];
+        K_out[idx] = K_cur[k];
+    }
+    for (int k = 0; k < Nd - 1; ++k) {
+        H_mid_out[(size_t)k * Nlam + lam_i] = H_mid[k];
+    }
+    H_surf_out[lam_i] = H_surf;
+}
+
+extern "C" __global__ void rt_moments_reduce_kernel(
+    int Nd,
+    int Nlam,
+    const double* __restrict__ kappa,
+    const double* __restrict__ sigma,
+    const double* __restrict__ B_lam,
+    const double* __restrict__ J_lam,
+    const double* __restrict__ K_lam,
+    const double* __restrict__ H_mid_lam,
+    const double* __restrict__ H_layer_lam,
+    const double* __restrict__ H_surf_lam,
+    const double* __restrict__ w_sub_cm,
+    double four_pi,
+    double four_pi_over_c,
+    double* __restrict__ out_6xNd
+) {
+    // One block (256 threads) per layer k -> reduces all 6 bolometric integrals in a single VRAM pass
+    __shared__ double sh[6][256];
+    int k = blockIdx.x;
+    int tid = threadIdx.x;
+    if (k >= Nd) return;
+
+    double s_fmid = 0.0;
+    double s_qrad = 0.0;
+    double s_qth  = 0.0;
+    double s_grad = 0.0;
+    double s_prad = 0.0;
+    double s_fsrf = 0.0;
+
+    size_t row = (size_t)k * Nlam;
+    int do_fmid = (k < Nd - 1) ? 1 : 0;
+    int do_fsrf = (k == 0) ? 1 : 0;
+
+    for (int l = tid; l < Nlam; l += 256) {
+        double w = w_sub_cm[l];
+        size_t idx = row + l;
+        double kap = kappa[idx];
+        double sig = sigma[idx];
+        s_qrad += kap * J_lam[idx] * w;
+        s_qth  += kap * B_lam[idx] * w;
+        s_grad += (kap + sig) * H_layer_lam[idx] * w;
+        s_prad += K_lam[idx] * w;
+        if (do_fmid) s_fmid += H_mid_lam[idx] * w;
+        if (do_fsrf) s_fsrf += H_surf_lam[l] * w;
+    }
+
+    sh[0][tid] = s_fmid;
+    sh[1][tid] = s_qrad;
+    sh[2][tid] = s_qth;
+    sh[3][tid] = s_grad;
+    sh[4][tid] = s_prad;
+    sh[5][tid] = s_fsrf;
+    __syncthreads();
+
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            sh[0][tid] += sh[0][tid + s];
+            sh[1][tid] += sh[1][tid + s];
+            sh[2][tid] += sh[2][tid + s];
+            sh[3][tid] += sh[3][tid + s];
+            sh[4][tid] += sh[4][tid + s];
+            sh[5][tid] += sh[5][tid + s];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        out_6xNd[0 * Nd + k] = four_pi * sh[0][0];
+        out_6xNd[1 * Nd + k] = four_pi * sh[1][0];
+        out_6xNd[2 * Nd + k] = four_pi * sh[2][0];
+        out_6xNd[3 * Nd + k] = four_pi * sh[3][0];
+        out_6xNd[4 * Nd + k] = four_pi_over_c * sh[4][0];
+        if (k == 0) out_6xNd[5 * Nd + 0] = four_pi * sh[5][0];
+    }
+}
+"""
+
+_GPU_VEF_JACOBIAN_TMPL = r"""
+#define MAX_ND __MAX_ND__
+#define PI_D 3.14159265358979323846
+
+__device__ __forceinline__ double warp_reduce_sum(double val) {
+    for (int off = 16; off > 0; off >>= 1) {
+        val += __shfl_down_sync(0xffffffffu, val, off);
+    }
+    return val;
+}
+
+extern "C" __global__ void vef_jacobian_kernel(
+    int Nd,
+    int Nlam,
+    const double* __restrict__ r,
+    double R1,
+    double Teff,
+    int k_switch,
+    const double* __restrict__ kappa,
+    const double* __restrict__ sigma,
+    const double* __restrict__ B_lam,
+    const double* __restrict__ dBdT_lam,
+    const double* __restrict__ J_lam,
+    const double* __restrict__ K_lam,
+    const double* __restrict__ H_surf_lam,
+    const double* __restrict__ d_lam_cm,
+    const double* __restrict__ q_rad_norm,
+    double sigma_sb,
+    double*       __restrict__ jac_out
+) {
+    // 256 threads = 8 warps per block; never exit early before warp_reduce_sum or __syncthreads!
+    __shared__ double s_warp[8][MAX_ND];
+
+    int lam_i = blockIdx.x * blockDim.x + threadIdx.x;
+    int active = (lam_i < Nlam) ? 1 : 0;
+    int lane = threadIdx.x & 31;
+    int warp_id = threadIdx.x >> 5;
+
+    double four_pi = 4.0 * PI_D;
+    double flux_target = sigma_sb * (Teff * Teff * Teff * Teff);
+
+    double r_mid[MAX_ND];
+    double dr_mid[MAX_ND];
+    double dr_cell[MAX_ND];
+    for (int k = 0; k < Nd - 1; ++k) {
+        r_mid[k] = 0.5 * (r[k] + r[k + 1]);
+        double dm = r[k] - r[k + 1];
+        dr_mid[k] = (dm > 1.0) ? dm : 1.0;
+    }
+    dr_cell[0] = 0.5 * dr_mid[0];
+    for (int k = 1; k < Nd - 1; ++k) {
+        dr_cell[k] = 0.5 * (dr_mid[k - 1] + dr_mid[k]);
+    }
+    dr_cell[Nd - 1] = 0.5 * dr_mid[Nd - 2];
+
+    double qf[MAX_ND];
+    double U_up[MAX_ND];
+    double D_dn[MAX_ND];
+    double diag_inv[MAX_ND];
+    double fac_div[MAX_ND];
+    double h_coeff[MAX_ND];
+    double kap_l[MAX_ND];
+    double dBdT_l[MAX_ND];
+    double w_lam = 0.0;
+    double x_bot = 0.5 / dr_cell[Nd - 1];
+
+    if (active) {
+        w_lam = d_lam_cm[lam_i];
+        double f_edd[MAX_ND];
+        double q_sph[MAX_ND];
+        double a[MAX_ND], b[MAX_ND], c[MAX_ND];
+        double b_plus[MAX_ND], b_minus[MAX_ND];
+
+        for (int k = 0; k < Nd; ++k) {
+            size_t idx = (size_t)k * Nlam + lam_i;
+            double Jk = J_lam[idx];
+            double fk = (Jk > 1.0e-300) ? (K_lam[idx] / Jk) : (1.0 / 3.0);
+            if (fk < 0.08) fk = 0.08;
+            else if (fk > 0.999) fk = 0.999;
+            f_edd[k] = fk;
+            kap_l[k] = kappa[idx];
+            dBdT_l[k] = dBdT_lam[idx];
+            a[k] = 0.0;
+            b[k] = 0.0;
+            c[k] = 0.0;
+        }
+
+        double J0 = J_lam[lam_i];
+        double h0 = (J0 > 1.0e-300) ? (H_surf_lam[lam_i] / J0) : 0.5;
+        if (h0 < 0.1) h0 = 0.1;
+        else if (h0 > 1.0) h0 = 1.0;
+
+        q_sph[Nd - 1] = 1.0;
+        for (int k = Nd - 2; k >= 0; --k) {
+            double fk_m = 0.5 * (f_edd[k] + f_edd[k + 1]);
+            double dlnq = ((3.0 * fk_m - 1.0) / (r_mid[k] * fk_m)) * dr_mid[k];
+            if (dlnq > 20.0) dlnq = 20.0;
+            else if (dlnq < -20.0) dlnq = -20.0;
+            q_sph[k] = q_sph[k + 1] * exp(dlnq);
+        }
+        for (int k = 0; k < Nd; ++k) qf[k] = q_sph[k] * f_edd[k];
+
+        for (int k = 0; k < Nd - 1; ++k) {
+            size_t idx0 = (size_t)k * Nlam + lam_i;
+            size_t idx1 = (size_t)(k + 1) * Nlam + lam_i;
+            double chi_m = 0.5 * (kap_l[k] + sigma[idx0] + kap_l[k + 1] + sigma[idx1]);
+            if (chi_m < 1.0e-35) chi_m = 1.0e-35;
+            double q_m = 0.5 * (q_sph[k] + q_sph[k + 1]);
+            double cond = (r_mid[k] * r_mid[k]) / (q_m * chi_m * dr_mid[k]);
+            double vol_k = r[k] * r[k] * dr_cell[k];
+            double vol_kp = r[k + 1] * r[k + 1] * dr_cell[k + 1];
+            c[k] -= (cond * qf[k + 1]) / vol_k;
+            b[k] += (cond * qf[k]) / vol_k;
+            a[k + 1] -= (cond * qf[k]) / vol_kp;
+            b[k + 1] += (cond * qf[k + 1]) / vol_kp;
+
+            if (k >= k_switch) {
+                double geom_fac = ((r_mid[k] / R1) * (r_mid[k] / R1)) * four_pi * w_lam / flux_target;
+                h_coeff[k] = geom_fac / (q_m * chi_m * dr_mid[k]);
+            }
+        }
+
+        b[0] += h0 / dr_cell[0];
+        for (int k = 0; k < Nd; ++k) {
+            double kk = (kap_l[k] > 1.0e-35) ? kap_l[k] : 1.0e-35;
+            b[k] += kk;
+            if (k <= k_switch) {
+                fac_div[k] = four_pi * kap_l[k] * w_lam / q_rad_norm[k];
+            }
+        }
+        b[Nd - 1] += x_bot;
+
+        b_plus[0] = b[0];
+        for (int i = 1; i < Nd; ++i) {
+            b_plus[i] = b[i] - (a[i] / b_plus[i - 1]) * c[i - 1];
+        }
+        for (int i = 0; i < Nd - 1; ++i) {
+            U_up[i] = c[i] / b_plus[i];
+        }
+        b_minus[Nd - 1] = b[Nd - 1];
+        for (int i = Nd - 2; i >= 0; --i) {
+            b_minus[i] = b[i] - (c[i] / b_minus[i + 1]) * a[i + 1];
+        }
+        for (int i = 1; i < Nd; ++i) {
+            D_dn[i] = a[i] / b_minus[i];
+        }
+        for (int k = 0; k < Nd; ++k) {
+            diag_inv[k] = 1.0 / (b_plus[k] + b_minus[k] - b[k]);
+        }
+    }
+
+    // 1) Diagonal Planck emission derivative on divergence rows k = 0 .. k_switch
+    for (int k = 0; k <= k_switch; ++k) {
+        double d_add = active ? (fac_div[k] * dBdT_l[k]) : 0.0;
+        double sum_d = warp_reduce_sum(d_add);
+        if (lane == 0) s_warp[warp_id][k] = sum_d;
+    }
+    __syncthreads();
+    for (int k = threadIdx.x; k <= k_switch; k += blockDim.x) {
+        double blk_sum = 0.0;
+        for (int w = 0; w < 8; ++w) blk_sum += s_warp[w][k];
+        if (blk_sum != 0.0) {
+            atomicAdd(&jac_out[k * Nd + k], blk_sum);
+        }
+    }
+    __syncthreads();
+
+    // 2) Exact O(Nd) Green's function column-by-column + block-level warp reduction (1 atomicAdd/block)
+    double col[MAX_ND];
+    for (int j = 0; j < Nd; ++j) {
+        double rhs_j = 0.0;
+        if (active) {
+            rhs_j = kap_l[j] * dBdT_l[j];
+            if (j == Nd - 1) rhs_j += x_bot * dBdT_l[j];
+            if (rhs_j > 0.0) {
+                double g_cur = diag_inv[j] * rhs_j;
+                col[j] = g_cur;
+                for (int i = j - 1; i >= 0; --i) {
+                    g_cur = -U_up[i] * g_cur;
+                    col[i] = g_cur;
+                }
+                g_cur = col[j];
+                for (int i = j + 1; i < Nd; ++i) {
+                    g_cur = -D_dn[i] * g_cur;
+                    col[i] = g_cur;
+                }
+            }
+        }
+        int has_src = (active && rhs_j > 0.0) ? 1 : 0;
+        if (__syncthreads_or(has_src) == 0) continue;
+
+        for (int r_i = 0; r_i < Nd; ++r_i) {
+            double v = 0.0;
+            if (has_src) {
+                if (r_i <= k_switch) {
+                    v = -fac_div[r_i] * col[r_i];
+                } else {
+                    int m = r_i - 1;
+                    v = h_coeff[m] * (qf[r_i] * col[r_i] - qf[m] * col[m]);
+                }
+            }
+            double s = warp_reduce_sum(v);
+            if (lane == 0) s_warp[warp_id][r_i] = s;
+        }
+        __syncthreads();
+        for (int r_i = threadIdx.x; r_i < Nd; r_i += blockDim.x) {
+            double blk_sum = 0.0;
+            for (int w = 0; w < 8; ++w) blk_sum += s_warp[w][r_i];
+            if (blk_sum != 0.0) {
+                atomicAdd(&jac_out[r_i * Nd + j], blk_sum);
+            }
+        }
+        __syncthreads();
+    }
+}
+"""
+
+_COMPILED_BASE = {}
+_COMPILED_RT_BY_MAXND = {}
+
+
+def _get_base_kernels():
+    if _COMPILED_BASE:
+        return _COMPILED_BASE
+    if not _init_cuda():
+        raise RuntimeError("CUDA GPU not available")
+    cp = _cp
+    m_op = cp.RawModule(code=_GPU_OPACITY_ALL_LAYERS_SRC, backend="nvrtc")
+    m_rs = cp.RawModule(code=_GPU_ROSSELAND_SINGLE_SRC, backend="nvrtc")
+    m_pl = cp.RawModule(code=_GPU_PLANCK_AND_ROSS_ALL_SRC, backend="nvrtc")
+
+    _COMPILED_BASE["opacity_all"] = m_op.get_function("opacity_all_layers_kernel")
+    _COMPILED_BASE["ross_single"] = m_rs.get_function("rosseland_single_layer_kernel")
+    _COMPILED_BASE["planck_all"] = m_pl.get_function("planck_all_layers_kernel")
+    _COMPILED_BASE["ross_all"] = m_pl.get_function("rosseland_all_layers_kernel")
+    return _COMPILED_BASE
+
+
+def _get_rt_kernels(Nd: int):
+    max_nd = 80 if Nd <= 80 else 128
+    if max_nd in _COMPILED_RT_BY_MAXND:
+        return _COMPILED_RT_BY_MAXND[max_nd]
+    if not _init_cuda():
+        raise RuntimeError("CUDA GPU not available")
+    cp = _cp
+    m_rt = cp.RawModule(code=_GPU_SPHERICAL_FEAUTRIER_TMPL.replace("__MAX_ND__", str(max_nd)), backend="nvrtc")
+    m_jac = cp.RawModule(code=_GPU_VEF_JACOBIAN_TMPL.replace("__MAX_ND__", str(max_nd)), backend="nvrtc")
+    res = {
+        "feautrier": m_rt.get_function("spherical_feautrier_kernel"),
+        "rt_reduce": m_rt.get_function("rt_moments_reduce_kernel"),
+        "vef_jac": m_jac.get_function("vef_jacobian_kernel"),
+    }
+    _COMPILED_RT_BY_MAXND[max_nd] = res
+    return res
+
+
+_H2D_CHUNK_F32 = 8_388_608  # 32 MB per slice to avoid multi-GB Windows WDDM cudaHostAlloc
+
+
+def _copy_f32_chunked(dst_flat_gpu, dst_offset: int, src_arr: np.ndarray) -> int:
+    """Copy a float32 host array to device slice in <=32 MB chunks to avoid huge cudaHostAlloc."""
+    src = np.ascontiguousarray(src_arr, dtype=np.float32).ravel()
+    n = src.size
+    for i0 in range(0, n, _H2D_CHUNK_F32):
+        i1 = min(i0 + _H2D_CHUNK_F32, n)
+        dst_flat_gpu[dst_offset + i0 : dst_offset + i1].set(src[i0:i1])
+    return n
+
+
+def _to_gpu_f32(arr: np.ndarray):
+    """Allocate a GPU float32 array and upload host data in <=32 MB chunks."""
+    cp = _cp
+    src = np.ascontiguousarray(arr, dtype=np.float32)
+    flat_gpu = cp.empty(src.size, dtype=cp.float32)
+    _copy_f32_chunked(flat_gpu, 0, src)
+    return flat_gpu.reshape(src.shape)
+
+
+class GPUOpacityEngine:
+    """GPU-resident counterpart of OpacityEngine keeping atomic + molecular tables in VRAM."""
+
+    def __init__(
+        self,
+        wl_full_nm: np.ndarray,
+        eos: EOSSolver,
+        atomic_table: Optional[AtomicOpacityTable],
+        mol_tables: Dict[str, MolecularOpacityTable],
+    ):
+        _get_base_kernels()
+        cp = _cp
+        gc.collect()
+        cp.get_default_memory_pool().free_all_blocks()
+        cp.get_default_pinned_memory_pool().free_all_blocks()
+
+        self.wl_full_nm = np.ascontiguousarray(wl_full_nm, dtype=np.float64)
+        self.Nlam_full = len(self.wl_full_nm)
+        self.eos = eos
+        self.atomic_table = atomic_table
+        self.mol_tables = mol_tables
+
+        self.wl_full_gpu = cp.asarray(self.wl_full_nm)
+        self._subgrid_cache: Dict[int, Tuple[object, object]] = {}
+
+        self._empty_f32 = cp.zeros(1, dtype=cp.float32)
+        if atomic_table is not None:
+            self.atom_ln_k_gpu = _to_gpu_f32(atomic_table.ln_kappa_grid)
+            self.atom_nPa = len(atomic_table.logP_grid)
+        else:
+            self.atom_ln_k_gpu = None
+            self.atom_nPa = 0
+
+        # Pack all molecular ln_xsec tables into one contiguous float32 VRAM buffer
+        self.mol_names = list(mol_tables.keys())
+        self.Nmol = len(self.mol_names)
+        cont_logT_grid, cont_table = get_continuum_grid_table(self.wl_full_nm)
+        self._idx_cache = LayerGridIndexCache(atomic_table, self.mol_names, mol_tables, cont_logT_grid)
+
+        self._has_s4 = self.Nlam_full >= 4
+        self.Nlam_s4 = len(self.wl_full_nm[::4]) if self._has_s4 else 0
+        self.wl_s4_gpu = cp.asarray(np.ascontiguousarray(self.wl_full_nm[::4], dtype=np.float64)) if self._has_s4 else None
+        self.cont_table_gpu = _to_gpu_f32(cont_table)
+        self.cont_table_s4_gpu = (
+            _to_gpu_f32(cont_table[:, :, ::4])
+            if self._has_s4
+            else self.cont_table_gpu
+        )
+        if atomic_table is not None and self._has_s4:
+            self.atom_ln_k_s4_gpu = _to_gpu_f32(atomic_table.ln_kappa_grid[:, :, ::4])
+        else:
+            self.atom_ln_k_s4_gpu = None
+
+        if self.Nmol > 0:
+            offsets = []
+            offsets_s4 = []
+            nTs = []
+            total_elems = 0
+            total_s4_elems = 0
+            for mn in self.mol_names:
+                mt = mol_tables[mn]
+                nP_m, nT_m, nLam_m = mt.ln_xsec.shape
+                offsets.append(total_elems)
+                nTs.append(len(mt.T_grid))
+                total_elems += nP_m * nT_m * nLam_m
+                if self._has_s4:
+                    nLam_s4_m = len(range(0, nLam_m, 4))
+                    offsets_s4.append(total_s4_elems)
+                    total_s4_elems += nP_m * nT_m * nLam_s4_m
+
+            self.mol_flat_gpu = cp.empty(total_elems, dtype=cp.float32)
+            self.mol_off_gpu = cp.asarray(np.array(offsets, dtype=np.int64))
+            self.mol_nT_gpu = cp.asarray(np.array(nTs, dtype=np.int32))
+            if self._has_s4:
+                self.mol_flat_s4_gpu = cp.empty(total_s4_elems, dtype=cp.float32)
+                self.mol_off_s4_gpu = cp.asarray(np.array(offsets_s4, dtype=np.int64))
+            else:
+                self.mol_flat_s4_gpu = self.mol_flat_gpu
+                self.mol_off_s4_gpu = self.mol_off_gpu
+
+            for idx_m, mn in enumerate(self.mol_names):
+                mt = mol_tables[mn]
+                arr = np.ascontiguousarray(mt.ln_xsec, dtype=np.float32)
+                _copy_f32_chunked(self.mol_flat_gpu, offsets[idx_m], arr)
+                if self._has_s4:
+                    arr_s4 = np.ascontiguousarray(arr[:, :, ::4], dtype=np.float32)
+                    _copy_f32_chunked(self.mol_flat_s4_gpu, offsets_s4[idx_m], arr_s4)
+        else:
+            self.mol_flat_gpu = cp.zeros(1, dtype=cp.float32)
+            self.mol_off_gpu = cp.zeros(1, dtype=np.int64)
+            self.mol_nT_gpu = cp.ones(1, dtype=np.int32)
+            self.mol_flat_s4_gpu = self.mol_flat_gpu
+            self.mol_off_s4_gpu = self.mol_off_gpu
+        cp.get_default_pinned_memory_pool().free_all_blocks()
+
+        # Pre-allocated host & device scratch buffers for single-layer Rosseland calls
+        n_m_alloc = max(self.Nmol, 1)
+        self._h_p1 = np.zeros((1, 48), dtype=np.float64)
+        self._h_ai1 = np.zeros((1, 7), dtype=np.int32)
+        self._h_cw1 = np.zeros((1, N_CONT_CHANNELS), dtype=np.float64)
+        self._h_ca1 = np.zeros((1, N_CONT_CHANNELS), dtype=np.int32)
+        self._h_mi1 = np.zeros((1, n_m_alloc, 4), dtype=np.int32)
+        self._h_mw1 = np.zeros((1, n_m_alloc, 3), dtype=np.float64)
+        self._d_p1 = cp.empty((1, 48), dtype=cp.float64)
+        self._d_ai1 = cp.empty((1, 7), dtype=cp.int32)
+        self._d_cw1 = cp.empty((1, N_CONT_CHANNELS), dtype=cp.float64)
+        self._d_ca1 = cp.empty((1, N_CONT_CHANNELS), dtype=cp.int32)
+        self._d_mi1 = cp.empty((1, n_m_alloc, 4), dtype=cp.int32)
+        self._d_mw1 = cp.empty((1, n_m_alloc, 3), dtype=cp.float64)
+        self._d_out_nd = cp.empty(2, dtype=cp.float64)
+        self._dummy_dbdt = cp.zeros(1, dtype=cp.float64)
+        self._hse_dbdt_cache: Dict[Tuple[float, int], object] = {}
+
+    def get_subgrid_gpu(self, stride: int):
+        """Return cached (wl_sub_gpu, w_sub_cm_gpu) in VRAM for given wavelength stride."""
+        if stride not in self._subgrid_cache:
+            cp = _cp
+            wl_sub = np.ascontiguousarray(self.wl_full_nm[::stride], dtype=np.float64)
+            w_sub = np.ascontiguousarray(compute_trapezoidal_weights_cm(wl_sub), dtype=np.float64)
+            self._subgrid_cache[stride] = (cp.asarray(wl_sub), cp.asarray(w_sub))
+        return self._subgrid_cache[stride]
+
+    def _select_tables_for_stride(self, stride: int):
+        if self._has_s4 and (stride % 4 == 0):
+            eff_stride = stride // 4
+            nlam_t = self.Nlam_s4
+            wl_t = self.wl_s4_gpu
+            cont_t = self.cont_table_s4_gpu
+            atom_t = self.atom_ln_k_s4_gpu if self.atom_ln_k_s4_gpu is not None else self._empty_f32
+            mol_f = self.mol_flat_s4_gpu
+            mol_o = self.mol_off_s4_gpu
+        else:
+            eff_stride = stride
+            nlam_t = self.Nlam_full
+            wl_t = self.wl_full_gpu
+            cont_t = self.cont_table_gpu
+            atom_t = self.atom_ln_k_gpu if self.atom_ln_k_gpu is not None else self._empty_f32
+            mol_f = self.mol_flat_gpu
+            mol_o = self.mol_off_gpu
+        return eff_stride, nlam_t, wl_t, cont_t, atom_t, mol_f, mol_o
+
+    def prepare_hse_cache(self, T_arr: np.ndarray, stride: int = 4) -> None:
+        """Batch-compute dBdT rows in VRAM once for all unique T in an HSE sweep."""
+        T_vals = sorted({max(float(t), 100.0) for t in T_arr})
+        missing = [t for t in T_vals if (t, stride) not in self._hse_dbdt_cache]
+        if not missing:
+            return
+        wl_sub_gpu, _ = self.get_subgrid_gpu(stride)
+        _, dBdT_gpu = planck_lambda_and_dBdT_gpu(wl_sub_gpu, np.array(missing, dtype=np.float64))
+        for idx, t in enumerate(missing):
+            self._hse_dbdt_cache[(t, stride)] = dBdT_gpu[idx]
+
+    def clear_hse_cache(self) -> None:
+        self._hse_dbdt_cache.clear()
+
+    def all_layers_gpu(
+        self, T_arr: np.ndarray, P_arr: np.ndarray, eos_states: List[EOSState], stride: int = 1
+    ):
+        """Evaluate (kappa_gpu, sigma_gpu) directly in VRAM on wl_full_nm[::stride]."""
+        cp = _cp
+        ker = _get_base_kernels()["opacity_all"]
+        Nd = len(T_arr)
+        wl_sub_gpu, _ = self.get_subgrid_gpu(stride)
+        Nlam_sub = int(len(wl_sub_gpu))
+
+        p_layer, atom_idx, cont_w, cont_act, mol_idx, mol_w = pack_layer_params(T_arr, P_arr, eos_states, self._idx_cache)
+        p_layer_g = cp.asarray(p_layer)
+        atom_idx_g = cp.asarray(atom_idx)
+        cont_w_g = cp.asarray(cont_w)
+        cont_act_g = cp.asarray(cont_act)
+        mol_idx_g = cp.asarray(mol_idx)
+        mol_w_g = cp.asarray(mol_w)
+
+        kap_gpu = cp.empty((Nd, Nlam_sub), dtype=cp.float64)
+        sig_gpu = cp.empty((Nd, Nlam_sub), dtype=cp.float64)
+        has_atom = 1 if self.atom_ln_k_gpu is not None else 0
+        eff_stride, nlam_t, wl_t, cont_t, atom_ptr, mol_f, mol_o = self._select_tables_for_stride(stride)
+
+        bx = 256
+        gx = (Nlam_sub + bx - 1) // bx
+        ker(
+            (gx, Nd),
+            (bx,),
+            (
+                np.int32(Nd),
+                np.int32(Nlam_sub),
+                np.int32(nlam_t),
+                np.int32(eff_stride),
+                wl_t,
+                p_layer_g,
+                atom_idx_g,
+                cont_t,
+                cont_w_g,
+                cont_act_g,
+                np.int32(has_atom),
+                atom_ptr,
+                np.int32(self.atom_nPa),
+                np.int32(self.Nmol),
+                mol_f,
+                mol_o,
+                self.mol_nT_gpu,
+                mol_idx_g,
+                mol_w_g,
+                kap_gpu,
+                sig_gpu,
+            ),
+        )
+        return kap_gpu, sig_gpu
+
+    def all_layers(
+        self, T_arr: np.ndarray, P_arr: np.ndarray, eos_states: List[EOSState], stride: int = 1
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Compute (kappa_vol, sigma_vol) on GPU and return NumPy arrays."""
+        cp = _cp
+        kap_g, sig_g = self.all_layers_gpu(T_arr, P_arr, eos_states, stride=stride)
+        return cp.asnumpy(kap_g), cp.asnumpy(sig_g)
+
+    def rosseland_at_tp(
+        self, T: float, P_gas: float, stride: int = 4, with_thermo: bool = True
+    ) -> Tuple[EOSState, float]:
+        """Compute EOSState on CPU and fused Rosseland mean opacity [cm^2/g] on GPU."""
+        ker = _get_base_kernels()["ross_single"]
+        st = self.eos.solve(T, P_gas, with_thermo=with_thermo)
+        _, w_sub_gpu = self.get_subgrid_gpu(stride)
+        Nlam_sub = int(len(w_sub_gpu))
+
+        pack_single_layer_into(
+            float(T),
+            float(P_gas),
+            st,
+            self._idx_cache,
+            self._h_p1[0],
+            self._h_ai1[0],
+            self._h_cw1[0],
+            self._h_ca1[0],
+            self._h_mi1[0],
+            self._h_mw1[0],
+        )
+        self._d_p1.set(self._h_p1)
+        self._d_ai1.set(self._h_ai1)
+        self._d_cw1.set(self._h_cw1)
+        self._d_ca1.set(self._h_ca1)
+        self._d_mi1.set(self._h_mi1)
+        self._d_mw1.set(self._h_mw1)
+        self._d_out_nd.fill(0.0)
+
+        T_key = max(float(T), 100.0)
+        cached_row = self._hse_dbdt_cache.get((T_key, stride))
+        use_precomp = 1 if cached_row is not None else 0
+        dbdt_ptr = cached_row if cached_row is not None else self._dummy_dbdt
+
+        has_atom = 1 if self.atom_ln_k_gpu is not None else 0
+        eff_stride, nlam_t, wl_t, cont_t, atom_ptr, mol_f, mol_o = self._select_tables_for_stride(stride)
+
+        bx = 256
+        gx = (Nlam_sub + bx - 1) // bx
+        ker(
+            (gx,),
+            (bx,),
+            (
+                np.int32(Nlam_sub),
+                np.int32(nlam_t),
+                np.int32(eff_stride),
+                wl_t,
+                w_sub_gpu,
+                self._d_p1,
+                self._d_ai1,
+                cont_t,
+                self._d_cw1,
+                self._d_ca1,
+                np.int32(has_atom),
+                atom_ptr,
+                np.int32(self.atom_nPa),
+                np.int32(self.Nmol),
+                mol_f,
+                mol_o,
+                self.mol_nT_gpu,
+                self._d_mi1,
+                self._d_mw1,
+                np.int32(use_precomp),
+                dbdt_ptr,
+                self._d_out_nd,
+            ),
+        )
+        num_den = self._d_out_nd.get()
+        chi_vol_ross = float(num_den[1]) / max(float(num_den[0]), 1.0e-300)
+        return st, chi_vol_ross / max(st.rho, 1.0e-30)
+
+
+def planck_lambda_and_dBdT_gpu(wl_sub_gpu, T: np.ndarray):
+    """Compute B_lam_gpu and dBdT_lam_gpu ((Nd, Nlam_sub) float64) directly in VRAM."""
+    cp = _cp
+    ker = _get_base_kernels()["planck_all"]
+    Nd = len(T)
+    Nlam_sub = int(len(wl_sub_gpu))
+    B_gpu = cp.empty((Nd, Nlam_sub), dtype=cp.float64)
+    dBdT_gpu = cp.empty((Nd, Nlam_sub), dtype=cp.float64)
+    T_gpu = cp.asarray(np.ascontiguousarray(T, dtype=np.float64))
+    bx = 256
+    gx = (Nlam_sub + bx - 1) // bx
+    ker((gx, Nd), (bx,), (np.int32(Nd), np.int32(Nlam_sub), wl_sub_gpu, T_gpu, B_gpu, dBdT_gpu))
+    return B_gpu, dBdT_gpu
+
+
+def compute_rosseland_mean_gpu(kappa_gpu, sigma_gpu, rho: np.ndarray, dBdT_gpu, w_sub_gpu) -> np.ndarray:
+    """Compute Rosseland mean mass opacity [cm^2/g] across all layers in VRAM."""
+    cp = _cp
+    ker = _get_base_kernels()["ross_all"]
+    Nd, Nlam_sub = kappa_gpu.shape
+    rho_gpu = cp.asarray(np.ascontiguousarray(rho, dtype=np.float64))
+    out_gpu = cp.empty(Nd, dtype=cp.float64)
+    ker(
+        (Nd,),
+        (256,),
+        (np.int32(Nd), np.int32(Nlam_sub), kappa_gpu, sigma_gpu, rho_gpu, dBdT_gpu, w_sub_gpu, out_gpu),
+    )
+    return cp.asnumpy(out_gpu)
+
+
+@dataclass
+class GPURTResult:
+    """1D radiative profiles on host + 2D spectral moments retained in GPU VRAM."""
+
+    F_rad_mid: np.ndarray
+    F_rad_surf: float
+    q_rad: np.ndarray
+    q_thermal: np.ndarray
+    g_rad: np.ndarray
+    pradk: float
+    P_rad: np.ndarray
+    J_lam_gpu: object
+    K_lam_gpu: object
+    H_surf_lam_gpu: object
+    B_lam_gpu: object
+    dBdT_lam_gpu: object
+
+
+def solve_spherical_rt_gpu(
+    r: np.ndarray,
+    T: np.ndarray,
+    rho: np.ndarray,
+    wl_sub_gpu,
+    w_sub_gpu,
+    kappa_gpu,
+    sigma_gpu,
+    B_lam_gpu=None,
+    dBdT_lam_gpu=None,
+) -> GPURTResult:
+    """Solve 1D spherical Feautrier + ALI radiative transfer on GPU and keep moments in VRAM."""
+    cp = _cp
+    Nd, Nlam = kappa_gpu.shape
+    if Nd > 128:
+        raise ValueError(f"GPU spherical_feautrier_kernel supports Nd <= 128, got {Nd}")
+    rt_k = _get_rt_kernels(Nd)
+    ker = rt_k["feautrier"]
+    ker_red = rt_k["rt_reduce"]
+
+    if B_lam_gpu is None or dBdT_lam_gpu is None:
+        B_lam_gpu, dBdT_lam_gpu = planck_lambda_and_dBdT_gpu(wl_sub_gpu, T)
+
+    p_rays, k_max_ray, is_core, z_grid, mu_grid, wJ, wK, wH = _build_spherical_rays(r, n_core=12)
+    Nray = len(p_rays)
+    dz_grid = np.ascontiguousarray(z_grid[:, :-1] - z_grid[:, 1:], dtype=np.float64)
+    dT_dr_bot = max((T[Nd - 1] - T[Nd - 2]) / max(r[Nd - 2] - r[Nd - 1], 1.0), 0.0)
+
+    r_g = cp.asarray(np.ascontiguousarray(r, dtype=np.float64))
+    k_max_g = cp.asarray(np.ascontiguousarray(k_max_ray, dtype=np.int32))
+    is_core_g = cp.asarray(np.ascontiguousarray(is_core, dtype=np.uint8))
+    dz_g = cp.asarray(dz_grid)
+    mu_g = cp.asarray(np.ascontiguousarray(mu_grid, dtype=np.float64))
+    wJ_g = cp.asarray(np.ascontiguousarray(wJ, dtype=np.float64))
+    wK_g = cp.asarray(np.ascontiguousarray(wK, dtype=np.float64))
+    wH_g = cp.asarray(np.ascontiguousarray(wH, dtype=np.float64))
+
+    J_gpu = cp.empty((Nd, Nlam), dtype=cp.float64)
+    K_gpu = cp.empty((Nd, Nlam), dtype=cp.float64)
+    H_mid_gpu = cp.empty((Nd - 1, Nlam), dtype=cp.float64)
+    H_surf_gpu = cp.empty(Nlam, dtype=cp.float64)
+    H_layer_gpu = cp.empty((Nd, Nlam), dtype=cp.float64)
+
+    bx = 128
+    gx = (Nlam + bx - 1) // bx
+    ker(
+        (gx,),
+        (bx,),
+        (
+            np.int32(Nd),
+            np.int32(Nlam),
+            np.int32(Nray),
+            r_g,
+            k_max_g,
+            is_core_g,
+            dz_g,
+            mu_g,
+            wJ_g,
+            wK_g,
+            wH_g,
+            kappa_gpu,
+            sigma_gpu,
+            B_lam_gpu,
+            dBdT_lam_gpu,
+            np.float64(dT_dr_bot),
+            J_gpu,
+            K_gpu,
+            H_mid_gpu,
+            H_surf_gpu,
+            H_layer_gpu,
+        ),
+    )
+
+    four_pi = 4.0 * PI
+    four_pi_over_c = four_pi / C_LIGHT
+    out_6xNd_gpu = cp.empty((6, Nd), dtype=cp.float64)
+    ker_red(
+        (Nd,),
+        (256,),
+        (
+            np.int32(Nd),
+            np.int32(Nlam),
+            kappa_gpu,
+            sigma_gpu,
+            B_lam_gpu,
+            J_gpu,
+            K_gpu,
+            H_mid_gpu,
+            H_layer_gpu,
+            H_surf_gpu,
+            w_sub_gpu,
+            np.float64(four_pi),
+            np.float64(four_pi_over_c),
+            out_6xNd_gpu,
+        ),
+    )
+    res_cpu = out_6xNd_gpu.get()
+    F_rad_mid = np.ascontiguousarray(res_cpu[0, : Nd - 1], dtype=np.float64)
+    q_rad = np.ascontiguousarray(res_cpu[1], dtype=np.float64)
+    q_thermal = np.ascontiguousarray(res_cpu[2], dtype=np.float64)
+    g_rad_num = res_cpu[3]
+    g_rad = g_rad_num / (np.maximum(rho, 1.0e-30) * C_LIGHT)
+    P_rad = np.ascontiguousarray(res_cpu[4], dtype=np.float64)
+    F_rad_surf = float(res_cpu[5, 0])
+
+    return GPURTResult(
+        F_rad_mid=F_rad_mid,
+        F_rad_surf=F_rad_surf,
+        q_rad=q_rad,
+        q_thermal=q_thermal,
+        g_rad=g_rad,
+        pradk=float(P_rad[0]),
+        P_rad=P_rad,
+        J_lam_gpu=J_gpu,
+        K_lam_gpu=K_gpu,
+        H_surf_lam_gpu=H_surf_gpu,
+        B_lam_gpu=B_lam_gpu,
+        dBdT_lam_gpu=dBdT_lam_gpu,
+    )
+
+
+def build_vef_jacobian_gpu(
+    r: np.ndarray,
+    R1: float,
+    Teff: float,
+    k_switch: int,
+    kappa_gpu,
+    sigma_gpu,
+    B_lam_gpu,
+    dBdT_lam_gpu,
+    J_lam_gpu,
+    K_lam_gpu,
+    H_surf_lam_gpu,
+    w_sub_gpu,
+    q_rad_norm: np.ndarray,
+) -> np.ndarray:
+    """Assemble exact 72x72 radiative Jacobian dR_rad / dT on GPU via warp-reduced FP64 atomics."""
+    cp = _cp
+    Nd, Nlam = kappa_gpu.shape
+    if Nd > 128:
+        raise ValueError(f"GPU vef_jacobian_kernel supports Nd <= 128, got {Nd}")
+    ker = _get_rt_kernels(Nd)["vef_jac"]
+
+    r_g = cp.asarray(np.ascontiguousarray(r, dtype=np.float64))
+    q_norm_g = cp.asarray(np.ascontiguousarray(q_rad_norm, dtype=np.float64))
+    jac_gpu = cp.zeros((Nd, Nd), dtype=cp.float64)
+
+    bx = 256
+    gx = (Nlam + bx - 1) // bx
+    ker(
+        (gx,),
+        (bx,),
+        (
+            np.int32(Nd),
+            np.int32(Nlam),
+            r_g,
+            np.float64(R1),
+            np.float64(Teff),
+            np.int32(k_switch),
+            kappa_gpu,
+            sigma_gpu,
+            B_lam_gpu,
+            dBdT_lam_gpu,
+            J_lam_gpu,
+            K_lam_gpu,
+            H_surf_lam_gpu,
+            w_sub_gpu,
+            q_norm_g,
+            np.float64(SIGMA_SB),
+            jac_gpu,
+        ),
+    )
+    return cp.asnumpy(jac_gpu)

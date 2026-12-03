@@ -1,0 +1,162 @@
+"""SPHERA: 1D Spherical Opacity-Sampling Stellar Model Atmosphere Program.
+
+Provides ``calculate_model_atmosphere`` and the standalone ``main()`` runner.
+Atomic line opacities are read from gfall08oct17.dat; molecular opacities are
+automatically downloaded from the ExoMol database if not present locally.
+"""
+
+import os
+import sys
+import time
+from typing import List, Optional
+
+if __package__ in (None, ""):
+    _repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
+
+from sphera.abundances import build_abundances
+from sphera.atomic_opacity import AtomicOpacityTable, load_gfall_lines
+from sphera.atlas9_io import parse_and_validate_atlas9, write_atlas9_model
+from sphera.eos_chemistry import EOSSolver
+from sphera.exomol_opacity import load_molecular_opacities
+from sphera.marcs_io import parse_and_validate_marcs, write_marcs_model
+from sphera.radiative_transfer import build_wavelength_grid
+from sphera.solver import AtmosphereModel, solve_model_atmosphere
+
+
+def calculate_model_atmosphere(
+    Teff: float,
+    logg: float,
+    M_H: float,
+    alpha_M: float,
+    C_M: float,
+    vmicro: float,
+    molecules: List[str],
+    output_path: Optional[str] = None,
+    marcs_output_path: Optional[str] = None,
+    work_dir: Optional[str] = None,
+    mass_msun: float = 1.0,
+    resolving_power: float = 20000.0,
+    use_gpu: bool = True,
+) -> AtmosphereModel:
+    """Compute a 1D spherical LTE opacity-sampling stellar model atmosphere."""
+    t_total_start = time.perf_counter()
+    if work_dir is None:
+        work_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    gfall_path = os.path.join(work_dir, "gfall08oct17.dat")
+    if not os.path.exists(gfall_path):
+        raise FileNotFoundError(f"Required atomic line list not found: {gfall_path}")
+
+    print("=" * 72)
+    print(f"SPHERA | 1D Spherical OS Stellar Atmosphere | Teff={Teff:.0f} K, logg={logg:.2f}")
+    print(f"  [M/H]={M_H:+.2f}, [alpha/M]={alpha_M:+.2f}, [C/M]={C_M:+.2f}, vmicro={vmicro:.2f} km/s")
+    print(f"  Molecules ({len(molecules)}): {', '.join(molecules)}")
+    print("=" * 72)
+
+    abund = build_abundances(m_h=M_H, alpha_m=alpha_M, c_m=C_M)
+    print(f"[Abund] X={abund.x_mass:.4f}, Y={abund.y_mass:.4f}, Z={abund.z_mass:.5f}, C/O={abund.c_to_o:.3f}")
+
+    # MARCS Section 5.2 wavelength range: 130 nm - 50,000 nm for cool stars
+    wl_min_nm = 91.0 if Teff > 3500.0 else 130.0
+    wl_nm, _ = build_wavelength_grid(wl_min_nm=wl_min_nm, wl_max_nm=50000.0, resolving_power=resolving_power)
+    print(f"[Grid] OS wavelength grid: {wl_nm[0]:.1f} - {wl_nm[-1]:.1f} nm ({len(wl_nm):,} pts, R={resolving_power:.0f})")
+
+    # Load / pre-tabulate Kurucz atomic line opacities
+    eos = EOSSolver(abund)
+    gfall_data = load_gfall_lines(gfall_path)
+    atomic_table = AtomicOpacityTable.build(gfall_data, wl_nm, eos, abund, vmicro_kms=vmicro)
+
+    # Load / download ExoMol molecular opacities
+    mol_tables = load_molecular_opacities(molecules, work_dir, wl_nm, vmicro_kms=vmicro)
+
+    # Solve coupled spherical atmosphere
+    model = solve_model_atmosphere(
+        Teff=Teff,
+        logg=logg,
+        abund=abund,
+        vmicro_kms=vmicro,
+        molecules=molecules,
+        wl_full_nm=wl_nm,
+        atomic_table=atomic_table,
+        mol_tables=mol_tables,
+        mass_msun=mass_msun,
+        use_gpu=use_gpu,
+    )
+
+    if output_path is not None:
+        if not os.path.isabs(output_path):
+            output_path = os.path.join(work_dir, output_path)
+        write_atlas9_model(model, output_path)
+        parse_and_validate_atlas9(output_path)
+        print(f"[Output] Validated ATLAS9 model written to: {output_path}")
+        if marcs_output_path is None:
+            marcs_output_path = os.path.splitext(output_path)[0] + ".mod"
+
+    if marcs_output_path is not None:
+        if not os.path.isabs(marcs_output_path):
+            marcs_output_path = os.path.join(work_dir, marcs_output_path)
+        write_marcs_model(model, marcs_output_path)
+        parse_and_validate_marcs(marcs_output_path)
+        print(f"[Output] Validated MARCS model written to:  {marcs_output_path}")
+
+    status_str = "CONVERGED" if model.converged else "NOT CONVERGED"
+    print(
+        f"[Status] {status_str} | accuracy: max|flux|={model.max_flux_err_pct:.2f}%, "
+        f"max|div|={model.max_div_err_pct:.2f}% ({model.n_iterations} iters)"
+    )
+
+    total_elapsed = time.perf_counter() - t_total_start
+    print(f"[Timing] Total calculation time: {total_elapsed:.2f}s ({int(total_elapsed // 60)}m {total_elapsed % 60:.1f}s)")
+    return model
+
+
+def main() -> None:
+    """Set stellar parameters and molecular species directly here (no CLI)."""
+    Teff = 2500.0       # Effective temperature [K] (supports < 3000 K)
+    logg = -0.5         # Surface gravity log10(g [cm/s^2]) (supports < 0)
+    M_H = 0.0           # Overall metallicity [M/H] [dex]
+    alpha_M = 0.0       # Alpha-element enhancement [alpha/M] [dex]
+    C_M = 0.0           # Carbon abundance offset [C/M] [dex]
+    vmicro = 2.0        # Microturbulent velocity [km/s]
+    use_gpu = True      # Use GPU if available (requires CUDA/CuPy)
+    molecules = [
+        "H2O",
+        "TiO",
+        "VO",
+        "ZrO",
+        "CO",
+        "OH",
+        "CN",
+        "CH",
+        "NH",
+        "SiO",
+        "SiH",
+        "MgH",
+        "CaH",
+        "FeH",
+        "C2",
+        "C3",
+        "HCN",
+        "C2H2",
+    ]
+    output_file = f"model_t{Teff:.0f}_g{logg:.2f}_m{M_H:.2f}_am{alpha_M:.2f}_cm{C_M:.2f}_vm{vmicro:.2f}.atm"
+    marcs_output_file = f"model_t{Teff:.0f}_g{logg:.2f}_m{M_H:.2f}_am{alpha_M:.2f}_cm{C_M:.2f}_vm{vmicro:.2f}.mod"
+
+    calculate_model_atmosphere(
+        Teff=Teff,
+        logg=logg,
+        M_H=M_H,
+        alpha_M=alpha_M,
+        C_M=C_M,
+        vmicro=vmicro,
+        molecules=molecules,
+        output_path=output_file,
+        marcs_output_path=marcs_output_file,
+        use_gpu=use_gpu,
+    )
+
+
+if __name__ == "__main__":
+    main()
