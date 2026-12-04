@@ -39,6 +39,7 @@ def calculate_model_atmosphere(
     mass_msun: float = 1.0,
     resolving_power: float = 20000.0,
     use_gpu: bool = True,
+    O_M: Optional[float] = None,
 ) -> AtmosphereModel:
     """Compute a 1D spherical LTE opacity-sampling stellar model atmosphere."""
     t_total_start = time.perf_counter()
@@ -49,13 +50,16 @@ def calculate_model_atmosphere(
     if not os.path.exists(gfall_path):
         raise FileNotFoundError(f"Required atomic line list not found: {gfall_path}")
 
+    abund = build_abundances(m_h=M_H, alpha_m=alpha_M, c_m=C_M, o_m=O_M)
     print("=" * 72)
     print(f"SPHERA | 1D Spherical OS Stellar Atmosphere | Teff={Teff:.0f} K, logg={logg:.2f}")
-    print(f"  [M/H]={M_H:+.2f}, [alpha/M]={alpha_M:+.2f}, [C/M]={C_M:+.2f}, vmicro={vmicro:.2f} km/s")
+    print(
+        f"  [M/H]={M_H:+.2f}, [alpha/M]={alpha_M:+.2f}, [C/M]={C_M:+.2f}, "
+        f"[O/M]={abund.o_m:+.2f} ([O/alpha]={abund.o_alpha:+.2f}), vmicro={vmicro:.2f} km/s"
+    )
     print(f"  Molecules ({len(molecules)}): {', '.join(molecules)}")
     print("=" * 72)
 
-    abund = build_abundances(m_h=M_H, alpha_m=alpha_M, c_m=C_M)
     print(f"[Abund] X={abund.x_mass:.4f}, Y={abund.y_mass:.4f}, Z={abund.z_mass:.5f}, C/O={abund.c_to_o:.3f}")
 
     # MARCS Section 5.2 wavelength range: 130 nm - 50,000 nm for cool stars
@@ -119,6 +123,7 @@ def main() -> None:
     M_H = 0.0           # Overall metallicity [M/H] [dex]
     alpha_M = 0.0       # Alpha-element enhancement [alpha/M] [dex]
     C_M = 0.0           # Carbon abundance offset [C/M] [dex]
+    O_M = None          # Optional oxygen [O/M] [dex] (None = follows [alpha/M])
     vmicro = 2.0        # Microturbulent velocity [km/s]
     use_gpu = True      # Use GPU if available (requires CUDA/CuPy)
     molecules = [
@@ -141,8 +146,9 @@ def main() -> None:
         "HCN",
         "C2H2",
     ]
-    output_file = f"model_t{Teff:.0f}_g{logg:.2f}_m{M_H:.2f}_am{alpha_M:.2f}_cm{C_M:.2f}_vm{vmicro:.2f}.atm"
-    marcs_output_file = f"model_t{Teff:.0f}_g{logg:.2f}_m{M_H:.2f}_am{alpha_M:.2f}_cm{C_M:.2f}_vm{vmicro:.2f}.mod"
+    om_tag = "" if O_M is None else f"_om{O_M:.2f}"
+    output_file = f"model_t{Teff:.0f}_g{logg:.2f}_m{M_H:.2f}_am{alpha_M:.2f}_cm{C_M:.2f}{om_tag}_vm{vmicro:.2f}.atm"
+    marcs_output_file = f"model_t{Teff:.0f}_g{logg:.2f}_m{M_H:.2f}_am{alpha_M:.2f}_cm{C_M:.2f}{om_tag}_vm{vmicro:.2f}.mod"
 
     calculate_model_atmosphere(
         Teff=Teff,
@@ -150,6 +156,7 @@ def main() -> None:
         M_H=M_H,
         alpha_M=alpha_M,
         C_M=C_M,
+        O_M=O_M,
         vmicro=vmicro,
         molecules=molecules,
         output_path=output_file,

@@ -20,11 +20,12 @@ from sphera import calculate_model_atmosphere
 def main() -> None:
     """Configure input parameters and run a single stellar model atmosphere."""
     # Stellar & atmospheric parameters (all lowercase variables; M_H/C_M are only uppercase in the API signature)
-    teff = 4500.0              # Effective temperature [K]
-    logg = 1.5                 # Surface gravity log10(g [cm/s^2])
+    teff = 2500.0              # Effective temperature [K]
+    logg = 5.5                 # Surface gravity log10(g [cm/s^2])
     m_h = 0.0                  # Overall metallicity [M/H] [dex]
     alpha_m = 0.0              # Alpha-element enhancement [alpha/M] [dex]
     c_m = 0.0                  # Carbon abundance offset [C/M] [dex]
+    o_m = None                 # Optional oxygen [O/M] [dex] (None = follows [alpha/M]; float overrides O relative to [M/H])
     vmicro = 2.0               # Microturbulent velocity [km/s]
     mass_msun = 1.0            # Stellar mass [Msun] (used for spherical extension)
     resolving_power = 20000.0  # Opacity-sampling spectral resolution (10000.0 for faster runs)
@@ -45,7 +46,8 @@ def main() -> None:
     ]
 
     # Output filenames (saved inside WORK_DIR if relative, or anywhere if absolute)
-    stem = f"example_t{teff:.0f}_g{logg:+.2f}_m{m_h:+.2f}_am{alpha_m:+.2f}_cm{c_m:+.2f}_vm{vmicro:.2f}"
+    om_tag = "" if o_m is None else f"_om{o_m:+.2f}"
+    stem = f"example_t{teff:.0f}_g{logg:+.2f}_m{m_h:+.2f}_am{alpha_m:+.2f}_cm{c_m:+.2f}{om_tag}_vm{vmicro:.2f}"
     output_atm = os.path.join(WORK_DIR, f"{stem}.atm")
     output_mod = os.path.join(WORK_DIR, f"{stem}.mod")
 
@@ -55,6 +57,7 @@ def main() -> None:
         M_H=m_h,
         alpha_M=alpha_m,
         C_M=c_m,
+        O_M=o_m,
         vmicro=vmicro,
         molecules=molecules,
         output_path=output_atm,

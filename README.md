@@ -39,6 +39,7 @@ SPHERA computes self-consistent atmospheric temperature–pressure–radius stru
   - `[M/H]`: uniform dex shift applied to all metals ($Z \ge 3$).
   - `[alpha/M]`: additional dex shift applied to MARCS $\alpha$-elements $\{8, 10, 12, 14, 16, 18, 20, 22\}$ (`O, Ne, Mg, Si, S, Ar, Ca, Ti`).
   - `[C/M]`: additional dex shift applied to carbon (`Z = 6`).
+  - `[O/M]` (optional, `O_M=None` by default): when `None`, oxygen (`Z = 8`) follows `[alpha/M]` (`[O/alpha] = 0`); when set to a float, oxygen is set directly relative to metallicity ($\log\varepsilon(\mathrm{O}) = \log\varepsilon_\odot(\mathrm{O}) + [\mathrm{M/H}] + [\mathrm{O/M}]$), changing `[O/alpha] = [O/M] - [alpha/M]` while all other $\alpha$-elements retain `[alpha/M]`.
 - **Chemical Equilibrium Network**:
   - Covers **92 elements** ($Z = 1\text{..}92$) across neutral, singly ionized, and doubly ionized stages (`I, II, III`).
   - Includes **6 negative ions** ($\text{H}^-, \text{C}^-, \text{O}^-, \text{F}^-, \text{S}^-, \text{Cl}^-$).
@@ -176,6 +177,7 @@ model = calculate_model_atmosphere(
     M_H=0.0,
     alpha_M=0.0,
     C_M=0.0,
+    O_M=None,                        # Optional: set float (e.g. +0.1) to override [O/M] independently of [alpha/M]
     vmicro=2.0,
     molecules=molecules,
     output_path="my_model.atm",      # Writes validated ATLAS9 .atm and MARCS .mod

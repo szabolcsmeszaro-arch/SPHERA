@@ -24,8 +24,8 @@ def write_atlas9_model(model: AtmosphereModel, output_path: str) -> str:
     lines.append(f"TEFF {model.teff:7.0f}.  GRAVITY {model.logg:8.5f} LTE ")
     conv_tag = "CONV" if model.converged else "NOCONV"
     lines.append(
-        f"TITLE  SPHERA 1D SPH OS [M/H]={ab.m_h:+.2f} [A/M]={ab.alpha_m:+.2f} "
-        f"[C/M]={ab.c_m:+.2f} {conv_tag} F={model.max_flux_err_pct:.2f}% D={model.max_div_err_pct:.2f}%"
+        f"TITLE  SPHERA [M/H]={ab.m_h:+.2f} [A/M]={ab.alpha_m:+.2f} "
+        f"[C/M]={ab.c_m:+.2f} [O/M]={ab.o_m:+.2f} {conv_tag} F={model.max_flux_err_pct:.2f}% D={model.max_div_err_pct:.2f}%"
     )
     lines.append("OPACITY IFOP 1 1 1 1 1 1 1 1 1 1 1 1 1 0 1 0 0 0 0 0")
     lines.append(f"CONVECTION ON   {ALPHA_MLT:4.2f} TURBULENCE OFF  0.00  0.00  0.00  0.00")

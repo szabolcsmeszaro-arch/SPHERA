@@ -1,7 +1,7 @@
 """Solar reference abundances (Grevesse, Asplund & Sauval 2007) and abundance scaling."""
 
 from dataclasses import dataclass
-from typing import Dict
+from typing import Dict, Optional
 import numpy as np
 
 ELEMENT_SYMBOLS = [
@@ -62,6 +62,8 @@ class AbundanceTable:
     m_h: float
     alpha_m: float
     c_m: float
+    o_m: float                   # Effective [O/M] (equals alpha_m unless overridden)
+    o_alpha: float               # Effective [O/alpha] = [O/M] - [alpha/M]
     log_eps: np.ndarray          # log10(N_Z / N_H) + 12, shape (100,)
     ratio_to_h: np.ndarray       # N_Z / N_H, shape (100,)
     num_frac: np.ndarray         # N_Z / sum(N_Z'), shape (100,)
@@ -75,8 +77,20 @@ class AbundanceTable:
     c_to_o: float                # C/O number ratio
 
 
-def build_abundances(m_h: float = 0.0, alpha_m: float = 0.0, c_m: float = 0.0) -> AbundanceTable:
-    """Construct scaled elemental abundances from solar GAS07 composition."""
+def build_abundances(
+    m_h: float = 0.0,
+    alpha_m: float = 0.0,
+    c_m: float = 0.0,
+    o_m: Optional[float] = None,
+) -> AbundanceTable:
+    """Construct scaled elemental abundances from solar GAS07 composition.
+
+    Oxygen (Z=8) remains in ``ALPHA_ELEMENTS``: when ``o_m`` is ``None``,
+    O scales with ``m_h + alpha_m`` (so ``[O/M] = alpha_m`` and ``[O/alpha] = 0``).
+    When ``o_m`` is given, O is set directly to ``SOLAR_LOG_EPS[8] + m_h + o_m``,
+    changing ``[O/M]`` relative to metallicity while other alpha elements keep
+    ``alpha_m`` (yielding ``[O/alpha] = o_m - alpha_m``).
+    """
     log_eps = SOLAR_LOG_EPS.copy()
     for z in range(3, 100):
         if log_eps[z] <= -90.0:
@@ -86,6 +100,12 @@ def build_abundances(m_h: float = 0.0, alpha_m: float = 0.0, c_m: float = 0.0) -
             log_eps[z] += alpha_m
         if z == 6:
             log_eps[z] += c_m
+
+    if o_m is not None:
+        log_eps[8] = SOLAR_LOG_EPS[8] + m_h + float(o_m)
+
+    eff_o_m = float(alpha_m) if o_m is None else float(o_m)
+    o_alpha = eff_o_m - float(alpha_m)
 
     ratio_to_h = np.zeros(100, dtype=np.float64)
     active = log_eps > -90.0
@@ -110,6 +130,8 @@ def build_abundances(m_h: float = 0.0, alpha_m: float = 0.0, c_m: float = 0.0) -
         m_h=float(m_h),
         alpha_m=float(alpha_m),
         c_m=float(c_m),
+        o_m=eff_o_m,
+        o_alpha=o_alpha,
         log_eps=log_eps,
         ratio_to_h=ratio_to_h,
         num_frac=num_frac,

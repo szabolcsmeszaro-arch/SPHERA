@@ -67,7 +67,7 @@ def write_marcs_model(model: AtmosphereModel, output_path: str) -> str:
     model_id = (
         f"s{model.teff:.0f}_g{model.logg:+.1f}_m{model.mass_msun:.1f}_"
         f"t{int(round(model.vmicro_kms)):02d}_x3_"
-        f"z{ab.m_h:+.2f}_a{ab.alpha_m:+.2f}_c{ab.c_m:+.2f}_n+0.00_o{ab.alpha_m:+.2f}_r+0.00_s+0.00"
+        f"z{ab.m_h:+.2f}_a{ab.alpha_m:+.2f}_c{ab.c_m:+.2f}_n+0.00_o{ab.o_m:+.2f}_r+0.00_s+0.00"
     )
 
     conv_str = "CONVERGED" if model.converged else "NOT CONVERGED"
