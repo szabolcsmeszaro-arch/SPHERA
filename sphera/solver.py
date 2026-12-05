@@ -86,7 +86,9 @@ class AtmosphereModel:
     H_surf_lam: np.ndarray
     eos_states: List[EOSState]
     converged: bool = True
-
+    T_init: Optional[np.ndarray] = None
+    tau_500: Optional[np.ndarray] = None
+    opacity_breakdown: Optional[Dict[str, np.ndarray]] = None
 
 class OpacityEngine:
     """Combines continuum, atomic gfall Voigt, and ExoMol molecular OS opacities."""
@@ -561,6 +563,7 @@ def solve_model_atmosphere(
 
     print(f"[Solver] Constructing spherical gray + convective-adiabatic starting model (Teff={Teff:.0f} K, logg={logg:.2f})...")
     hse = _build_starting_model(Teff, logg, mass_msun, tau_ross, opacity_engine)
+    T_init_start = hse.T.copy()
     T = hse.T.copy()
     P_gas = hse.P_gas.copy()
     r = hse.r.copy()
@@ -573,8 +576,8 @@ def solve_model_atmosphere(
 
     flux_target_bol = SIGMA_SB * (Teff ** 4)
     stages = [
-        ("Stage 1 (Coarse OS)", 4, 35, 5.0e-3, 0.5, 0.07),
-        ("Stage 2 (Full OS)", 1, 25, 5.0e-3, 0.5, 0.035),
+        ("Stage 1 (Coarse OS)", 4, 200, 5.0e-3, 0.5, 0.07),
+        ("Stage 2 (Full OS)", 1, 100, 5.0e-3, 0.5, 0.035),
     ]
     best_stage2_state = None
 
@@ -941,6 +944,57 @@ def solve_model_atmosphere(
             T, P_gas, r, hse.R1, Teff, k_switch, rt_final, F_conv_mid
         )
 
+    wl_500 = np.array([500.0], dtype=np.float64)
+    chi5_vol = np.empty(Nd, dtype=np.float64)
+    for k in range(Nd):
+        kap5, sig5 = compute_continuum_opacity(wl_500, eos_states[k])
+        chi5_vol[k] = float(kap5[0] + sig5[0])
+    ln_t72 = np.log(tau_ross)
+    f5 = tau_ross * chi5_vol / np.maximum(rho * chi_ross, 1.0e-35)
+    tau_500_arr = np.empty(Nd, dtype=np.float64)
+    tau_500_arr[0] = f5[0]
+    for k in range(1, Nd):
+        tau_500_arr[k] = tau_500_arr[k - 1] + 0.5 * (ln_t72[k] - ln_t72[k - 1]) * (f5[k - 1] + f5[k])
+    
+    target_lgtau = (-4.0, -1.0, 0.0, 1.0)
+    sel_indices = sorted({int(np.argmin(np.abs(log_tau_ross - lg_t))) for lg_t in target_lgtau})
+    bd_stride = 4 if len(wl_full_nm) >= 4 else 1
+    bd_sl = slice(None, None, bd_stride)
+    wl_bd = np.ascontiguousarray(wl_full_nm[bd_sl], dtype=np.float64)
+
+    n_sel = len(sel_indices)
+    kap_cont_bd = np.empty((n_sel, len(wl_bd)), dtype=np.float64)
+    kap_atom_bd = np.zeros((n_sel, len(wl_bd)), dtype=np.float64)
+    kap_mol_bd = np.zeros((n_sel, len(wl_bd)), dtype=np.float64)
+    sig_scat_bd = np.empty((n_sel, len(wl_bd)), dtype=np.float64)
+
+    for i_s, k_idx in enumerate(sel_indices):
+        tk = float(T[k_idx])
+        pk = float(P_gas[k_idx])
+        stk = eos_states[k_idx]
+        kc, sc = compute_continuum_opacity(wl_bd, stk)
+        kap_cont_bd[i_s] = kc
+        sig_scat_bd[i_s] = sc
+        if atomic_table is not None:
+            kap_atom_bd[i_s] = atomic_table.evaluate(tk, pk, lam_slice=bd_sl)
+        mol_sum = np.zeros_like(wl_bd)
+        for m_name, mtab in mol_tables.items():
+            nm = stk.n_mol.get(m_name, 0.0)
+            if nm > 1.0e-20:
+                mol_sum += nm * mtab.cross_section(tk, pk, lam_slice=bd_sl)
+        kap_mol_bd[i_s] = mol_sum
+
+    opacity_breakdown_data = {
+        "layer_idx": np.asarray(sel_indices, dtype=np.int32),
+        "log_tau_ross": log_tau_ross[sel_indices],
+        "T": T[sel_indices],
+        "wl_nm": wl_bd,
+        "kappa_cont": kap_cont_bd,
+        "kappa_atom": kap_atom_bd,
+        "kappa_mol": kap_mol_bd,
+        "sigma_scat": sig_scat_bd,
+    }
+
     status_str = "CONVERGED" if stage2_converged else "NOT CONVERGED"
     print(
         f"[Solver] Complete in {time.time() - t_start:.1f}s ({total_iters} iters) [{status_str}]: "
@@ -981,4 +1035,7 @@ def solve_model_atmosphere(
         H_surf_lam=H_surf_lam_cpu,
         eos_states=eos_states,
         converged=stage2_converged,
+        T_init=T_init_start,
+        tau_500=tau_500_arr,
+        opacity_breakdown=opacity_breakdown_data,
     )

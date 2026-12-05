@@ -5,6 +5,7 @@ Atomic line opacities are read from gfall08oct17.dat; molecular opacities are
 automatically downloaded from the ExoMol database if not present locally.
 """
 
+import io
 import os
 import sys
 import time
@@ -25,6 +26,27 @@ from sphera.radiative_transfer import build_wavelength_grid
 from sphera.solver import AtmosphereModel, solve_model_atmosphere
 
 
+class _TeeStream(io.TextIOBase):
+    """Mirror writes to both the primary terminal stream and a log file."""
+
+    def __init__(self, primary: io.TextIOBase, log_file: io.TextIOBase) -> None:
+        super().__init__()
+        self._primary = primary
+        self._log_file = log_file
+
+    def write(self, s: str) -> int:
+        if not s:
+            return 0
+        self._primary.write(s)
+        self._log_file.write(s)
+        self._log_file.flush()
+        return len(s)
+
+    def flush(self) -> None:
+        self._primary.flush()
+        self._log_file.flush()
+
+
 def calculate_model_atmosphere(
     Teff: float,
     logg: float,
@@ -40,112 +62,127 @@ def calculate_model_atmosphere(
     resolving_power: float = 20000.0,
     use_gpu: bool = True,
     O_M: Optional[float] = None,
+    log_path: Optional[str] = None,
 ) -> AtmosphereModel:
     """Compute a 1D spherical LTE opacity-sampling stellar model atmosphere."""
     t_total_start = time.perf_counter()
     if work_dir is None:
         work_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-    gfall_path = os.path.join(work_dir, "gfall08oct17.dat")
-    if not os.path.exists(gfall_path):
-        raise FileNotFoundError(f"Required atomic line list not found: {gfall_path}")
-
-    abund = build_abundances(m_h=M_H, alpha_m=alpha_M, c_m=C_M, o_m=O_M)
-    print("=" * 72)
-    print(f"SPHERA | 1D Spherical OS Stellar Atmosphere | Teff={Teff:.0f} K, logg={logg:.2f}")
-    print(
-        f"  [M/H]={M_H:+.2f}, [alpha/M]={alpha_M:+.2f}, [C/M]={C_M:+.2f}, "
-        f"[O/M]={abund.o_m:+.2f} ([O/alpha]={abund.o_alpha:+.2f}), vmicro={vmicro:.2f} km/s"
-    )
-    print(f"  Molecules ({len(molecules)}): {', '.join(molecules)}")
-    print("=" * 72)
-
-    print(f"[Abund] X={abund.x_mass:.4f}, Y={abund.y_mass:.4f}, Z={abund.z_mass:.5f}, C/O={abund.c_to_o:.3f}")
-
-    # MARCS Section 5.2 wavelength range: 130 nm - 50,000 nm for cool stars
-    wl_min_nm = 91.0 if Teff > 3500.0 else 130.0
-    wl_nm, _ = build_wavelength_grid(wl_min_nm=wl_min_nm, wl_max_nm=50000.0, resolving_power=resolving_power)
-    print(f"[Grid] OS wavelength grid: {wl_nm[0]:.1f} - {wl_nm[-1]:.1f} nm ({len(wl_nm):,} pts, R={resolving_power:.0f})")
-
-    # Load / pre-tabulate Kurucz atomic line opacities
-    eos = EOSSolver(abund)
-    gfall_data = load_gfall_lines(gfall_path)
-    atomic_table = AtomicOpacityTable.build(gfall_data, wl_nm, eos, abund, vmicro_kms=vmicro)
-
-    # Load / download ExoMol molecular opacities
-    mol_tables = load_molecular_opacities(molecules, work_dir, wl_nm, vmicro_kms=vmicro)
-
-    # Solve coupled spherical atmosphere
-    model = solve_model_atmosphere(
-        Teff=Teff,
-        logg=logg,
-        abund=abund,
-        vmicro_kms=vmicro,
-        molecules=molecules,
-        wl_full_nm=wl_nm,
-        atomic_table=atomic_table,
-        mol_tables=mol_tables,
-        mass_msun=mass_msun,
-        use_gpu=use_gpu,
-    )
-
+    resolved_atm: Optional[str] = None
     if output_path is not None:
-        if not os.path.isabs(output_path):
-            output_path = os.path.join(work_dir, output_path)
-        write_atlas9_model(model, output_path)
-        parse_and_validate_atlas9(output_path)
-        print(f"[Output] Validated ATLAS9 model written to: {output_path}")
-        if marcs_output_path is None:
-            marcs_output_path = os.path.splitext(output_path)[0] + ".mod"
+        resolved_atm = output_path if os.path.isabs(output_path) else os.path.join(work_dir, output_path)
 
+    resolved_mod: Optional[str] = None
     if marcs_output_path is not None:
-        if not os.path.isabs(marcs_output_path):
-            marcs_output_path = os.path.join(work_dir, marcs_output_path)
-        write_marcs_model(model, marcs_output_path)
-        parse_and_validate_marcs(marcs_output_path)
-        print(f"[Output] Validated MARCS model written to:  {marcs_output_path}")
+        resolved_mod = (
+            marcs_output_path if os.path.isabs(marcs_output_path) else os.path.join(work_dir, marcs_output_path)
+        )
+    elif resolved_atm is not None:
+        resolved_mod = os.path.splitext(resolved_atm)[0] + ".mod"
 
-    status_str = "CONVERGED" if model.converged else "NOT CONVERGED"
-    print(
-        f"[Status] {status_str} | accuracy: max|flux|={model.max_flux_err_pct:.2f}%, "
-        f"max|div|={model.max_div_err_pct:.2f}% ({model.n_iterations} iters)"
-    )
+    if log_path is None:
+        base_out = resolved_atm or resolved_mod
+        if base_out is not None:
+            log_path = os.path.splitext(base_out)[0] + ".log"
 
-    total_elapsed = time.perf_counter() - t_total_start
-    print(f"[Timing] Total calculation time: {total_elapsed:.2f}s ({int(total_elapsed // 60)}m {total_elapsed % 60:.1f}s)")
-    return model
+    resolved_log: Optional[str] = None
+    if log_path is not None:
+        resolved_log = log_path if os.path.isabs(log_path) else os.path.join(work_dir, log_path)
+        os.makedirs(os.path.dirname(os.path.abspath(resolved_log)), exist_ok=True)
+
+    orig_stdout = sys.stdout
+    log_fh = open(resolved_log, "w", encoding="utf-8") if resolved_log is not None else None
+    if log_fh is not None:
+        sys.stdout = _TeeStream(orig_stdout, log_fh)
+
+    try:
+        gfall_path = os.path.join(work_dir, "gfall08oct17.dat")
+        if not os.path.exists(gfall_path):
+            raise FileNotFoundError(f"Required atomic line list not found: {gfall_path}")
+
+        abund = build_abundances(m_h=M_H, alpha_m=alpha_M, c_m=C_M, o_m=O_M)
+        print("=" * 72)
+        print(f"SPHERA | 1D Spherical OS Stellar Atmosphere | Teff={Teff:.0f} K, logg={logg:.2f}")
+        print(
+            f"  [M/H]={M_H:+.2f}, [alpha/M]={alpha_M:+.2f}, [C/M]={C_M:+.2f}, "
+            f"[O/M]={abund.o_m:+.2f} ([O/alpha]={abund.o_alpha:+.2f}), vmicro={vmicro:.2f} km/s"
+        )
+        print(f"  Molecules ({len(molecules)}): {', '.join(molecules)}")
+        print("=" * 72)
+        print(f"[Abund] X={abund.x_mass:.4f}, Y={abund.y_mass:.4f}, Z={abund.z_mass:.5f}, C/O={abund.c_to_o:.3f}")
+
+        # MARCS Section 5.2 wavelength range: 130 nm - 50,000 nm for cool stars
+        wl_min_nm = 91.0 if Teff > 3500.0 else 130.0
+        wl_nm, _ = build_wavelength_grid(wl_min_nm=wl_min_nm, wl_max_nm=50000.0, resolving_power=resolving_power)
+        print(f"[Grid] OS wavelength grid: {wl_nm[0]:.1f} - {wl_nm[-1]:.1f} nm ({len(wl_nm):,} pts, R={resolving_power:.0f})")
+
+        # Load / pre-tabulate Kurucz atomic line opacities
+        eos = EOSSolver(abund)
+        gfall_data = load_gfall_lines(gfall_path)
+        atomic_table = AtomicOpacityTable.build(gfall_data, wl_nm, eos, abund, vmicro_kms=vmicro)
+
+        # Load / download ExoMol molecular opacities
+        mol_tables = load_molecular_opacities(molecules, work_dir, wl_nm, vmicro_kms=vmicro)
+
+        # Solve coupled spherical atmosphere
+        model = solve_model_atmosphere(
+            Teff=Teff,
+            logg=logg,
+            abund=abund,
+            vmicro_kms=vmicro,
+            molecules=molecules,
+            wl_full_nm=wl_nm,
+            atomic_table=atomic_table,
+            mol_tables=mol_tables,
+            mass_msun=mass_msun,
+            use_gpu=use_gpu,
+        )
+
+        if resolved_atm is not None:
+            os.makedirs(os.path.dirname(os.path.abspath(resolved_atm)), exist_ok=True)
+            write_atlas9_model(model, resolved_atm)
+            parse_and_validate_atlas9(resolved_atm)
+            print(f"[Output] Validated ATLAS9 model written to: {resolved_atm}")
+
+        if resolved_mod is not None:
+            os.makedirs(os.path.dirname(os.path.abspath(resolved_mod)), exist_ok=True)
+            write_marcs_model(model, resolved_mod)
+            parse_and_validate_marcs(resolved_mod)
+            print(f"[Output] Validated MARCS model written to: {resolved_mod}")
+
+        status_str = "CONVERGED" if model.converged else "NOT CONVERGED"
+        print(
+            f"[Status] {status_str} | accuracy: max|flux|={model.max_flux_err_pct:.2f}%, "
+            f"max|div|={model.max_div_err_pct:.2f}% ({model.n_iterations} iters)"
+        )
+        total_elapsed = time.perf_counter() - t_total_start
+        print(f"[Timing] Total calculation time: {total_elapsed:.2f}s ({int(total_elapsed // 60)}m {total_elapsed % 60:.1f}s)")
+        if resolved_log is not None:
+            print(f"[Output] Screen log written to: {resolved_log}")
+        return model
+    finally:
+        sys.stdout = orig_stdout
+        if log_fh is not None:
+            log_fh.close()
 
 
 def main() -> None:
     """Set stellar parameters and molecular species directly here (no CLI)."""
-    Teff = 2500.0       # Effective temperature [K] (supports < 3000 K)
-    logg = -0.5         # Surface gravity log10(g [cm/s^2]) (supports < 0)
-    M_H = 0.0           # Overall metallicity [M/H] [dex]
-    alpha_M = 0.0       # Alpha-element enhancement [alpha/M] [dex]
-    C_M = 0.0           # Carbon abundance offset [C/M] [dex]
-    O_M = None          # Optional oxygen [O/M] [dex] (None = follows [alpha/M])
-    vmicro = 2.0        # Microturbulent velocity [km/s]
-    use_gpu = True      # Use GPU if available (requires CUDA/CuPy)
+    Teff = 2500.0   # Effective temperature [K] (supports < 3000 K)
+    logg = -0.5     # Surface gravity log10(g [cm/s^2]) (supports < 0)
+    M_H = 0.0       # Overall metallicity [M/H] [dex]
+    alpha_M = 0.0   # Alpha-element enhancement [alpha/M] [dex]
+    C_M = 0.0       # Carbon abundance offset [C/M] [dex]
+    O_M = None      # Optional oxygen [O/M] [dex] (None = follows [alpha/M])
+    vmicro = 2.0    # Microturbulent velocity [km/s]
+    use_gpu = True  # Use GPU if available (requires CUDA/CuPy)
+
     molecules = [
-        "H2O",
-        "TiO",
-        "VO",
-        "ZrO",
-        "CO",
-        "OH",
-        "CN",
-        "CH",
-        "NH",
-        "SiO",
-        "SiH",
-        "MgH",
-        "CaH",
-        "FeH",
-        "C2",
-        "C3",
-        "HCN",
-        "C2H2",
+        "H2O", "TiO", "VO", "ZrO", "CO", "OH", "CN", "CH", "NH",
+        "SiO", "SiH", "MgH", "CaH", "FeH", "C2", "C3", "HCN", "C2H2",
     ]
+
     om_tag = "" if O_M is None else f"_om{O_M:.2f}"
     output_file = f"model_t{Teff:.0f}_g{logg:.2f}_m{M_H:.2f}_am{alpha_M:.2f}_cm{C_M:.2f}{om_tag}_vm{vmicro:.2f}.atm"
     marcs_output_file = f"model_t{Teff:.0f}_g{logg:.2f}_m{M_H:.2f}_am{alpha_M:.2f}_cm{C_M:.2f}{om_tag}_vm{vmicro:.2f}.mod"
@@ -167,3 +204,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+    

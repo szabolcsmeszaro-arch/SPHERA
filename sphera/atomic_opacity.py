@@ -4,6 +4,7 @@ import hashlib
 import math
 import os
 import time
+import requests
 from typing import Optional, Tuple
 import numpy as np
 
@@ -25,6 +26,50 @@ except ImportError:
 
     prange = range
 
+GFALL_URL = "http://kurucz.harvard.edu/linelists/gfnew/gfall08oct17.dat"
+
+def ensure_gfall_file(gfall_path: str, url: str = GFALL_URL) -> str:
+    """Download gfall08oct17.dat atomically if missing or empty."""
+    if os.path.exists(gfall_path) and os.path.getsize(gfall_path) > 0:
+        return gfall_path
+
+    os.makedirs(os.path.dirname(os.path.abspath(gfall_path)), exist_ok=True)
+    part_path = gfall_path + ".part"
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; SPHERA/2.0)"}
+
+    print(f"[Atomic] Downloading {url} -> {gfall_path}")
+    try:
+        with requests.get(url, headers=headers, stream=True, timeout=180) as resp:
+            resp.raise_for_status()
+            total = int(resp.headers.get("content-length", 0))
+            downloaded = 0
+            last_pct = -20
+
+            with open(part_path, "wb") as out:
+                for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                    if not chunk:
+                        continue
+                    out.write(chunk)
+                    downloaded += len(chunk)
+                    if total > 0:
+                        pct = int(100 * downloaded / total)
+                        if pct >= last_pct + 20:
+                            last_pct = pct
+                            print(
+                                f"[Atomic] {os.path.basename(gfall_path)}: "
+                                f"{pct}% ({downloaded / 1e6:.1f}/{total / 1e6:.1f} MB)"
+                            )
+
+        os.replace(part_path, gfall_path)
+    except Exception:
+        if os.path.exists(part_path):
+            try:
+                os.remove(part_path)
+            except OSError:
+                pass
+        raise
+
+    return gfall_path
 
 def air_to_vacuum_nm(wl_air_nm: np.ndarray) -> np.ndarray:
     """Convert air wavelengths (> 200 nm) to vacuum using Birch & Downs (1994)."""
