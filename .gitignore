@@ -36,3 +36,8 @@ _verify_*/
 *.pdf
 *.png
 *.zip
+~$n check depth.docx
+~$n check depth.docx
+.gitignore
+example_t4000_g+1.00_m+0.00_am+0.00_cm+0.00_vm2.00.log
+.licenses/literature_search_arxiv_LICENSE.txt

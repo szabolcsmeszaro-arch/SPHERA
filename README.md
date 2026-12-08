@@ -208,14 +208,10 @@ model = calculate_model_atmosphere(
 print(model.converged, model.max_flux_err_pct, model.max_div_err_pct)
 ```
 
-### 3. Run the Standalone Entry Script
-Edit parameters inside `main()` in [sphera/runner.py](sphera/runner.py) and run either:
+### 3. Run the Example Script
+Edit parameters inside `example.py()` and run:
 ```bash
-python sphera.py
-```
-or directly:
-```bash
-python sphera/runner.py
+python example.py
 ```
 
 ### 4. Batch MARCS Comparison Runner (`batch_compare_models.py`)
