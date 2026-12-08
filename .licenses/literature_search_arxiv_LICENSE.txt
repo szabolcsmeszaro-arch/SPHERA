@@ -1,0 +1,3 @@
+literature-search-arxiv notice:
+Retrieved arXiv:1403.1062 (Magic, Weiss & Asplund 2015, A&A 573, A89) source archive via the literature-search-arxiv utility script on 2026-12-06.
+Please review the arXiv API Terms of Use at https://info.arxiv.org/help/api/index.html and verify individual paper licenses before redistribution.

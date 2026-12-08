@@ -14,11 +14,10 @@ __all__ = [
     "C2_CM_K",
     "EV_TO_ERG",
     "EV_TO_CM1",
-    "CM1_TO_EV",
     "SIGMA_THOMSON",
-    "ALPHA_FINE",
     "A0_BOHR",
     "RYD_EV",
+    "RYD_H_EV",
     "PI",
 ]
 
@@ -38,10 +37,9 @@ R_SUN = 6.957e10                # cm
 
 C2_CM_K = H_PLANCK * C_LIGHT / K_BOLTZ  # 1.438776877... cm * K
 EV_TO_ERG = 1.602176634e-12             # erg / eV
-CM1_TO_EV = 1.239841984e-4              # eV / cm^-1
-EV_TO_CM1 = 1.0 / CM1_TO_EV
+EV_TO_CM1 = 1.0 / 1.239841984e-4        # cm^-1 / eV
 
 SIGMA_THOMSON = 6.6524587321e-25        # cm^2
-ALPHA_FINE = 7.2973525693e-3
 A0_BOHR = 5.29177210903e-9              # cm
 RYD_EV = 13.605693122994                # eV
+RYD_H_EV = RYD_EV / (1.0 + M_ELECTRON / (1.007276466621 * M_U))  # reduced-mass H I Rydberg [eV]

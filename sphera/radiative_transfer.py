@@ -5,7 +5,7 @@ import math
 from typing import Optional, Tuple
 import numpy as np
 
-from .constants import C2_CM_K, C_LIGHT, H_PLANCK, K_BOLTZ, PI
+from .constants import C2_CM_K, C_LIGHT, H_PLANCK, PI
 
 try:
     from numba import njit, prange
@@ -14,6 +14,8 @@ except ImportError:
     HAS_NUMBA = False
 
     def njit(*args, **kwargs):
+        if len(args) == 1 and callable(args[0]) and not kwargs:
+            return args[0]
         def wrapper(func):
             return func
         return wrapper
@@ -127,6 +129,7 @@ def _spherical_feautrier_kernel(
     mu_weights_J: np.ndarray,# (Nd, Nray) trapezoidal quadrature weights for int_0^1 (...) dmu
     mu_weights_K: np.ndarray,# (Nd, Nray) quadrature weights for int_0^1 mu^2 (...) dmu
     mu_weights_H_mid: np.ndarray, # (Nd-1, Nray) quadrature weights for int_0^1 mu (...) dmu at r_{k+1/2}
+    mu_weights_H_surf: np.ndarray, # (Nray,) quadrature weights for int_0^1 mu (...) dmu at r_0
     kappa: np.ndarray,       # (Nd, Nlam) [cm^-1]
     sigma: np.ndarray,       # (Nd, Nlam) [cm^-1]
     B_lam: np.ndarray,       # (Nd, Nlam)
@@ -169,6 +172,10 @@ def _spherical_feautrier_kernel(
         d = np.empty(Nd, dtype=np.float64)
         dtau = np.empty(Nd, dtype=np.float64)
         lam_diag = np.empty(Nd, dtype=np.float64)
+        e_plus = np.empty(Nd, dtype=np.float64)
+        t_plus = np.empty(Nd, dtype=np.float64)
+        ds_ray = np.empty(Nd, dtype=np.float64)
+        sf_ray = np.empty(Nd, dtype=np.float64)
 
         dtau_all = np.empty((Nray, Nd), dtype=np.float64)
         w_all = np.empty((Nray, Nd), dtype=np.float64)
@@ -201,14 +208,15 @@ def _spherical_feautrier_kernel(
                 dB_dtau_bot = dBdT_lam[Nd - 1, lam_i] * dT_dr_bot / chi[Nd - 1]
 
             H_surf = 0.0
-            n_scat_iter = 10 if max_scat > 1.0e-3 else 1
+            n_scat_iter = 60 if max_scat > 1.0e-3 else 1
+            for k in range(Nd):
+                lam_diag[k] = 0.0
 
             for sc_it in range(n_scat_iter):
                 for k in range(Nd):
                     S_col[k] = eps[k] * B_col[k] + (1.0 - eps[k]) * J_cur[k]
                     J_fs[k] = 0.0
                     K_cur[k] = 0.0
-                    lam_diag[k] = 0.0
                 for k in range(Nd - 1):
                     H_mid[k] = 0.0
                 H_surf = 0.0
@@ -258,7 +266,7 @@ def _spherical_feautrier_kernel(
 
                         _solve_tridiag_inplace(a, b, c, d, Kmax + 1)
 
-                        H_surf += mu_grid[0, j] * mu_weights_J[0, j] * d[0]
+                        H_surf += mu_weights_H_surf[j] * d[0]
                         for k in range(Kmax + 1):
                             J_fs[k] += mu_weights_J[k, j] * d[k]
                             K_cur[k] += mu_weights_K[k, j] * d[k]
@@ -302,11 +310,33 @@ def _spherical_feautrier_kernel(
                             c[Kmax] = 0.0
                             d[Kmax] = 0.5 * dtL * dtL * S_col[Kmax]
 
-                        lam_diag[0] += mu_weights_J[0, j] / (1.0 + 2.0 / dt0 + 2.0 / (dt0 * dt0))
+                        # Exact Rybicki-Hummer (1991) symmetric M-matrix diagonal of Lambda* (zero subtraction)
+                        ds_ray[0] = 1.0 + 0.5 * dt0
+                        sf_ray[0] = 0.5 * dt0
                         for k in range(1, Kmax):
-                            dtavg = 0.5 * (dtau_all[j, k - 1] + dtau_all[j, k])
-                            lam_diag[k] += mu_weights_J[k, j] * (dtavg / b[k])
-                        lam_diag[Kmax] += mu_weights_J[Kmax, j] / (1.0 + 2.0 / (dtL * dtL))
+                            dk = 0.5 * (dtau_all[j, k - 1] + dtau_all[j, k])
+                            ds_ray[k] = dk
+                            sf_ray[k] = dk
+                        ds_ray[Kmax] = (1.0 + 0.5 * dtL) if is_core_ray[j] == 1 else (0.5 * dtL)
+                        sf_ray[Kmax] = 0.5 * dtL
+
+                        t_plus[0] = 0.0
+                        e_plus[0] = ds_ray[0]
+                        for k in range(1, Kmax + 1):
+                            Kk = 1.0 / dtau_all[j, k - 1]
+                            ep_prev = e_plus[k - 1]
+                            tp_k = Kk * ep_prev / (ep_prev + Kk)
+                            t_plus[k] = tp_k
+                            e_plus[k] = ds_ray[k] + tp_k
+
+                        t_m = 0.0
+                        e_m = ds_ray[Kmax]
+                        lam_diag[Kmax] += mu_weights_J[Kmax, j] * (sf_ray[Kmax] / (ds_ray[Kmax] + t_plus[Kmax]))
+                        for k in range(Kmax - 1, -1, -1):
+                            Kk = 1.0 / dtau_all[j, k]
+                            t_m = Kk * e_m / (e_m + Kk)
+                            e_m = ds_ray[k] + t_m
+                            lam_diag[k] += mu_weights_J[k, j] * (sf_ray[k] / (ds_ray[k] + t_plus[k] + t_m))
 
                         inv_b0 = 1.0 / b[0]
                         inv_b_all[j, 0] = inv_b0
@@ -323,7 +353,7 @@ def _spherical_feautrier_kernel(
                         for i in range(Kmax - 1, -1, -1):
                             d[i] = (d[i] - c[i] * d[i + 1]) * inv_b_all[j, i]
 
-                        H_surf += mu_grid[0, j] * mu_weights_J[0, j] * d[0]
+                        H_surf += mu_weights_H_surf[j] * d[0]
                         for k in range(Kmax + 1):
                             J_fs[k] += mu_weights_J[k, j] * d[k]
                             K_cur[k] += mu_weights_K[k, j] * d[k]
@@ -348,7 +378,7 @@ def _spherical_feautrier_kernel(
                         for i in range(Kmax - 1, -1, -1):
                             d[i] = (d[i] - c_all[j, i] * d[i + 1]) * inv_b_all[j, i]
 
-                        H_surf += mu_grid[0, j] * mu_weights_J[0, j] * d[0]
+                        H_surf += mu_weights_H_surf[j] * d[0]
                         for k in range(Kmax + 1):
                             J_fs[k] += mu_weights_J[k, j] * d[k]
                             K_cur[k] += mu_weights_K[k, j] * d[k]
@@ -363,16 +393,23 @@ def _spherical_feautrier_kernel(
                 max_rel = 0.0
                 for k in range(Nd):
                     dJ = J_fs[k] - J_cur[k]
-                    denom = 1.0 - (1.0 - eps[k]) * min(lam_diag[k], 0.99)
-                    step = dJ / max(denom, 1.0e-3)
-                    J_new_k = J_cur[k] + step
+                    ld = lam_diag[k]
+                    if ld > 0.999999:
+                        ld = 0.999999
+                    min_den = eps[k] if eps[k] > 1.0e-6 else 1.0e-6
+                    denom = 1.0 - (1.0 - eps[k]) * ld
+                    if denom < min_den:
+                        denom = min_den
+                    J_new_k = J_cur[k] + dJ / denom
                     if J_new_k < 0.0:
                         J_new_k = 0.5 * J_fs[k]
                     rel = abs(J_new_k - J_cur[k]) / max(abs(J_new_k), 1.0e-300)
                     if rel > max_rel:
                         max_rel = rel
                     J_cur[k] = J_new_k
-                if max_rel < 1.0e-5 and sc_it >= 1:
+                if (max_rel < 1.0e-5 and sc_it >= 1) or (sc_it == n_scat_iter - 1):
+                    for k in range(Nd):
+                        J_cur[k] = J_fs[k]
                     break
 
             H_layer_out[0, lam_i] = H_surf
@@ -408,7 +445,7 @@ def _build_vef_jacobian_numba(
     q_rad_norm: np.ndarray,  # (Nd,) denominator 4*pi*int kappa*B dlam
     sigma_sb: float,
 ) -> np.ndarray:
-    """Assemble exact 72x72 radiative Jacobian dR_rad / dT using monochromatic spherical VEFs."""
+    """Assemble exact Nd x Nd radiative Jacobian dR_rad / dT using monochromatic spherical VEFs."""
     Nd = len(r)
     Nlam = kappa.shape[1]
     four_pi = 4.0 * PI
@@ -450,11 +487,10 @@ def _build_vef_jacobian_numba(
         f_edd = np.empty(Nd, dtype=np.float64)
         q_sph = np.empty(Nd, dtype=np.float64)
         qf = np.empty(Nd, dtype=np.float64)
-        a = np.empty(Nd, dtype=np.float64)
-        b = np.empty(Nd, dtype=np.float64)
-        c = np.empty(Nd, dtype=np.float64)
-        b_plus = np.empty(Nd, dtype=np.float64)
-        b_minus = np.empty(Nd, dtype=np.float64)
+        cond_arr = np.empty(Nd, dtype=np.float64)
+        d_tilde = np.empty(Nd, dtype=np.float64)
+        t_plus = np.empty(Nd, dtype=np.float64)
+        e_plus = np.empty(Nd, dtype=np.float64)
         U_up = np.empty(Nd, dtype=np.float64)
         D_dn = np.empty(Nd, dtype=np.float64)
         diag_inv = np.empty(Nd, dtype=np.float64)
@@ -493,9 +529,6 @@ def _build_vef_jacobian_numba(
 
             for k in range(Nd):
                 qf[k] = q_sph[k] * f_edd[k]
-                a[k] = 0.0
-                b[k] = 0.0
-                c[k] = 0.0
 
             for k in range(Nd - 1):
                 chi_m = 0.5 * (kappa[k, lam_i] + sigma[k, lam_i] + kappa[k + 1, lam_i] + sigma[k + 1, lam_i])
@@ -503,19 +536,18 @@ def _build_vef_jacobian_numba(
                     chi_m = 1.0e-35
                 q_m = 0.5 * (q_sph[k] + q_sph[k + 1])
                 cond = (r_mid[k] * r_mid[k]) / (q_m * chi_m * dr_mid[k])
-                vol_k = vol_cell[k]
-                vol_kp = vol_cell[k + 1]
-                c[k] -= (cond * qf[k + 1]) / vol_k
-                b[k] += (cond * qf[k]) / vol_k
-                a[k + 1] -= (cond * qf[k]) / vol_kp
-                b[k + 1] += (cond * qf[k + 1]) / vol_kp
+                cond_arr[k] = cond
                 if k >= k_switch:
                     h_coeff[k] = (flux_geom[k] * w_lam) / (q_m * chi_m * dr_mid[k])
 
-            b[0] += h0 / dr_cell[0]
             for k in range(Nd):
                 kap_k = kappa[k, lam_i]
-                b[k] += kap_k if kap_k > 1.0e-35 else 1.0e-35
+                dk_op = kap_k if kap_k > 1.0e-35 else 1.0e-35
+                if k == 0:
+                    dk_op += h0 / dr_cell[0]
+                if k == Nd - 1:
+                    dk_op += x_bot
+                d_tilde[k] = (vol_cell[k] / qf[k]) * dk_op
                 if k <= k_switch:
                     fd = four_pi * kap_k * w_lam / q_rad_norm[k]
                     fac_div[k] = fd
@@ -523,23 +555,27 @@ def _build_vef_jacobian_numba(
                     if has_dln and dln_chi_dT[k, lam_i] != 0.0:
                         local_jac[k, k] += fd * dln_chi_dT[k, lam_i] * (B_lam[k, lam_i] - J_lam[k, lam_i])
 
-            b[Nd - 1] += x_bot
-
-            # Exact O(Nd) Usmani/Meurant tridiagonal Green's function (no overflow)
-            b_plus[0] = b[0]
+            # Zero-subtraction symmetric M-matrix Green's function (no optically-thin cancellation)
+            t_plus[0] = 0.0
+            e_plus[0] = d_tilde[0]
             for i in range(1, Nd):
-                b_plus[i] = b[i] - (a[i] / b_plus[i - 1]) * c[i - 1]
+                Kk = cond_arr[i - 1]
+                ep_prev = e_plus[i - 1]
+                tp_i = Kk * ep_prev / (ep_prev + Kk)
+                t_plus[i] = tp_i
+                e_plus[i] = d_tilde[i] + tp_i
             for i in range(Nd - 1):
-                U_up[i] = c[i] / b_plus[i]
+                Kk = cond_arr[i]
+                U_up[i] = -(qf[i + 1] / qf[i]) * (Kk / (e_plus[i] + Kk))
 
-            b_minus[Nd - 1] = b[Nd - 1]
+            e_m = d_tilde[Nd - 1]
+            diag_inv[Nd - 1] = vol_cell[Nd - 1] / (qf[Nd - 1] * (d_tilde[Nd - 1] + t_plus[Nd - 1]))
             for i in range(Nd - 2, -1, -1):
-                b_minus[i] = b[i] - (c[i] / b_minus[i + 1]) * a[i + 1]
-            for i in range(1, Nd):
-                D_dn[i] = a[i] / b_minus[i]
-
-            for j in range(Nd):
-                diag_inv[j] = 1.0 / (b_plus[j] + b_minus[j] - b[j])
+                Kk = cond_arr[i]
+                D_dn[i + 1] = -(qf[i] / qf[i + 1]) * (Kk / (e_m + Kk))
+                t_m = Kk * e_m / (e_m + Kk)
+                e_m = d_tilde[i] + t_m
+                diag_inv[i] = vol_cell[i] / (qf[i] * (d_tilde[i] + t_plus[i] + t_m))
 
             # Exact O(Nd) column-by-column Green's function accumulation into local_jac[:, j]
             for j in range(Nd):
@@ -647,47 +683,62 @@ def _build_spherical_rays(r: np.ndarray, n_core: int = 12):
             z_grid[j, k] = zk
             mu_grid[k, j] = zk / r[k]
 
-    # Compute exact trapezoidal angular quadrature weights on mu in [0, 1] at each shell k
+    # Exact piecewise-linear angular quadrature weights on mu in [0, 1] at each shell k
     mu_weights_J = np.zeros((Nd, Nray), dtype=np.float64)
     mu_weights_K = np.zeros((Nd, Nray), dtype=np.float64)
+    mu_weights_H_surf = np.zeros(Nray, dtype=np.float64)
+
+    def _pwl_weights(mus: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        m_len = len(mus)
+        w0 = np.zeros(m_len, dtype=np.float64)
+        w1 = np.zeros(m_len, dtype=np.float64)
+        w2 = np.zeros(m_len, dtype=np.float64)
+        if m_len == 0:
+            return w0, w1, w2
+        if mus[0] < 1.0:
+            a, b = 1.0, float(mus[0])
+            w0[0] += a - b
+            w1[0] += 0.5 * (a * a - b * b)
+            w2[0] += (a * a * a - b * b * b) / 3.0
+        for ii in range(m_len - 1):
+            a = float(mus[ii])
+            b = float(mus[ii + 1])
+            d = a - b
+            if d <= 0.0:
+                continue
+            w0[ii] += 0.5 * d
+            w0[ii + 1] += 0.5 * d
+            w1[ii] += (d / 6.0) * (2.0 * a + b)
+            w1[ii + 1] += (d / 6.0) * (a + 2.0 * b)
+            w2[ii] += (d / 12.0) * (3.0 * a * a + 2.0 * a * b + b * b)
+            w2[ii + 1] += (d / 12.0) * (a * a + 2.0 * a * b + 3.0 * b * b)
+        if mus[-1] > 0.0:
+            a, b = float(mus[-1]), 0.0
+            w0[-1] += a - b
+            w1[-1] += 0.5 * (a * a - b * b)
+            w2[-1] += (a * a * a - b * b * b) / 3.0
+        return w0, w1, w2
+
     for k in range(Nd):
         active = [j for j in range(Nray) if k <= k_max_ray[j]]
-        # mu_grid[k, active] is descending from ~1 down to >=0
         mus = np.array([mu_grid[k, j] for j in active], dtype=np.float64)
-        # Trapezoidal weights for int_0^1 f(mu) dmu (adding virtual endpoints 1.0 and 0.0)
-        m_ext = np.concatenate(([1.0], mus, [0.0]))
-        # Handle identical adjacent mus cleanly
-        w_ext = np.zeros(len(m_ext), dtype=np.float64)
-        for ii in range(len(m_ext) - 1):
-            dmu = max(m_ext[ii] - m_ext[ii + 1], 0.0)
-            w_ext[ii] += 0.5 * dmu
-            w_ext[ii + 1] += 0.5 * dmu
-        # Fold endpoint weights onto nearest active rays
-        w_active = w_ext[1:-1].copy()
-        w_active[0] += w_ext[0]
-        w_active[-1] += w_ext[-1]
+        w0, w1, w2 = _pwl_weights(mus)
         for idx_a, j in enumerate(active):
-            mu_weights_J[k, j] = w_active[idx_a]
-            mu_weights_K[k, j] = w_active[idx_a] * (mus[idx_a] ** 2)
+            mu_weights_J[k, j] = w0[idx_a]
+            mu_weights_K[k, j] = w2[idx_a]
+            if k == 0:
+                mu_weights_H_surf[j] = w1[idx_a]
 
     # Midpoint weights for H_{k+1/2} = int_0^1 mu * h(mu) dmu
     mu_weights_H_mid = np.zeros((Nd - 1, Nray), dtype=np.float64)
     for k in range(Nd - 1):
         active = [j for j in range(Nray) if k + 1 <= k_max_ray[j]]
         mus = np.array([0.5 * (mu_grid[k, j] + mu_grid[k + 1, j]) for j in active], dtype=np.float64)
-        m_ext = np.concatenate(([1.0], mus, [0.0]))
-        w_ext = np.zeros(len(m_ext), dtype=np.float64)
-        for ii in range(len(m_ext) - 1):
-            dmu = max(m_ext[ii] - m_ext[ii + 1], 0.0)
-            w_ext[ii] += 0.5 * dmu
-            w_ext[ii + 1] += 0.5 * dmu
-        w_active = w_ext[1:-1].copy()
-        w_active[0] += w_ext[0]
-        w_active[-1] += w_ext[-1]
+        _, w1, _ = _pwl_weights(mus)
         for idx_a, j in enumerate(active):
-            mu_weights_H_mid[k, j] = w_active[idx_a] * mus[idx_a]
+            mu_weights_H_mid[k, j] = w1[idx_a]
 
-    return p_rays, k_max_ray, is_core, z_grid, mu_grid, mu_weights_J, mu_weights_K, mu_weights_H_mid
+    return p_rays, k_max_ray, is_core, z_grid, mu_grid, mu_weights_J, mu_weights_K, mu_weights_H_mid, mu_weights_H_surf
 
 
 def solve_spherical_rt(
@@ -705,7 +756,7 @@ def solve_spherical_rt(
     Nd = len(r)
     if B_lam is None or dBdT_lam is None:
         B_lam, dBdT_lam = planck_lambda_and_dBdT(wl_nm, T)
-    p_rays, k_max_ray, is_core, z_grid, mu_grid, wJ, wK, wH = _build_spherical_rays(r, n_core=12)
+    p_rays, k_max_ray, is_core, z_grid, mu_grid, wJ, wK, wH, wHs = _build_spherical_rays(r, n_core=12)
     dT_dr_bot = max((T[Nd - 1] - T[Nd - 2]) / max(r[Nd - 2] - r[Nd - 1], 1.0), 0.0)
 
     J_lam, K_lam, H_mid_lam, H_surf_lam, H_layer_lam = _spherical_feautrier_kernel(
@@ -718,6 +769,7 @@ def solve_spherical_rt(
         wJ,
         wK,
         wH,
+        wHs,
         np.ascontiguousarray(kappa, dtype=np.float64),
         np.ascontiguousarray(sigma, dtype=np.float64),
         np.ascontiguousarray(B_lam, dtype=np.float64),

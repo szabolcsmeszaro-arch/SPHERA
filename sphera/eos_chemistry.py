@@ -12,8 +12,8 @@ import math
 from typing import Dict, List, Optional, Tuple
 import numpy as np
 
-from .abundances import ATOMIC_WEIGHTS, AbundanceTable, SYMBOL_TO_Z
-from .constants import C2_CM_K, EV_TO_ERG, H_PLANCK, K_BOLTZ, M_ELECTRON, M_U, PI
+from .abundances import ATOMIC_WEIGHTS, AbundanceTable
+from .constants import EV_TO_ERG, H_PLANCK, K_BOLTZ, M_ELECTRON, M_U, PI
 
 try:
     from numba import njit, prange
@@ -22,145 +22,13 @@ except ImportError:
     HAS_NUMBA = False
 
     def njit(*args, **kwargs):
+        if len(args) == 1 and callable(args[0]) and not kwargs:
+            return args[0]
         def wrapper(func):
             return func
         return wrapper
 
     prange = range
-
-# ---------------------------------------------------------------------------
-# First and second ionization potentials (eV) for Z = 1..92 (index 0 unused)
-# NIST Atomic Spectra Database values.
-# ---------------------------------------------------------------------------
-IP1_EV = np.array([
-    0.0,
-    13.5984, 24.5874,  5.3917,  9.3227,  8.2980, 11.2603, 14.5341, 13.6181, 17.4228, 21.5645,  # 1..10
-     5.1391,  7.6462,  5.9858,  8.1517, 10.4867, 10.3600, 12.9676, 15.7596,  4.3407,  6.1132,  # 11..20
-     6.5615,  6.8281,  6.7462,  6.7665,  7.4340,  7.9024,  7.8810,  7.6398,  7.7264,  9.3942,  # 21..30
-     5.9993,  7.8994,  9.7886,  9.7524, 11.8138, 13.9996,  4.1771,  5.6949,  6.2173,  6.6339,  # 31..40
-     6.7589,  7.0924,  7.2800,  7.3605,  7.4589,  8.3369,  7.5762,  8.9938,  5.7864,  7.3439,  # 41..50
-     8.6084,  9.0096, 10.4513, 12.1298,  3.8939,  5.2117,  5.5769,  5.5387,  5.4730,  5.5250,  # 51..60
-     5.5820,  5.6437,  5.6704,  6.1498,  5.8638,  5.9389,  6.0215,  6.1077,  6.1843,  6.2542,  # 61..70
-     5.4259,  6.8251,  7.5496,  7.8640,  7.8335,  8.4382,  8.9670,  8.9587,  9.2255, 10.4375,  # 71..80
-     6.1082,  7.4167,  7.2855,  8.4170,  9.3175, 10.7485,  4.0727,  5.2784,  5.1700,  6.3067,  # 81..90
-     5.8900,  6.1941,                                                                            # 91..92
-], dtype=np.float64)
-
-IP2_EV = np.array([
-    0.0,
-    99.9000, 54.4178, 75.6400, 18.2111, 25.1548, 24.3833, 29.6013, 35.1211, 34.9708, 40.9630,  # 1..10
-    47.2864, 15.0353, 18.8286, 16.3458, 19.7695, 23.3379, 23.8136, 27.6297, 31.6250, 11.8717,  # 11..20
-    12.7998, 13.5755, 14.6180, 16.4857, 15.6400, 16.1877, 17.0844, 18.1688, 20.2924, 17.9644,  # 21..30
-    20.5151, 15.9346, 18.5892, 21.1900, 21.5910, 24.3598, 27.2895, 11.0301, 12.2240, 13.1300,  # 31..40
-    14.3200, 16.1600, 15.2600, 16.7600, 18.0800, 19.4300, 21.4844, 16.9083, 18.8700, 14.6323,  # 41..50
-    16.5305, 18.6000, 19.1313, 20.9750, 23.1574, 10.0038, 11.0600, 10.8510, 10.5500, 10.7300,  # 51..60
-    10.9000, 11.0700, 11.2410, 12.0900, 11.5200, 11.6700, 11.8000, 11.9300, 12.0500, 12.1762,  # 61..70
-    13.9000, 14.9000, 16.2000, 16.1000, 16.6000, 17.0000, 17.0000, 18.5630, 20.2030, 18.7569,  # 71..80
-    20.4283, 15.0325, 16.6900, 19.3000, 20.0000, 21.4000, 22.4000, 10.1471, 11.7500, 11.9000,  # 81..90
-    11.7000, 11.5900,                                                                            # 91..92
-], dtype=np.float64)
-
-# Ground-state statistical weights (g_0, g_1, g_2) for Z = 1..92; updated with
-# low-lying level sums for important species in atomic_partition_functions().
-G0_DEFAULT = np.array([
-    1.0,
-    2.0, 1.0, 2.0, 1.0, 6.0, 9.0, 4.0, 9.0, 6.0, 1.0,
-    2.0, 1.0, 6.0, 9.0, 4.0, 9.0, 6.0, 1.0, 2.0, 1.0,
-    10.0, 21.0, 28.0, 7.0, 6.0, 25.0, 28.0, 21.0, 2.0, 1.0,
-    6.0, 9.0, 4.0, 9.0, 6.0, 1.0, 2.0, 1.0, 10.0, 21.0,
-    28.0, 7.0, 6.0, 25.0, 28.0, 1.0, 2.0, 1.0, 6.0, 9.0,
-    4.0, 9.0, 6.0, 1.0, 2.0, 1.0, 10.0, 12.0, 10.0, 5.0,
-    6.0, 7.0, 8.0, 9.0, 16.0, 17.0, 16.0, 15.0, 14.0, 1.0,
-    10.0, 21.0, 28.0, 25.0, 6.0, 25.0, 28.0, 9.0, 2.0, 1.0,
-    6.0, 9.0, 4.0, 9.0, 6.0, 1.0, 2.0, 1.0, 10.0, 21.0,
-    12.0, 13.0,
-], dtype=np.float64)
-
-G1_DEFAULT = np.array([
-    1.0,
-    1.0, 2.0, 1.0, 2.0, 1.0, 6.0, 9.0, 4.0, 9.0, 6.0,
-    1.0, 2.0, 1.0, 6.0, 9.0, 4.0, 9.0, 6.0, 1.0, 2.0,
-    15.0, 28.0, 25.0, 6.0, 7.0, 30.0, 21.0, 10.0, 1.0, 2.0,
-    1.0, 6.0, 9.0, 4.0, 9.0, 6.0, 1.0, 2.0, 1.0, 28.0,
-    25.0, 6.0, 7.0, 30.0, 21.0, 10.0, 1.0, 2.0, 1.0, 6.0,
-    9.0, 4.0, 9.0, 6.0, 1.0, 2.0, 21.0, 28.0, 11.0, 10.0,
-    7.0, 8.0, 9.0, 10.0, 17.0, 18.0, 17.0, 16.0, 15.0, 2.0,
-    1.0, 10.0, 21.0, 28.0, 7.0, 6.0, 25.0, 28.0, 1.0, 2.0,
-    1.0, 6.0, 9.0, 4.0, 9.0, 6.0, 1.0, 2.0, 1.0, 10.0,
-    12.0, 12.0,
-], dtype=np.float64)
-
-# Representative low-lying atomic energy levels (degeneracy g, energy in cm^-1)
-# for key neutral & singly ionized species so U(T) is accurate from 500 K to 20,000 K.
-_ATOMIC_LEVELS: Dict[Tuple[int, int], Tuple[Tuple[int, float], ...]] = {
-    # H I, H II
-    (1, 0): ((2, 0.0), (8, 82259.2)),
-    (1, 1): ((1, 0.0),),
-    # He I, He II
-    (2, 0): ((1, 0.0), (3, 159856.0)),
-    (2, 1): ((2, 0.0),),
-    # C I, C II
-    (6, 0): ((1, 0.0), (3, 16.4), (5, 43.4), (5, 10192.6), (1, 21648.0), (5, 33735.2)),
-    (6, 1): ((2, 0.0), (4, 63.4), (12, 43030.0)),
-    # N I, N II
-    (7, 0): ((4, 0.0), (10, 19228.0), (6, 28839.0)),
-    (7, 1): ((1, 0.0), (3, 48.7), (5, 130.8), (5, 15316.2), (1, 32688.8)),
-    # O I, O II
-    (8, 0): ((5, 0.0), (3, 158.3), (1, 226.98), (5, 15867.9), (1, 33792.6)),
-    (8, 1): ((4, 0.0), (10, 26815.0), (6, 40468.0)),
-    # F I
-    (9, 0): ((4, 0.0), (2, 404.1)),
-    # Ne I
-    (10, 0): ((1, 0.0),),
-    # Na I, Na II
-    (11, 0): ((2, 0.0), (6, 16967.0), (2, 25740.0)),
-    (11, 1): ((1, 0.0),),
-    # Mg I, Mg II
-    (12, 0): ((1, 0.0), (9, 21890.0), (3, 35051.0)),
-    (12, 1): ((2, 0.0), (6, 35730.0)),
-    # Al I, Al II
-    (13, 0): ((2, 0.0), (4, 112.1), (2, 25347.8)),
-    (13, 1): ((1, 0.0), (9, 37450.0)),
-    # Si I, Si II
-    (14, 0): ((1, 0.0), (3, 77.1), (5, 223.2), (5, 6298.9), (1, 15394.4), (5, 33326.0)),
-    (14, 1): ((2, 0.0), (4, 287.2), (12, 42932.0)),
-    # S I, S II
-    (16, 0): ((5, 0.0), (3, 396.1), (1, 573.6), (5, 9238.6), (1, 22179.9)),
-    (16, 1): ((4, 0.0), (10, 14860.0), (6, 24540.0)),
-    # Cl I
-    (17, 0): ((4, 0.0), (2, 882.4)),
-    # K I, K II
-    (19, 0): ((2, 0.0), (6, 13023.0), (10, 21535.0)),
-    (19, 1): ((1, 0.0),),
-    # Ca I, Ca II
-    (20, 0): ((1, 0.0), (9, 15263.0), (5, 20350.0), (3, 23652.3)),
-    (20, 1): ((2, 0.0), (4, 13650.2), (6, 13710.9), (6, 25340.0)),
-    # Ti I, Ti II
-    (22, 0): ((5, 0.0), (7, 170.1), (9, 386.9), (25, 6680.0), (15, 8540.0), (21, 11640.0), (20, 17500.0)),
-    (22, 1): ((4, 0.0), (6, 94.1), (8, 225.7), (10, 393.4), (20, 1140.0), (16, 4800.0), (24, 9300.0)),
-    # V I, V II
-    (23, 0): ((4, 0.0), (6, 137.4), (8, 323.4), (10, 552.9), (28, 2200.0), (24, 8600.0)),
-    (23, 1): ((1, 0.0), (3, 36.1), (5, 106.6), (7, 208.9), (9, 339.2), (25, 2900.0), (21, 8800.0)),
-    # Cr I, Cr II
-    (24, 0): ((7, 0.0), (5, 7593.2), (35, 8095.0), (25, 20520.0)),
-    (24, 1): ((6, 0.0), (30, 12200.0), (24, 20500.0)),
-    # Mn I, Mn II
-    (25, 0): ((6, 0.0), (30, 17280.0), (24, 23500.0)),
-    (25, 1): ((7, 0.0), (5, 9473.0), (35, 14500.0)),
-    # Fe I, Fe II
-    (26, 0): ((9, 0.0), (7, 415.9), (5, 704.0), (3, 888.1), (1, 978.1), (35, 7500.0), (21, 12400.0), (25, 18000.0)),
-    (26, 1): ((10, 0.0), (8, 384.8), (6, 667.7), (4, 862.6), (2, 977.1), (28, 2400.0), (20, 8200.0), (16, 13600.0)),
-    # Ni I, Ni II
-    (28, 0): ((9, 0.0), (7, 1332.2), (5, 2216.5), (21, 600.0), (5, 3410.0), (15, 14200.0)),
-    (28, 1): ((6, 0.0), (4, 1506.9), (24, 9200.0)),
-    # Rb I, Zr I, Zr II, Cs I, Ba I, Ba II
-    (37, 0): ((2, 0.0), (6, 12737.0)),
-    (40, 0): ((5, 0.0), (7, 570.4), (9, 1240.8), (25, 5300.0), (15, 11500.0)),
-    (40, 1): ((4, 0.0), (6, 314.7), (8, 763.4), (10, 1322.9), (24, 4200.0)),
-    (55, 0): ((2, 0.0), (6, 11547.0)),
-    (56, 0): ((1, 0.0), (15, 9300.0), (5, 11395.0)),
-    (56, 1): ((2, 0.0), (10, 5200.0), (6, 21000.0)),
-}
 
 
 def compute_atomic_partition_functions(T: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -274,7 +142,7 @@ MOLECULE_SPECS: Tuple[MoleculeSpec, ...] = (
     MoleculeSpec("CH4", ((6, 1), (1, 4)), 17.02, 1.0, 12.0, (5.241, 5.241, 5.241), ((2916.5, 1), (1533.3, 2), (3019.5, 3), (1310.8, 3))),
     MoleculeSpec("NH3", ((7, 1), (1, 3)), 12.00, 1.0, 3.0, (9.944, 9.944, 6.228), ((3336.7, 1), (950.0, 1), (3443.6, 2), (1626.1, 2))),
     MoleculeSpec("H2S", ((1, 2), (16, 1)), 7.54, 1.0, 2.0, (10.360, 9.018, 4.731), ((2614.4, 1), (1182.6, 1), (2628.5, 1))),
-    MoleculeSpec("C3", ((6, 3),), 13.78, 1.0, 2.0, (0.4305,), ((1224.5, 1), (63.4, 2), (2040.0, 1))),
+    MoleculeSpec("C3", ((6, 3),), 13.678, 1.0, 2.0, (0.4305,), ((1224.5, 1), (63.4, 2), (2040.0, 1))),
     MoleculeSpec("TiO2", ((22, 1), (8, 2)), 13.12, 1.0, 2.0, (1.03, 0.27, 0.21), ((962.0, 1), (320.0, 1), (935.0, 1))),
     MoleculeSpec("ZrO2", ((40, 1), (8, 2)), 14.34, 1.0, 2.0, (0.95, 0.24, 0.19), ((884.0, 1), (290.0, 1), (818.0, 1))),
     MoleculeSpec("SiO2", ((14, 1), (8, 2)), 12.60, 1.0, 2.0, (0.210,), ((970.0, 1), (275.0, 2), (1416.0, 1))),
@@ -311,57 +179,12 @@ _IDX_TI = Z_TO_COUPLED_IDX[22]
 _IDX_CO = MOLECULE_NAME_TO_IDX["CO"]
 _IDX_TIO = MOLECULE_NAME_TO_IDX["TiO"]
 
-_G2_BASE = np.ones(93, dtype=np.float64)
-_G2_BASE[1:93] = np.maximum(G1_DEFAULT[:92], 1.0)
-_G2_BASE[1] = 1.0
-_G2_BASE[2] = 1.0
-_G2_BASE[6] = 6.0
-_G2_BASE[8] = 9.0
-_G2_BASE[12] = 1.0
-_G2_BASE[20] = 1.0
-_G2_BASE[26] = 25.0
-
-_LVL_START = np.zeros((93, 2), dtype=np.int32)
-_LVL_COUNT = np.zeros((93, 2), dtype=np.int32)
-_lvl_g_list: List[float] = []
-_lvl_e_list: List[float] = []
-for (_lz, _lion), _lvls in _ATOMIC_LEVELS.items():
-    if _lion in (0, 1):
-        _LVL_START[_lz, _lion] = len(_lvl_g_list)
-        _LVL_COUNT[_lz, _lion] = len(_lvls)
-        for _lg, _le in _lvls:
-            _lvl_g_list.append(float(_lg))
-            _lvl_e_list.append(float(_le))
-_LVL_G = np.array(_lvl_g_list if _lvl_g_list else [0.0], dtype=np.float64)
-_LVL_E = np.array(_lvl_e_list if _lvl_e_list else [0.0], dtype=np.float64)
-
 _NEG_EL_IDX = np.array([Z_TO_COUPLED_IDX[z] for z, _, _ in NEGATIVE_IONS], dtype=np.int32)
 _NEG_Z = np.array([z for z, _, _ in NEGATIVE_IONS], dtype=np.int32)
 _NEG_EA_EV = np.array([ea for _, ea, _ in NEGATIVE_IONS], dtype=np.float64)
 _NEG_G = np.array([g for _, _, g in NEGATIVE_IONS], dtype=np.float64)
 
-_MOL_D0_EV = np.array([m.d0_ev for m in MOLECULE_SPECS], dtype=np.float64)
-_MOL_G_EL = np.array([m.g_el for m in MOLECULE_SPECS], dtype=np.float64)
-_MOL_SIGMA_SYM = np.array([m.sigma_sym for m in MOLECULE_SPECS], dtype=np.float64)
 _MOL_CHARGE = np.array([m.charge for m in MOLECULE_SPECS], dtype=np.int32)
-_MOL_TOTAL_ATOMS = np.array([m.total_atoms for m in MOLECULE_SPECS], dtype=np.int32)
-_MOL_IS_LINEAR = np.array([1 if len(m.rot_consts_cm1) == 1 else 0 for m in MOLECULE_SPECS], dtype=np.uint8)
-_MOL_ROT_B = np.array([m.rot_consts_cm1[0] for m in MOLECULE_SPECS], dtype=np.float64)
-_MOL_ROT_INV_SQRT_ABC = np.array(
-    [1.0 if len(m.rot_consts_cm1) == 1 else (1.0 / math.sqrt(m.rot_consts_cm1[0] * m.rot_consts_cm1[1] * m.rot_consts_cm1[2])) for m in MOLECULE_SPECS],
-    dtype=np.float64,
-)
-_MOL_LN_MASS_FAC = np.empty(_N_MOL, dtype=np.float64)
-
-_VIB_START = np.zeros(_N_MOL, dtype=np.int32)
-_VIB_COUNT = np.zeros(_N_MOL, dtype=np.int32)
-_vib_nu_list: List[float] = []
-_vib_deg_list: List[int] = []
-
-_ELEC_START = np.zeros(_N_MOL, dtype=np.int32)
-_ELEC_COUNT = np.zeros(_N_MOL, dtype=np.int32)
-_elec_g_list: List[float] = []
-_elec_te_list: List[float] = []
 
 _ST_START = np.zeros(_N_MOL, dtype=np.int32)
 _ST_COUNT = np.zeros(_N_MOL, dtype=np.int32)
@@ -369,49 +192,23 @@ _st_el_idx_list: List[int] = []
 _st_cnt_list: List[float] = []
 
 for _mi, _mspec in enumerate(MOLECULE_SPECS):
-    if _mspec.charge == 0:
-        _sum_ln_m = sum(_cnt * math.log(ATOMIC_WEIGHTS[_z]) for _z, _cnt in _mspec.stoich)
-    else:
-        _sum_ln_m = 2.0 * math.log(ATOMIC_WEIGHTS[_mspec.stoich[0][0]])
-    _MOL_LN_MASS_FAC[_mi] = 1.5 * (_sum_ln_m - math.log(_mspec.mass_amu))
-
-    _VIB_START[_mi] = len(_vib_nu_list)
-    _VIB_COUNT[_mi] = len(_mspec.vib_freqs_cm1)
-    for _vnu, _vdeg in _mspec.vib_freqs_cm1:
-        _vib_nu_list.append(float(_vnu))
-        _vib_deg_list.append(int(_vdeg))
-
-    _ELEC_START[_mi] = len(_elec_g_list)
-    _ELEC_COUNT[_mi] = len(_mspec.elec_states)
-    for _eg, _ete in _mspec.elec_states:
-        _elec_g_list.append(float(_eg))
-        _elec_te_list.append(float(_ete))
-
     _ST_START[_mi] = len(_st_el_idx_list)
     _ST_COUNT[_mi] = len(_mspec.stoich)
     for _sz, _scnt in _mspec.stoich:
         _st_el_idx_list.append(Z_TO_COUPLED_IDX[_sz])
         _st_cnt_list.append(float(_scnt))
 
-_VIB_NU = np.array(_vib_nu_list if _vib_nu_list else [0.0], dtype=np.float64)
-_VIB_DEG = np.array(_vib_deg_list if _vib_deg_list else [0], dtype=np.int32)
-_ELEC_G = np.array(_elec_g_list if _elec_g_list else [0.0], dtype=np.float64)
-_ELEC_TE = np.array(_elec_te_list if _elec_te_list else [0.0], dtype=np.float64)
 _ST_EL_IDX = np.array(_st_el_idx_list, dtype=np.int32)
 _ST_CNT = np.array(_st_cnt_list, dtype=np.float64)
 
-_CONST_C2 = C2_CM_K
-_CONST_PI = PI
 _CONST_K = K_BOLTZ
-_CONST_H = H_PLANCK
 _CONST_MU = M_U
 _CONST_EV = EV_TO_ERG
-_IP1_H = float(IP1_EV[1])
 
 
 @njit(inline="always")
 def _clip_scalar(v: float, lo: float, hi: float) -> float:
-    if v < lo:
+    if math.isnan(v) or v < lo:
         return lo
     if v > hi:
         return hi
@@ -425,10 +222,21 @@ _SM_LNT0, _SM_DLNT, _SM_U_ATOM, _sm_ip1, _sm_ip2, _SM_MOL_LN_KP, _SM_MOL_EINT, _
 )
 _SM_INV_DLNT = 1.0 / _SM_DLNT
 _SM_NT = _SM_U_ATOM.shape[0]
+IP1_EV = np.zeros(93, dtype=np.float64)
 IP1_EV[1:93] = _sm_ip1[1:93]
+IP2_EV = np.zeros(93, dtype=np.float64)
 IP2_EV[1:93] = _sm_ip2[1:93]
-_MOL_D0_EV[:] = _sm_d0
+_MOL_D0_EV = np.ascontiguousarray(_sm_d0, dtype=np.float64)
 _IP1_H = float(IP1_EV[1])
+_SM_T_GRID = np.exp(_SM_LNT0 + np.arange(_SM_NT, dtype=np.float64) * _SM_DLNT)
+_SM_DLNU_DLNT = np.ascontiguousarray(
+    np.gradient(np.log(np.maximum(_SM_U_ATOM, 1.0)), _SM_DLNT, axis=0),
+    dtype=np.float64,
+)
+_SM_MOL_LN_KP_RED = np.ascontiguousarray(
+    _SM_MOL_LN_KP + (EV_TO_ERG / (K_BOLTZ * _SM_T_GRID))[:, None] * _MOL_D0_EV[None, :],
+    dtype=np.float64,
+)
 
 
 @njit
@@ -457,30 +265,34 @@ def _build_constants_numba(T: float, saha_c: float):
         U1[z] = w0 * _SM_U_ATOM[it0, z, 1] + wt * _SM_U_ATOM[it1, z, 1]
         U2[z] = w0 * _SM_U_ATOM[it0, z, 2] + wt * _SM_U_ATOM[it1, z, 2]
 
+    kT = _CONST_K * T_safe
+    inv_kT_ev = _CONST_EV / kT
+
     ln_kp = np.empty(_N_MOL, dtype=np.float64)
     e_int_kT = np.empty(_N_MOL, dtype=np.float64)
     for m in range(_N_MOL):
-        ln_kp[m] = w0 * _SM_MOL_LN_KP[it0, m] + wt * _SM_MOL_LN_KP[it1, m]
+        ln_kp[m] = (w0 * _SM_MOL_LN_KP_RED[it0, m] + wt * _SM_MOL_LN_KP_RED[it1, m]) - _MOL_D0_EV[m] * inv_kT_ev
         e_int_kT[m] = w0 * _SM_MOL_EINT[it0, m] + wt * _SM_MOL_EINT[it1, m]
 
-    kT = _CONST_K * T
-    inv_kT_ev = _CONST_EV / kT
-    ln_saha_base = math.log(saha_c) + 2.5 * math.log(T)
+    ln_saha_base = math.log(saha_c) + 2.5 * math.log(T_safe)
     saha1_vec = np.empty(_N_EL, dtype=np.float64)
     saha2_vec = np.empty(_N_EL, dtype=np.float64)
     for idx in range(_N_EL):
         z = _COUPLED_ZS_ARR[idx]
         arg1 = ln_saha_base + math.log(U1[z] / U0[z]) - IP1_EV[z] * inv_kT_ev
-        arg2 = ln_saha_base + math.log(U2[z] / U1[z]) - IP2_EV[z] * inv_kT_ev
-        saha1_vec[idx] = math.exp(_clip_scalar(arg1, -300.0, 200.0))
-        saha2_vec[idx] = math.exp(_clip_scalar(arg2, -300.0, 200.0))
+        saha1_vec[idx] = math.exp(_clip_scalar(arg1, -600.0, 200.0))
+        if z == 1:
+            saha2_vec[idx] = 0.0
+        else:
+            arg2 = ln_saha_base + math.log(U2[z] / U1[z]) - IP2_EV[z] * inv_kT_ev
+            saha2_vec[idx] = math.exp(_clip_scalar(arg2, -600.0, 200.0))
 
     neg_k_inv = np.zeros(_N_EL, dtype=np.float64)
     for ni in range(len(_NEG_EL_IDX)):
         c_idx = _NEG_EL_IDX[ni]
         z = _NEG_Z[ni]
         ln_kneg = ln_saha_base + math.log(U0[z] / _NEG_G[ni]) - _NEG_EA_EV[ni] * inv_kT_ev
-        neg_k_inv[c_idx] = math.exp(_clip_scalar(-ln_kneg, -300.0, 200.0))
+        neg_k_inv[c_idx] = math.exp(_clip_scalar(-ln_kneg, -600.0, 200.0))
 
     return U0, U1, U2, ln_kp, e_int_kT, saha1_vec, saha2_vec, neg_k_inv
 
@@ -493,7 +305,10 @@ def _fresh_initial_guess_numba(
     x = np.empty(n_unknown, dtype=np.float64)
     ln_p_nuc0 = math.log(P_gas)
     for i in range(_N_EL):
-        x[i] = ln_p_nuc0 + math.log(max(el_frac[i], 1.0e-30))
+        if el_frac[i] <= 0.0:
+            x[i] = -600.0
+        else:
+            x[i] = ln_p_nuc0 + math.log(max(el_frac[i], 1.0e-30))
     if ln_kp[0] < 0.0:
         x[_IDX_H] += min(0.0, 0.5 * (ln_kp[0] - ln_p_nuc0))
     if ln_kp[_IDX_CO] < 0.0:
@@ -564,8 +379,8 @@ def _eval_eos_state_numba(
     mol_sum_el: np.ndarray,
     el_sum: np.ndarray,
 ):
-    ln_pe = _clip_scalar(xv[_N_EL], -300.0, 100.0)
-    ln_pnuc = _clip_scalar(xv[_N_EL + 1], -300.0, 100.0)
+    ln_pe = _clip_scalar(xv[_N_EL], -600.0, 100.0)
+    ln_pnuc = _clip_scalar(xv[_N_EL + 1], -600.0, 100.0)
     pe = math.exp(ln_pe)
     inv_pe = 1.0 / pe
     pnuc = math.exp(ln_pnuc)
@@ -576,7 +391,13 @@ def _eval_eos_state_numba(
     sum_pneg = 0.0
     for i in range(_N_EL):
         mol_sum_el[i] = 0.0
-        lp0 = _clip_scalar(xv[i], -300.0, 100.0)
+        if el_frac[i] <= 0.0:
+            p0[i] = 0.0
+            p1[i] = 0.0
+            p2[i] = 0.0
+            pneg[i] = 0.0
+            continue
+        lp0 = _clip_scalar(xv[i], -600.0, 100.0)
         v0 = math.exp(lp0)
         v1 = v0 * (saha1_vec[i] * inv_pe)
         v2 = v1 * (saha2_vec[i] * inv_pe)
@@ -591,19 +412,27 @@ def _eval_eos_state_numba(
         sum_pneg += vn
 
     sum_pm = 0.0
-    ln_p0_H = _clip_scalar(xv[_IDX_H], -300.0, 100.0)
+    ln_p0_H = _clip_scalar(xv[_IDX_H], -600.0, 100.0)
     ln_p1_H = ln_p0_H + ln_saha_h - ln_pe
     for m in range(_N_MOL):
         st0 = _ST_START[m]
         stc = _ST_COUNT[m]
+        zero_el = False
+        for q in range(st0, st0 + stc):
+            if el_frac[_ST_EL_IDX[q]] <= 0.0:
+                zero_el = True
+                break
+        if zero_el:
+            pm[m] = 0.0
+            continue
         if _MOL_CHARGE[m] != 0:
             lp_m = ln_p0_H + ln_p1_H - ln_kp[m]
         else:
             s = 0.0
             for q in range(st0, st0 + stc):
-                s += _ST_CNT[q] * _clip_scalar(xv[_ST_EL_IDX[q]], -300.0, 100.0)
+                s += _ST_CNT[q] * _clip_scalar(xv[_ST_EL_IDX[q]], -600.0, 100.0)
             lp_m = s - ln_kp[m]
-        lp_m = _clip_scalar(lp_m, -350.0, 250.0)
+        lp_m = _clip_scalar(lp_m, -700.0, 250.0)
         pm_m = math.exp(lp_m)
         pm[m] = pm_m
         sum_pm += pm_m
@@ -611,6 +440,10 @@ def _eval_eos_state_numba(
             mol_sum_el[_ST_EL_IDX[q]] += _ST_CNT[q] * pm_m
 
     for i in range(_N_EL):
+        if el_frac[i] <= 0.0:
+            el_sum[i] = 1.0
+            res[i] = 0.0
+            continue
         es = p0[i] + p1[i] + p2[i] + pneg[i] + mol_sum_el[i]
         if es < 1.0e-300:
             es = 1.0e-300
@@ -676,7 +509,7 @@ def _run_newton_numba(
     ln_saha_h = math.log(max(saha1_vec[_IDX_H], 1.0e-300))
 
     for _it in range(100):
-        pe, pnuc, ptot_calc, pos_q, neg_q, sum_p1, sum_p2, sum_pneg = _eval_eos_state_numba(
+        pe, _pnuc, ptot_calc, pos_q, neg_q, sum_p1, sum_p2, sum_pneg = _eval_eos_state_numba(
             xv, P_gas, ln_P_gas, ln_saha_h, el_frac, saha1_vec, saha2_vec, neg_k_inv, ln_kp,
             res, p0, p1, p2, pneg, pm, mol_sum_el, el_sum,
         )
@@ -707,6 +540,12 @@ def _run_newton_numba(
                     J[e1, _ST_EL_IDX[q2]] += c1 * _ST_CNT[q2]
 
         for i in range(_N_EL):
+            if el_frac[i] <= 0.0:
+                for c in range(n_unknown):
+                    J[i, c] = 0.0
+                    J[c, i] = 0.0
+                J[i, i] = 1.0
+                continue
             J[i, i] += p0[i] + p1[i] + p2[i] + pneg[i]
             d_el_dpe = -p1[i] - 2.0 * p2[i] + pneg[i]
             if i == _IDX_H:
@@ -738,7 +577,11 @@ def _run_newton_numba(
                     J_cpy[r, c] = J[r, c]
                 J_cpy[r, r] += 1.0e-10
                 rhs[r] = -res[r]
-            _gauss_solve_inplace(J_cpy, rhs, dx, n_unknown)
+            ok2 = _gauss_solve_inplace(J_cpy, rhs, dx, n_unknown)
+            if not ok2:
+                for i in range(n_unknown):
+                    dx[i] = 0.0
+                break
 
         max_step = 0.0
         for i in range(n_unknown):
@@ -752,9 +595,11 @@ def _run_newton_numba(
 
         alpha = 1.0
         accepted = False
+        best_n2 = 1.0e300
+        best_alpha = 0.0
         for _ls in range(12):
             for i in range(n_unknown):
-                x_try[i] = xv[i] + alpha * dx[i]
+                x_try[i] = _clip_scalar(xv[i] + alpha * dx[i], -600.0, 100.0)
             _eval_eos_state_numba(
                 x_try, P_gas, ln_P_gas, ln_saha_h, el_frac, saha1_vec, saha2_vec, neg_k_inv, ln_kp,
                 res_try, p0_t, p1_t, p2_t, pneg_t, pm_t, ms_t, es_t,
@@ -767,6 +612,9 @@ def _run_newton_numba(
                 arv = abs(rv)
                 if arv > me_t:
                     me_t = arv
+            if math.isfinite(n2_t) and n2_t < best_n2:
+                best_n2 = n2_t
+                best_alpha = alpha
             if math.sqrt(n2_t) < norm0 * (1.0 - 1.0e-4 * alpha) or me_t < 1.0e-11:
                 for i in range(n_unknown):
                     xv[i] = x_try[i]
@@ -774,8 +622,11 @@ def _run_newton_numba(
                 break
             alpha *= 0.5
         if not accepted:
-            for i in range(n_unknown):
-                xv[i] += 0.25 * dx[i]
+            if best_alpha > 0.0 and math.sqrt(best_n2) <= 2.0 * norm0:
+                for i in range(n_unknown):
+                    xv[i] = _clip_scalar(xv[i] + best_alpha * dx[i], -600.0, 100.0)
+            else:
+                break
 
     _eval_eos_state_numba(
         xv, P_gas, ln_P_gas, ln_saha_h, el_frac, saha1_vec, saha2_vec, neg_k_inv, ln_kp,
@@ -796,11 +647,7 @@ def _solve_core_numba(
     x_init: np.ndarray,
     has_x_init: bool,
     el_frac: np.ndarray,
-    U0: np.ndarray,
-    U1: np.ndarray,
-    U2: np.ndarray,
     ln_kp: np.ndarray,
-    e_int_kT: np.ndarray,
     saha1_vec: np.ndarray,
     saha2_vec: np.ndarray,
     neg_k_inv: np.ndarray,
@@ -824,9 +671,10 @@ def _solve_core_numba(
             x, max_err, p0, p1, p2, pneg, pm = x2, max_err2, p0_2, p1_2, p2_2, pneg_2, pm_2
 
     if max_err > 1.0e-8 and T < 3200.0:
+        T_eff_lo = max(T, 200.0)
         invT_hi = 1.0 / 3200.0
-        invT_lo = 1.0 / T
-        n_steps = max(2, int(math.ceil((invT_lo - invT_hi) / 8.0e-5)) + 1)
+        invT_lo = 1.0 / T_eff_lo
+        n_steps = max(4, int(math.ceil((invT_lo - invT_hi) / 5.0e-5)) + 1)
         x_cur = np.empty(_N_EL + 2, dtype=np.float64)
         err_s = 1.0e30
         p0_s = np.empty(_N_EL, dtype=np.float64)
@@ -854,12 +702,26 @@ def _compute_energy_enthalpy_coupled_numba(
     T: float,
     P_gas: float,
     rho: float,
+    p0: np.ndarray,
     p1: np.ndarray,
     p2: np.ndarray,
+    pneg: np.ndarray,
     pm: np.ndarray,
     e_int_kT: np.ndarray,
 ):
     kT = _CONST_K * T
+    T_safe = T if T > 50.0 else 50.0
+    u_pos = (math.log(T_safe) - _SM_LNT0) * _SM_INV_DLNT
+    if u_pos <= 0.0:
+        it0, it1, wt = 0, 0, 0.0
+    elif u_pos >= _SM_NT - 1:
+        it0, it1, wt = _SM_NT - 1, _SM_NT - 1, 0.0
+    else:
+        it0 = int(u_pos)
+        it1 = it0 + 1
+        wt = u_pos - float(it0)
+    w0 = 1.0 - wt
+
     e_vol = 1.5 * P_gas
     thresh = 1.0e-40 * P_gas
     for m in range(_N_MOL):
@@ -872,12 +734,23 @@ def _compute_energy_enthalpy_coupled_numba(
     inv_kT = 1.0 / kT
     for idx in range(_N_EL):
         z = _COUPLED_ZS_ARR[idx]
+        n0 = p0[idx] * inv_kT
         n1 = p1[idx] * inv_kT
         n2 = p2[idx] * inv_kT
+        if n0 > 0.0:
+            d0 = w0 * _SM_DLNU_DLNT[it0, z, 0] + wt * _SM_DLNU_DLNT[it1, z, 0]
+            e_vol += n0 * kT * d0
         if n1 > 0.0:
-            e_vol += n1 * IP1_EV[z] * _CONST_EV
+            d1 = w0 * _SM_DLNU_DLNT[it0, z, 1] + wt * _SM_DLNU_DLNT[it1, z, 1]
+            e_vol += n1 * (IP1_EV[z] * _CONST_EV + kT * d1)
         if n2 > 0.0:
-            e_vol += n2 * (IP1_EV[z] + IP2_EV[z]) * _CONST_EV
+            d2 = w0 * _SM_DLNU_DLNT[it0, z, 2] + wt * _SM_DLNU_DLNT[it1, z, 2]
+            e_vol += n2 * ((IP1_EV[z] + IP2_EV[z]) * _CONST_EV + kT * d2)
+    for ni in range(len(_NEG_EL_IDX)):
+        c_idx = _NEG_EL_IDX[ni]
+        n_ng = pneg[c_idx] * inv_kT
+        if n_ng > 0.0:
+            e_vol -= n_ng * _NEG_EA_EV[ni] * _CONST_EV
     u_spec = e_vol / rho
     h_spec = u_spec + P_gas / rho
     return u_spec, h_spec
@@ -919,11 +792,11 @@ def _solve_one_full_numba(
         U0, U1, U2, ln_kp, e_int_kT, saha1_vec, saha2_vec, neg_k_inv = _build_constants_numba(T_c, saha_c)
 
     x, max_err, p0, p1, p2, pneg, pm = _solve_core_numba(
-        T_c, P_c, x_init, has_x_init, el_frac, U0, U1, U2, ln_kp, e_int_kT, saha1_vec, saha2_vec, neg_k_inv, saha_c
+        T_c, P_c, x_init, has_x_init, el_frac, ln_kp, saha1_vec, saha2_vec, neg_k_inv, saha_c
     )
 
-    pe = math.exp(_clip_scalar(x[_N_EL], -300.0, 60.0))
-    pnuc = math.exp(_clip_scalar(x[_N_EL + 1], -300.0, 60.0))
+    pe = math.exp(_clip_scalar(x[_N_EL], -600.0, 60.0))
+    pnuc = math.exp(_clip_scalar(x[_N_EL + 1], -600.0, 60.0))
     n_atom = np.zeros((93, 3), dtype=np.float64)
     for idx in range(_N_EL):
         z = _COUPLED_ZS_ARR[idx]
@@ -942,8 +815,8 @@ def _solve_one_full_numba(
         ntot_z = n_h_tot * ratio_to_h[z]
         if ntot_z <= 0.0:
             continue
-        r1 = math.exp(_clip_scalar(ln_saha_base + math.log(U1[z] / U0[z]) - IP1_EV[z] * inv_kT_ev - ln_pe, -300.0, 200.0))
-        r2 = math.exp(_clip_scalar(ln_saha_base + math.log(U2[z] / U1[z]) - IP2_EV[z] * inv_kT_ev - ln_pe, -300.0, 200.0))
+        r1 = math.exp(_clip_scalar(ln_saha_base + math.log(U1[z] / U0[z]) - IP1_EV[z] * inv_kT_ev - ln_pe, -600.0, 200.0))
+        r2 = 0.0 if z == 1 else math.exp(_clip_scalar(ln_saha_base + math.log(U2[z] / U1[z]) - IP2_EV[z] * inv_kT_ev - ln_pe, -600.0, 200.0))
         denom = 1.0 + r1 + r1 * r2
         n_atom[z, 0] = ntot_z / denom
         n_atom[z, 1] = n_atom[z, 0] * r1
@@ -956,6 +829,17 @@ def _solve_one_full_numba(
     p_6 = p0[_IDX_H] + 0.42 * p0[_IDX_HE] + 0.85 * pm[0]
 
     # Exact _compute_energy_enthalpy across Z=1..92 (matching base EOSState.u_spec / h_spec)
+    u_pos = (math.log(T_c) - _SM_LNT0) * _SM_INV_DLNT
+    if u_pos <= 0.0:
+        it0, it1, wt = 0, 0, 0.0
+    elif u_pos >= _SM_NT - 1:
+        it0, it1, wt = _SM_NT - 1, _SM_NT - 1, 0.0
+    else:
+        it0 = int(u_pos)
+        it1 = it0 + 1
+        wt = u_pos - float(it0)
+    w0 = 1.0 - wt
+
     e_vol = 1.5 * P_c
     thresh = 1.0e-40 * P_c
     for m in range(_N_MOL):
@@ -966,54 +850,78 @@ def _solve_one_full_numba(
             if _MOL_CHARGE[m] == 1:
                 e_vol += nm * _IP1_H * _CONST_EV
     for z in range(1, 93):
-        if n_atom[z, 1] > 0.0:
-            e_vol += n_atom[z, 1] * IP1_EV[z] * _CONST_EV
-        if n_atom[z, 2] > 0.0:
-            e_vol += n_atom[z, 2] * (IP1_EV[z] + IP2_EV[z]) * _CONST_EV
+        n0z = n_atom[z, 0]
+        n1z = n_atom[z, 1]
+        n2z = n_atom[z, 2]
+        if n0z > 0.0:
+            e_vol += n0z * kT * (w0 * _SM_DLNU_DLNT[it0, z, 0] + wt * _SM_DLNU_DLNT[it1, z, 0])
+        if n1z > 0.0:
+            d1z = w0 * _SM_DLNU_DLNT[it0, z, 1] + wt * _SM_DLNU_DLNT[it1, z, 1]
+            e_vol += n1z * (IP1_EV[z] * _CONST_EV + kT * d1z)
+        if n2z > 0.0:
+            d2z = w0 * _SM_DLNU_DLNT[it0, z, 2] + wt * _SM_DLNU_DLNT[it1, z, 2]
+            e_vol += n2z * ((IP1_EV[z] + IP2_EV[z]) * _CONST_EV + kT * d2z)
+    for ni in range(len(_NEG_EL_IDX)):
+        c_idx = _NEG_EL_IDX[ni]
+        n_ng = pneg[c_idx] / kT
+        if n_ng > 0.0:
+            e_vol -= n_ng * _NEG_EA_EV[ni] * _CONST_EV
     u_spec = e_vol / rho
     h_spec = u_spec + P_c / rho
 
     if with_thermo:
         d_ln = 5.0e-3
-        Tp = max(T_c * math.exp(d_ln), 200.0)
-        Tm = max(T_c * math.exp(-d_ln), 200.0)
-        Pp = max(P_c * math.exp(d_ln), 1.0e-12)
-        Pm = max(P_c * math.exp(-d_ln), 1.0e-12)
-
+        Tp = T_c * math.exp(d_ln)
         U0p, U1p, U2p, lkp_p, eint_p, s1_p, s2_p, neg_p = _build_constants_numba(Tp, saha_c)
-        xp, _, _, p1_p, p2_p, _, pm_p = _solve_core_numba(
-            Tp, P_c, x, True, el_frac, U0p, U1p, U2p, lkp_p, eint_p, s1_p, s2_p, neg_p, saha_c
+        xp, _, p0_p, p1_p, p2_p, pneg_p, pm_p = _solve_core_numba(
+            Tp, P_c, x, True, el_frac, lkp_p, s1_p, s2_p, neg_p, saha_c
         )
         kTp = _CONST_K * Tp
-        pnuc_Tp = math.exp(_clip_scalar(xp[_N_EL + 1], -300.0, 60.0))
+        pnuc_Tp = math.exp(_clip_scalar(xp[_N_EL + 1], -600.0, 60.0))
         rho_Tp = ((pnuc_Tp / kTp) / coupled_to_h) * mu_h * _CONST_MU
-        _, h_Tp = _compute_energy_enthalpy_coupled_numba(Tp, P_c, rho_Tp, p1_p, p2_p, pm_p, eint_p)
+        _, h_Tp = _compute_energy_enthalpy_coupled_numba(Tp, P_c, rho_Tp, p0_p, p1_p, p2_p, pneg_p, pm_p, eint_p)
 
-        U0m, U1m, U2m, lkp_m, eint_m, s1_m, s2_m, neg_m = _build_constants_numba(Tm, saha_c)
-        xm, _, _, p1_m, p2_m, _, pm_m = _solve_core_numba(
-            Tm, P_c, x, True, el_frac, U0m, U1m, U2m, lkp_m, eint_m, s1_m, s2_m, neg_m, saha_c
-        )
-        kTm = _CONST_K * Tm
-        pnuc_Tm = math.exp(_clip_scalar(xm[_N_EL + 1], -300.0, 60.0))
-        rho_Tm = ((pnuc_Tm / kTm) / coupled_to_h) * mu_h * _CONST_MU
-        _, h_Tm = _compute_energy_enthalpy_coupled_numba(Tm, P_c, rho_Tm, p1_m, p2_m, pm_m, eint_m)
+        Tm_raw = T_c * math.exp(-d_ln)
+        if Tm_raw >= 200.0:
+            Tm = Tm_raw
+            U0m, U1m, U2m, lkp_m, eint_m, s1_m, s2_m, neg_m = _build_constants_numba(Tm, saha_c)
+            xm, _, p0_m, p1_m, p2_m, pneg_m, pm_m = _solve_core_numba(
+                Tm, P_c, x, True, el_frac, lkp_m, s1_m, s2_m, neg_m, saha_c
+            )
+            kTm = _CONST_K * Tm
+            pnuc_Tm = math.exp(_clip_scalar(xm[_N_EL + 1], -600.0, 60.0))
+            rho_Tm = ((pnuc_Tm / kTm) / coupled_to_h) * mu_h * _CONST_MU
+            _, h_Tm = _compute_energy_enthalpy_coupled_numba(Tm, P_c, rho_Tm, p0_m, p1_m, p2_m, pneg_m, pm_m, eint_m)
+        else:
+            Tm = T_c
+            rho_Tm = rho
+            _, h_Tm = _compute_energy_enthalpy_coupled_numba(T_c, P_c, rho, p0, p1, p2, pneg, pm, e_int_kT)
 
         # Pp and Pm share the exact same T_c constants and do not need enthalpy
+        Pp = P_c * math.exp(d_ln)
         xPp, _, _, _, _, _, _ = _solve_core_numba(
-            T_c, Pp, x, True, el_frac, U0, U1, U2, ln_kp, e_int_kT, saha1_vec, saha2_vec, neg_k_inv, saha_c
+            T_c, Pp, x, True, el_frac, ln_kp, saha1_vec, saha2_vec, neg_k_inv, saha_c
         )
-        rho_Pp = ((math.exp(_clip_scalar(xPp[_N_EL + 1], -300.0, 60.0)) / kT) / coupled_to_h) * mu_h * _CONST_MU
+        rho_Pp = ((math.exp(_clip_scalar(xPp[_N_EL + 1], -600.0, 60.0)) / kT) / coupled_to_h) * mu_h * _CONST_MU
 
-        xPm, _, _, _, _, _, _ = _solve_core_numba(
-            T_c, Pm, x, True, el_frac, U0, U1, U2, ln_kp, e_int_kT, saha1_vec, saha2_vec, neg_k_inv, saha_c
-        )
-        rho_Pm = ((math.exp(_clip_scalar(xPm[_N_EL + 1], -300.0, 60.0)) / kT) / coupled_to_h) * mu_h * _CONST_MU
+        Pm_raw = P_c * math.exp(-d_ln)
+        if Pm_raw >= 1.0e-12:
+            Pm = Pm_raw
+            xPm, _, _, _, _, _, _ = _solve_core_numba(
+                T_c, Pm, x, True, el_frac, ln_kp, saha1_vec, saha2_vec, neg_k_inv, saha_c
+            )
+            rho_Pm = ((math.exp(_clip_scalar(xPm[_N_EL + 1], -600.0, 60.0)) / kT) / coupled_to_h) * mu_h * _CONST_MU
+        else:
+            Pm = P_c
+            rho_Pm = rho
 
+        dln_T_span = math.log(Tp / Tm)
+        dln_P_span = math.log(Pp / Pm)
         c_p = (h_Tp - h_Tm) / (Tp - Tm)
         c_p = max(c_p, 1.5 * _CONST_K / (mu_nuc * _CONST_MU))
-        Q_thermo = -(math.log(rho_Tp) - math.log(rho_Tm)) / (2.0 * d_ln)
+        Q_thermo = -(math.log(rho_Tp) - math.log(rho_Tm)) / dln_T_span
         Q_thermo = max(Q_thermo, 0.1)
-        chi_p = (math.log(rho_Pp) - math.log(rho_Pm)) / (2.0 * d_ln)
+        chi_p = (math.log(rho_Pp) - math.log(rho_Pm)) / dln_P_span
         chi_p = max(chi_p, 0.2)
         nabla_ad = (P_c * Q_thermo) / (rho * T_c * c_p)
         nabla_ad = min(max(nabla_ad, 0.02), 0.45)
@@ -1115,48 +1023,8 @@ def _solve_batch_numba(
     return T_out, P_out, pe_out, ne_out, rho_out, mu_out, pnuc_out, n_atom_out, nhm_out, pm_out, p6_out, u_out, h_out, cp_out, q_out, nad_out, g1_out, vs_out, x_out
 
 
-def _mol_internal_pf_and_energy(spec: MoleculeSpec, T: float) -> Tuple[float, float]:
-    """Return (Q_int(T), E_int_over_kT) for a molecule excluding nuclear spin."""
-    invT = C2_CM_K / max(T, 50.0)
-    # Electronic partition function and thermal energy
-    q_el = spec.g_el
-    e_el_kT = 0.0
-    for g_i, te_cm in spec.elec_states:
-        arg = te_cm * invT
-        if arg < 100.0:
-            w = g_i * math.exp(-arg)
-            q_el += w
-            e_el_kT += w * arg
-    e_el_kT /= q_el
-
-    # Rotational partition function and thermal energy
-    if len(spec.rot_consts_cm1) == 1:
-        y_rot = invT * spec.rot_consts_cm1[0]
-        q_rot = (1.0 / (spec.sigma_sym * max(y_rot, 1e-12))) * (1.0 + y_rot / 3.0 + (y_rot * y_rot) / 15.0)
-        e_rot_kT = 1.0
-    else:
-        A, B, C = spec.rot_consts_cm1
-        q_rot = math.sqrt(PI) / spec.sigma_sym * (1.0 / max(invT, 1e-12)) ** 1.5 / math.sqrt(A * B * C)
-        e_rot_kT = 1.5
-
-    # Vibrational partition function and thermal energy
-    q_vib = 1.0
-    e_vib_kT = 0.0
-    for nu_cm, deg in spec.vib_freqs_cm1:
-        x = nu_cm * invT
-        if x < 100.0:
-            ex = math.exp(-x)
-            one_m = 1.0 - ex
-            q_vib *= one_m ** (-deg)
-            e_vib_kT += deg * x * ex / max(one_m, 1e-30)
-
-    q_int = q_el * q_rot * q_vib
-    e_int_kT = e_el_kT + e_rot_kT + e_vib_kT
-    return q_int, e_int_kT
-
-
 def compute_mol_ln_kp_and_energies(
-    T: float, U0: np.ndarray, U1: np.ndarray
+    T: float,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Return Barklem & Collet (2016) / ExoMol ln(Kp) [cgs] and E_int/kT for all molecules."""
     u_pos = (math.log(max(float(T), 50.0)) - _SM_LNT0) * _SM_INV_DLNT
@@ -1169,7 +1037,11 @@ def compute_mol_ln_kp_and_energies(
         it1 = it0 + 1
         wt = u_pos - float(it0)
     w0 = 1.0 - wt
-    ln_kp = np.ascontiguousarray(w0 * _SM_MOL_LN_KP[it0] + wt * _SM_MOL_LN_KP[it1], dtype=np.float64)
+    inv_kT_ev = EV_TO_ERG / (K_BOLTZ * max(float(T), 50.0))
+    ln_kp = np.ascontiguousarray(
+        (w0 * _SM_MOL_LN_KP_RED[it0] + wt * _SM_MOL_LN_KP_RED[it1]) - _MOL_D0_EV * inv_kT_ev,
+        dtype=np.float64,
+    )
     e_int_kT = np.ascontiguousarray(w0 * _SM_MOL_EINT[it0] + wt * _SM_MOL_EINT[it1], dtype=np.float64)
     return ln_kp, e_int_kT
 
@@ -1188,7 +1060,6 @@ class EOSState:
     n_atom: np.ndarray           # shape (93, 3): neutral (0), +1 (1), +2 (2) densities [cm^-3]
     n_h_minus: float             # H- number density [cm^-3]
     n_mol: Dict[str, float]      # molecular number densities [cm^-3]
-    p_mol_arr: np.ndarray        # molecular partial pressures aligned with MOLECULE_SPECS
     P_6: float                   # van der Waals perturber pressure (Eq. 33 of MARCS 2008)
     u_spec: float                # specific internal energy [erg / g]
     h_spec: float                # specific enthalpy [erg / g]
@@ -1208,7 +1079,6 @@ class EOSSolver:
         self.n_el = len(COUPLED_ZS)
         self.n_mol = len(MOLECULE_SPECS)
         self.rel_abund = np.array([abund.ratio_to_h[z] for z in COUPLED_ZS], dtype=np.float64)
-        self.total_nuc_to_h = float(np.sum(abund.ratio_to_h[1:]))
         self.coupled_to_h = float(np.sum(self.rel_abund))
         # Normalized element fractions within coupled set (sum = 1)
         self.el_frac = self.rel_abund / self.coupled_to_h
@@ -1241,7 +1111,8 @@ class EOSSolver:
         n_unknown = self.n_el + 2
         x = np.empty(n_unknown, dtype=np.float64)
         ln_p_nuc0 = math.log(P_gas)
-        x[:self.n_el] = ln_p_nuc0 + np.log(np.maximum(self.el_frac, 1e-30))
+        zero_el = self.el_frac <= 0.0
+        x[:self.n_el] = np.where(zero_el, -600.0, ln_p_nuc0 + np.log(np.maximum(self.el_frac, 1e-30)))
         idx_H = Z_TO_COUPLED_IDX[1]
         idx_C = Z_TO_COUPLED_IDX[6]
         idx_O = Z_TO_COUPLED_IDX[8]
@@ -1270,31 +1141,34 @@ class EOSSolver:
         self, T: float
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Compute atomic partition functions, Saha ratios, neg-ion ratios, and molecular Kp(T)."""
+        T = max(float(T), 50.0)
         kT = K_BOLTZ * T
         inv_kT_ev = EV_TO_ERG / kT
         U0, U1, U2 = compute_atomic_partition_functions(T)
-        ln_kp, e_int_kT = compute_mol_ln_kp_and_energies(T, U0, U1)
+        ln_kp, e_int_kT = compute_mol_ln_kp_and_energies(T)
 
         ln_saha_base = math.log(self._saha_c) + 2.5 * math.log(T)
         saha1_vec = np.empty(self.n_el, dtype=np.float64)
         saha2_vec = np.empty(self.n_el, dtype=np.float64)
         for idx, z in enumerate(COUPLED_ZS):
             arg1 = ln_saha_base + math.log(U1[z] / U0[z]) - IP1_EV[z] * inv_kT_ev
-            arg2 = ln_saha_base + math.log(U2[z] / U1[z]) - IP2_EV[z] * inv_kT_ev
-            saha1_vec[idx] = math.exp(max(min(arg1, 200.0), -300.0))
-            saha2_vec[idx] = math.exp(max(min(arg2, 200.0), -300.0))
+            saha1_vec[idx] = math.exp(max(min(arg1, 200.0), -600.0))
+            if z == 1:
+                saha2_vec[idx] = 0.0
+            else:
+                arg2 = ln_saha_base + math.log(U2[z] / U1[z]) - IP2_EV[z] * inv_kT_ev
+                saha2_vec[idx] = math.exp(max(min(arg2, 200.0), -600.0))
 
         neg_k_inv = np.zeros(self.n_el, dtype=np.float64)
         for c_idx, ea_ev, g_neg in self.neg_indices:
             z = COUPLED_ZS[c_idx]
             ln_kneg = ln_saha_base + math.log(U0[z] / g_neg) - ea_ev * inv_kT_ev
-            neg_k_inv[c_idx] = math.exp(max(min(-ln_kneg, 200.0), -300.0))
+            neg_k_inv[c_idx] = math.exp(max(min(-ln_kneg, 200.0), -600.0))
 
         return U0, U1, U2, ln_kp, e_int_kT, saha1_vec, saha2_vec, neg_k_inv
 
     def _run_newton_at(
         self,
-        T: float,
         P_gas: float,
         x_start: np.ndarray,
         saha1_vec: np.ndarray,
@@ -1305,11 +1179,14 @@ class EOSSolver:
         """Execute damped log-space Newton-Raphson at fixed (T, P_gas)."""
         n_unknown = self.n_el + 2
         idx_H = Z_TO_COUPLED_IDX[1]
+        zero_el = self.el_frac <= 0.0
+        has_zero = bool(np.any(zero_el))
+        mol_zero = (self.stoich_mat @ zero_el.astype(np.int32)) > 0 if has_zero else None
 
         def evaluate_state(xv: np.ndarray):
-            ln_p0 = np.clip(xv[:self.n_el], -300.0, 100.0)
-            ln_pe = float(np.clip(xv[self.n_el], -300.0, 100.0))
-            ln_pnuc = float(np.clip(xv[self.n_el + 1], -300.0, 100.0))
+            ln_p0 = np.clip(xv[:self.n_el], -600.0, 100.0)
+            ln_pe = float(np.clip(xv[self.n_el], -600.0, 100.0))
+            ln_pnuc = float(np.clip(xv[self.n_el + 1], -600.0, 100.0))
 
             p0 = np.exp(ln_p0)
             pe = math.exp(ln_pe)
@@ -1318,19 +1195,29 @@ class EOSSolver:
             p1 = p0 * (saha1_vec / pe)
             p2 = p1 * (saha2_vec / pe)
             pneg = p0 * (pe * neg_k_inv)
+            if has_zero:
+                p0 = np.where(zero_el, 0.0, p0)
+                p1 = np.where(zero_el, 0.0, p1)
+                p2 = np.where(zero_el, 0.0, p2)
+                pneg = np.where(zero_el, 0.0, pneg)
 
             ln_pm = self.stoich_mat @ ln_p0 - ln_kp
             if self.is_cation[1]:
                 ln_p1_H = ln_p0[idx_H] + math.log(max(saha1_vec[idx_H], 1e-300)) - ln_pe
                 ln_pm[1] = ln_p0[idx_H] + ln_p1_H - ln_kp[1]
-            ln_pm = np.clip(ln_pm, -350.0, 250.0)
+            ln_pm = np.clip(ln_pm, -700.0, 250.0)
             pm = np.exp(ln_pm)
+            if mol_zero is not None:
+                pm = np.where(mol_zero, 0.0, pm)
 
             el_sum = np.maximum(p0 + p1 + p2 + pneg + (self.stoich_mat.T @ pm), 1e-300)
             targets = np.maximum(pnuc * self.el_frac, 1e-300)
 
             res = np.empty(n_unknown, dtype=np.float64)
             res[:self.n_el] = np.log(el_sum) - np.log(targets)
+            if has_zero:
+                el_sum = np.where(zero_el, 1.0, el_sum)
+                res[:self.n_el] = np.where(zero_el, 0.0, res[:self.n_el])
 
             pos_q = max(float(np.sum(p1) + 2.0 * np.sum(p2) + pm[1]), 1e-300)
             neg_q = max(pe + float(np.sum(pneg)), 1e-300)
@@ -1378,6 +1265,12 @@ class EOSSolver:
                 pe - float(np.sum(p1)) - 2.0 * float(np.sum(p2)) + float(np.sum(pneg)) - pm[1]
             ) / ptot_calc
 
+            if has_zero:
+                for zi in np.flatnonzero(zero_el):
+                    J[zi, :] = 0.0
+                    J[:, zi] = 0.0
+                    J[zi, zi] = 1.0
+
             try:
                 dx = np.linalg.solve(J, -res)
             except np.linalg.LinAlgError:
@@ -1391,16 +1284,25 @@ class EOSSolver:
             norm0 = float(np.linalg.norm(res))
             alpha = 1.0
             accepted = False
+            best_norm = float("inf")
+            best_x = None
             for _ls in range(12):
-                x_try = xv + alpha * dx
+                x_try = np.clip(xv + alpha * dx, -600.0, 100.0)
                 res_try = evaluate_state(x_try)[0]
-                if float(np.linalg.norm(res_try)) < norm0 * (1.0 - 1e-4 * alpha) or float(np.max(np.abs(res_try))) < 1e-11:
+                n_try = float(np.linalg.norm(res_try))
+                if math.isfinite(n_try) and n_try < best_norm:
+                    best_norm = n_try
+                    best_x = x_try
+                if n_try < norm0 * (1.0 - 1e-4 * alpha) or float(np.max(np.abs(res_try))) < 1e-11:
                     xv = x_try
                     accepted = True
                     break
                 alpha *= 0.5
             if not accepted:
-                xv = xv + 0.25 * dx
+                if best_x is not None and best_norm <= 2.0 * norm0:
+                    xv = best_x
+                else:
+                    break
 
         res, p0, p1, p2, pneg, pm, pe, pnuc, _, _, _, _ = evaluate_state(xv)
         return xv, float(np.max(np.abs(res))), p0, p1, p2, pneg, pm
@@ -1431,22 +1333,23 @@ class EOSSolver:
             x0 = self._fresh_initial_guess(T, P_gas, saha1_vec, ln_kp)
 
         x, max_err, p0, p1, p2, pneg, pm = self._run_newton_at(
-            T, P_gas, x0, saha1_vec, saha2_vec, neg_k_inv, ln_kp
+            P_gas, x0, saha1_vec, saha2_vec, neg_k_inv, ln_kp
         )
 
         if max_err > 1e-8 and used_warm:
             x_fresh = self._fresh_initial_guess(T, P_gas, saha1_vec, ln_kp)
             x2, max_err2, p0_2, p1_2, p2_2, pneg_2, pm_2 = self._run_newton_at(
-                T, P_gas, x_fresh, saha1_vec, saha2_vec, neg_k_inv, ln_kp
+                P_gas, x_fresh, saha1_vec, saha2_vec, neg_k_inv, ln_kp
             )
             if max_err2 < max_err:
                 x, max_err, p0, p1, p2, pneg, pm = x2, max_err2, p0_2, p1_2, p2_2, pneg_2, pm_2
 
         # Guaranteed global convergence via uniform 1/T continuation homotopy from 3200 K down to T
         if max_err > 1e-8 and T < 3200.0:
+            T_eff_lo = max(T, 200.0)
             invT_hi = 1.0 / 3200.0
-            invT_lo = 1.0 / T
-            n_steps = max(2, int(math.ceil((invT_lo - invT_hi) / 8.0e-5)) + 1)
+            invT_lo = 1.0 / T_eff_lo
+            n_steps = max(4, int(math.ceil((invT_lo - invT_hi) / 5.0e-5)) + 1)
             invTs = np.linspace(invT_hi, invT_lo, n_steps)
             x_cur = None
             for i_s, invT_s in enumerate(invTs):
@@ -1455,7 +1358,7 @@ class EOSSolver:
                 if i_s == 0:
                     x_cur = self._fresh_initial_guess(T_s, P_gas, s1_s, lkp_s)
                 x_cur, err_s, p0_s, p1_s, p2_s, pneg_s, pm_s = self._run_newton_at(
-                    T_s, P_gas, x_cur, s1_s, s2_s, neg_s, lkp_s  # type: ignore
+                    P_gas, x_cur, s1_s, s2_s, neg_s, lkp_s  # type: ignore
                 )
             if err_s < max_err:
                 x, max_err, p0, p1, p2, pneg, pm = x_cur, err_s, p0_s, p1_s, p2_s, pneg_s, pm_s  # type: ignore
@@ -1513,7 +1416,7 @@ class EOSSolver:
             n_mol = {spec.name: float(pm[i] / kT) for i, spec in enumerate(MOLECULE_SPECS)}
             return EOSState(
                 T=t_c, P_gas=p_c, P_e=pe, n_e=n_e, rho=rho, mu=mu, P_nuc=pnuc,
-                n_atom=n_atom, n_h_minus=n_h_minus, n_mol=n_mol, p_mol_arr=pm,
+                n_atom=n_atom, n_h_minus=n_h_minus, n_mol=n_mol,
                 P_6=p_6, u_spec=u_spec, h_spec=h_spec, c_p=c_p,
                 Q_thermo=Q_thermo, nabla_ad=nabla_ad, gamma_1=gamma_1, v_sound=v_sound,
                 _x_vec=x,
@@ -1523,8 +1426,8 @@ class EOSSolver:
         inv_kT_ev = EV_TO_ERG / kT
 
         x, p0, p1, p2, pneg, pm, U0, U1, U2, e_int_kT = self._solve_equilibrium_core(T, P_gas, x_init)
-        pe = math.exp(float(np.clip(x[self.n_el], -300.0, 60.0)))
-        pnuc = math.exp(float(np.clip(x[self.n_el + 1], -300.0, 60.0)))
+        pe = math.exp(float(np.clip(x[self.n_el], -600.0, 60.0)))
+        pnuc = math.exp(float(np.clip(x[self.n_el + 1], -600.0, 60.0)))
 
         n_atom = np.zeros((93, 3), dtype=np.float64)
         for idx, z in enumerate(COUPLED_ZS):
@@ -1532,10 +1435,9 @@ class EOSSolver:
             n_atom[z, 1] = p1[idx] / kT
             n_atom[z, 2] = p2[idx] / kT
 
-        # Total nuclei density [cm^-3] across all Z=1..99
+        # Total nuclei density [cm^-3] across coupled elements
         n_coupled_tot = pnuc / kT
         n_h_tot = n_coupled_tot / self.coupled_to_h
-        n_nuc_all = n_h_tot * self.total_nuc_to_h
 
         # Remaining trace elements via Saha using converged P_e
         ln_saha_base = math.log(self._saha_c) + 2.5 * math.log(T)
@@ -1546,8 +1448,8 @@ class EOSSolver:
             ntot_z = n_h_tot * self.abund.ratio_to_h[z]
             if ntot_z <= 0.0:
                 continue
-            r1 = math.exp(max(min(ln_saha_base + math.log(U1[z] / U0[z]) - IP1_EV[z] * inv_kT_ev - ln_pe, 200.0), -300.0))
-            r2 = math.exp(max(min(ln_saha_base + math.log(U2[z] / U1[z]) - IP2_EV[z] * inv_kT_ev - ln_pe, 200.0), -300.0))
+            r1 = math.exp(max(min(ln_saha_base + math.log(U1[z] / U0[z]) - IP1_EV[z] * inv_kT_ev - ln_pe, 200.0), -600.0))
+            r2 = 0.0 if z == 1 else math.exp(max(min(ln_saha_base + math.log(U2[z] / U1[z]) - IP2_EV[z] * inv_kT_ev - ln_pe, 200.0), -600.0))
             denom = 1.0 + r1 + r1 * r2
             n_atom[z, 0] = ntot_z / denom
             n_atom[z, 1] = n_atom[z, 0] * r1
@@ -1564,7 +1466,7 @@ class EOSSolver:
         p_H2 = pm[0]
         p_6 = p_H + 0.42 * p_He + 0.85 * p_H2
 
-        u_spec, h_spec = self._compute_energy_enthalpy(T, P_gas, rho, n_atom, pm, e_int_kT)
+        u_spec, h_spec = self._compute_energy_enthalpy(T, P_gas, rho, n_atom, pm, e_int_kT, pneg=pneg)
 
         if with_thermo:
             c_p, Q_thermo, nabla_ad, gamma_1, v_sound = self._compute_thermo_derivatives(T, P_gas, rho, h_spec, x)
@@ -1586,7 +1488,6 @@ class EOSSolver:
             n_atom=n_atom,
             n_h_minus=n_h_minus,
             n_mol=n_mol,
-            p_mol_arr=pm,
             P_6=p_6,
             u_spec=u_spec,
             h_spec=h_spec,
@@ -1610,10 +1511,17 @@ class EOSSolver:
         P_c = np.ascontiguousarray(P_arr, dtype=np.float64)
         Nd = len(T_c)
         if not HAS_NUMBA:
+            saved_warm = (self._warm_x, self._warm_T, self._warm_P)
+            self._warm_x = None
+            self._warm_T = None
+            self._warm_P = None
             out: List[EOSState] = []
-            for k in range(Nd):
-                xi = x_inits[k] if x_inits is not None else None
-                out.append(self.solve(float(T_c[k]), float(P_c[k]), with_thermo=with_thermo, x_init=xi))
+            try:
+                for k in range(Nd):
+                    xi = x_inits[k] if x_inits is not None else None
+                    out.append(self.solve(float(T_c[k]), float(P_c[k]), with_thermo=with_thermo, x_init=xi))
+            finally:
+                self._warm_x, self._warm_T, self._warm_P = saved_warm
             return out
 
         x_init_arr = np.zeros((Nd, _N_EL + 2), dtype=np.float64)
@@ -1649,7 +1557,6 @@ class EOSSolver:
                     n_atom=n_atom_o[k],
                     n_h_minus=float(nhm_o[k]),
                     n_mol=n_mol,
-                    p_mol_arr=pm_k,
                     P_6=float(p6_o[k]),
                     u_spec=float(u_o[k]),
                     h_spec=float(h_o[k]),
@@ -1671,9 +1578,21 @@ class EOSSolver:
         n_atom: np.ndarray,
         pm: np.ndarray,
         e_int_kT: np.ndarray,
+        pneg: Optional[np.ndarray] = None,
     ) -> Tuple[float, float]:
         """Specific internal energy u [erg/g] and enthalpy h [erg/g] including dissociation & ionization."""
         kT = K_BOLTZ * T
+        u_pos = (math.log(max(float(T), 50.0)) - _SM_LNT0) * _SM_INV_DLNT
+        if u_pos <= 0.0:
+            it0, it1, wt = 0, 0, 0.0
+        elif u_pos >= _SM_NT - 1:
+            it0, it1, wt = _SM_NT - 1, _SM_NT - 1, 0.0
+        else:
+            it0 = int(u_pos)
+            it1 = it0 + 1
+            wt = u_pos - float(it0)
+        dlnU_T = (1.0 - wt) * _SM_DLNU_DLNT[it0] + wt * _SM_DLNU_DLNT[it1]
+
         # Translational energy of all free gas particles + electrons
         e_vol = 1.5 * P_gas
 
@@ -1686,12 +1605,22 @@ class EOSSolver:
                     # H2+ relative to neutral atoms also carries H ionization
                     e_vol += nm * IP1_EV[1] * EV_TO_ERG
 
-        # Ionization energy of atoms (+1 and +2)
+        # Ionization + atomic internal excitation energy (0, +1, +2)
         for z in range(1, 93):
+            if n_atom[z, 0] > 0.0:
+                e_vol += n_atom[z, 0] * kT * float(dlnU_T[z, 0])
             if n_atom[z, 1] > 0.0:
-                e_vol += n_atom[z, 1] * IP1_EV[z] * EV_TO_ERG
+                e_vol += n_atom[z, 1] * (IP1_EV[z] * EV_TO_ERG + kT * float(dlnU_T[z, 1]))
             if n_atom[z, 2] > 0.0:
-                e_vol += n_atom[z, 2] * (IP1_EV[z] + IP2_EV[z]) * EV_TO_ERG
+                e_vol += n_atom[z, 2] * ((IP1_EV[z] + IP2_EV[z]) * EV_TO_ERG + kT * float(dlnU_T[z, 2]))
+
+        # Negative ion electron-affinity binding energy
+        if pneg is not None:
+            for ni in range(len(_NEG_EL_IDX)):
+                c_idx = int(_NEG_EL_IDX[ni])
+                n_ng = float(pneg[c_idx]) / kT
+                if n_ng > 0.0:
+                    e_vol -= n_ng * float(_NEG_EA_EV[ni]) * EV_TO_ERG
 
         u_spec = e_vol / rho
         h_spec = u_spec + P_gas / rho
@@ -1699,10 +1628,8 @@ class EOSSolver:
 
     def _rho_and_h_at(self, T: float, P_gas: float, x_init: np.ndarray) -> Tuple[float, float]:
         kT = K_BOLTZ * T
-        inv_kT_ev = EV_TO_ERG / kT
-        x, p0, p1, p2, pneg, pm, U0, U1, U2, e_int_kT = self._solve_equilibrium_core(T, P_gas, x_init)
-        pe = math.exp(float(np.clip(x[self.n_el], -300.0, 60.0)))
-        pnuc = math.exp(float(np.clip(x[self.n_el + 1], -300.0, 60.0)))
+        x, p0, p1, p2, pneg, pm, _, _, _, e_int_kT = self._solve_equilibrium_core(T, P_gas, x_init)
+        pnuc = math.exp(float(np.clip(x[self.n_el + 1], -600.0, 60.0)))
         n_h_tot = (pnuc / kT) / self.coupled_to_h
 
         n_atom = np.zeros((93, 3), dtype=np.float64)
@@ -1711,31 +1638,47 @@ class EOSSolver:
             n_atom[z, 1] = p1[idx] / kT
             n_atom[z, 2] = p2[idx] / kT
         rho = n_h_tot * self.abund.mu_h * M_U
-        _, h_spec = self._compute_energy_enthalpy(T, P_gas, rho, n_atom, pm, e_int_kT)
+        _, h_spec = self._compute_energy_enthalpy(T, P_gas, rho, n_atom, pm, e_int_kT, pneg=pneg)
         return rho, h_spec
 
     def _compute_thermo_derivatives(
         self, T: float, P_gas: float, rho: float, h_spec: float, x_base: np.ndarray
     ) -> Tuple[float, float, float, float, float]:
-        """Centered finite differences for Cp, Q, nabla_ad, Gamma_1, v_sound."""
+        """Centered (or one-sided at domain floors) finite differences for Cp, Q, nabla_ad, Gamma_1, v_sound."""
         d_ln = 5.0e-3
-        Tp = T * math.exp(d_ln)
-        Tm = T * math.exp(-d_ln)
-        Pp = P_gas * math.exp(d_ln)
-        Pm = P_gas * math.exp(-d_ln)
+        saved_warm = (self._warm_x, self._warm_T, self._warm_P)
+        try:
+            Tp = T * math.exp(d_ln)
+            rho_Tp, h_Tp = self._rho_and_h_at(Tp, P_gas, x_base)
+            Tm_raw = T * math.exp(-d_ln)
+            if Tm_raw >= 200.0:
+                Tm = Tm_raw
+                rho_Tm, h_Tm = self._rho_and_h_at(Tm, P_gas, x_base)
+            else:
+                Tm = T
+                rho_Tm, h_Tm = self._rho_and_h_at(T, P_gas, x_base)
 
-        rho_Tp, h_Tp = self._rho_and_h_at(Tp, P_gas, x_base)
-        rho_Tm, h_Tm = self._rho_and_h_at(Tm, P_gas, x_base)
-        rho_Pp, _ = self._rho_and_h_at(T, Pp, x_base)
-        rho_Pm, _ = self._rho_and_h_at(T, Pm, x_base)
+            Pp = P_gas * math.exp(d_ln)
+            rho_Pp, _ = self._rho_and_h_at(T, Pp, x_base)
+            Pm_raw = P_gas * math.exp(-d_ln)
+            if Pm_raw >= 1.0e-12:
+                Pm = Pm_raw
+                rho_Pm, _ = self._rho_and_h_at(T, Pm, x_base)
+            else:
+                Pm = P_gas
+                rho_Pm = rho
+        finally:
+            self._warm_x, self._warm_T, self._warm_P = saved_warm
 
+        dln_T_span = math.log(Tp / Tm)
+        dln_P_span = math.log(Pp / Pm)
         c_p = (h_Tp - h_Tm) / (Tp - Tm)
         c_p = max(c_p, 1.5 * K_BOLTZ / (self.abund.mu_nuc * M_U))
 
-        Q_thermo = -(math.log(rho_Tp) - math.log(rho_Tm)) / (2.0 * d_ln)
+        Q_thermo = -(math.log(rho_Tp) - math.log(rho_Tm)) / dln_T_span
         Q_thermo = max(Q_thermo, 0.1)
 
-        chi_p = (math.log(rho_Pp) - math.log(rho_Pm)) / (2.0 * d_ln)
+        chi_p = (math.log(rho_Pp) - math.log(rho_Pm)) / dln_P_span
         chi_p = max(chi_p, 0.2)
 
         nabla_ad = (P_gas * Q_thermo) / (rho * T * c_p)

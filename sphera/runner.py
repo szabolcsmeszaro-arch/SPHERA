@@ -9,16 +9,17 @@ import io
 import os
 import sys
 import time
-from typing import List, Optional
+from typing import Dict, List, Optional, Union
 
 if __package__ in (None, ""):
     _repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if _repo_root not in sys.path:
         sys.path.insert(0, _repo_root)
 
-from sphera.abundances import build_abundances
-from sphera.atomic_opacity import AtomicOpacityTable, load_gfall_lines
+from sphera.abundances import SOLAR_C12_C13, SOLAR_O16_O18, build_abundances
+from sphera.atomic_opacity import AtomicOpacityTable, ensure_gfall_file, load_gfall_lines
 from sphera.atlas9_io import parse_and_validate_atlas9, write_atlas9_model
+from sphera.convection_hse import ALPHA_MLT
 from sphera.eos_chemistry import EOSSolver
 from sphera.exomol_opacity import load_molecular_opacities
 from sphera.marcs_io import parse_and_validate_marcs, write_marcs_model
@@ -63,6 +64,13 @@ def calculate_model_atmosphere(
     use_gpu: bool = True,
     O_M: Optional[float] = None,
     log_path: Optional[str] = None,
+    C12_C13: float = SOLAR_C12_C13,
+    O16_O18: float = SOLAR_O16_O18,
+    ti_isotopes: Optional[Dict[int, float]] = None,
+    include_isotopologues: bool = True,
+    alpha_mlt: Union[float, str] = ALPHA_MLT,
+    pressure_broadening: bool = True,
+    n_layers: int = 72,
 ) -> AtmosphereModel:
     """Compute a 1D spherical LTE opacity-sampling stellar model atmosphere."""
     t_total_start = time.perf_counter()
@@ -98,19 +106,29 @@ def calculate_model_atmosphere(
 
     try:
         gfall_path = os.path.join(work_dir, "gfall08oct17.dat")
-        if not os.path.exists(gfall_path):
-            raise FileNotFoundError(f"Required atomic line list not found: {gfall_path}")
+        ensure_gfall_file(gfall_path)
 
-        abund = build_abundances(m_h=M_H, alpha_m=alpha_M, c_m=C_M, o_m=O_M)
+        abund = build_abundances(
+            m_h=M_H,
+            alpha_m=alpha_M,
+            c_m=C_M,
+            o_m=O_M,
+            c12_c13=C12_C13,
+            o16_o18=O16_O18,
+            ti_isotopes=ti_isotopes,
+        )
         print("=" * 72)
-        print(f"SPHERA | 1D Spherical OS Stellar Atmosphere | Teff={Teff:.0f} K, logg={logg:.2f}")
+        print(f"SPHERA | 1D Spherical OS Stellar Atmosphere | Teff={Teff:.0f} K, logg={logg:.2f}, N_layers={int(n_layers)}")
         print(
             f"  [M/H]={M_H:+.2f}, [alpha/M]={alpha_M:+.2f}, [C/M]={C_M:+.2f}, "
             f"[O/M]={abund.o_m:+.2f} ([O/alpha]={abund.o_alpha:+.2f}), vmicro={vmicro:.2f} km/s"
         )
         print(f"  Molecules ({len(molecules)}): {', '.join(molecules)}")
         print("=" * 72)
-        print(f"[Abund] X={abund.x_mass:.4f}, Y={abund.y_mass:.4f}, Z={abund.z_mass:.5f}, C/O={abund.c_to_o:.3f}")
+        print(
+            f"[Abund] X={abund.x_mass:.4f}, Y={abund.y_mass:.4f}, Z={abund.z_mass:.5f}, "
+            f"C/O={abund.c_to_o:.3f}, 12C/13C={abund.c12_c13:g}, 16O/18O={abund.o16_o18:g}"
+        )
 
         # MARCS Section 5.2 wavelength range: 130 nm - 50,000 nm for cool stars
         wl_min_nm = 91.0 if Teff > 3500.0 else 130.0
@@ -122,8 +140,18 @@ def calculate_model_atmosphere(
         gfall_data = load_gfall_lines(gfall_path)
         atomic_table = AtomicOpacityTable.build(gfall_data, wl_nm, eos, abund, vmicro_kms=vmicro)
 
-        # Load / download ExoMol molecular opacities
-        mol_tables = load_molecular_opacities(molecules, work_dir, wl_nm, vmicro_kms=vmicro)
+        # Load / download ExoMol molecular opacities (including 13C, 18O, and Ti isotopologues)
+        mol_tables = load_molecular_opacities(
+            molecules,
+            work_dir,
+            wl_nm,
+            vmicro_kms=vmicro,
+            c12_c13=abund.c12_c13,
+            o16_o18=abund.o16_o18,
+            ti_isotopes=abund.ti_isotopes,
+            include_isotopologues=include_isotopologues,
+            pressure_broadening=pressure_broadening,
+        )
 
         # Solve coupled spherical atmosphere
         model = solve_model_atmosphere(
@@ -137,12 +165,14 @@ def calculate_model_atmosphere(
             mol_tables=mol_tables,
             mass_msun=mass_msun,
             use_gpu=use_gpu,
+            alpha_mlt=alpha_mlt,
+            n_layers=n_layers,
         )
 
         if resolved_atm is not None:
             os.makedirs(os.path.dirname(os.path.abspath(resolved_atm)), exist_ok=True)
             write_atlas9_model(model, resolved_atm)
-            parse_and_validate_atlas9(resolved_atm)
+            parse_and_validate_atlas9(resolved_atm, expected_layers=len(model.T))
             print(f"[Output] Validated ATLAS9 model written to: {resolved_atm}")
 
         if resolved_mod is not None:
@@ -175,8 +205,12 @@ def main() -> None:
     alpha_M = 0.0   # Alpha-element enhancement [alpha/M] [dex]
     C_M = 0.0       # Carbon abundance offset [C/M] [dex]
     O_M = None      # Optional oxygen [O/M] [dex] (None = follows [alpha/M])
+    C12_C13 = SOLAR_C12_C13  # 12C/13C isotopic number ratio (89.0 = solar)
+    O16_O18 = SOLAR_O16_O18  # 16O/18O isotopic number ratio (500.0 = solar)
     vmicro = 2.0    # Microturbulent velocity [km/s]
-    use_gpu = True  # Use GPU if available (requires CUDA/CuPy)
+    alpha_mlt = ALPHA_MLT  # Mixing-length parameter: float (e.g. 1.5) or "magic2015" (3D-calibrated)
+    n_layers = 72          # Depth layers in tau_Ross [-6.875, +2.0]: 72 (standard) or 144 (2x finer)
+    use_gpu = True         # Use GPU if available (requires CUDA/CuPy)
 
     molecules = [
         "H2O", "TiO", "VO", "ZrO", "CO", "OH", "CN", "CH", "NH",
@@ -199,6 +233,10 @@ def main() -> None:
         output_path=output_file,
         marcs_output_path=marcs_output_file,
         use_gpu=use_gpu,
+        C12_C13=C12_C13,
+        O16_O18=O16_O18,
+        alpha_mlt=alpha_mlt,
+        n_layers=n_layers,
     )
 
 

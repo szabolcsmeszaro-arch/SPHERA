@@ -1,19 +1,26 @@
 """Standard ATLAS9 model atmosphere writer and structural validator."""
 
-from typing import Dict, List, Tuple
+import math
+from typing import Dict, List, Optional
 import numpy as np
 
 from .constants import PI
-from .convection_hse import ALPHA_MLT
 from .solver import AtmosphereModel
 
 
 def _fmt_e(val: float, width: int, dec: int) -> str:
-    """Format float in Fortran 1PEw.d style with guaranteed leading space when positive."""
-    s = f"{val:.{dec}E}"
-    if len(s) < width:
+    """Format float in Fortran 1PEw.d style guaranteed to stay <= width chars without fusing columns."""
+    v = 0.0 if val == 0.0 else float(val)
+    if not math.isfinite(v):
+        return f"{v:>{width}}"[:width]
+    limit = (width - 1) if v >= 0.0 else width
+    d = max(int(dec), 0)
+    while d > 0 and len(f"{v:.{d}E}") > limit:
+        d -= 1
+    s = f"{v:.{d}E}"
+    if len(s) <= width:
         return s.rjust(width)
-    return " " + s
+    return s[-width:]
 
 
 def write_atlas9_model(model: AtmosphereModel, output_path: str) -> str:
@@ -28,9 +35,15 @@ def write_atlas9_model(model: AtmosphereModel, output_path: str) -> str:
         f"[C/M]={ab.c_m:+.2f} [O/M]={ab.o_m:+.2f} {conv_tag} F={model.max_flux_err_pct:.2f}% D={model.max_div_err_pct:.2f}%"
     )
     lines.append("OPACITY IFOP 1 1 1 1 1 1 1 1 1 1 1 1 1 0 1 0 0 0 0 0")
-    lines.append(f"CONVECTION ON   {ALPHA_MLT:4.2f} TURBULENCE OFF  0.00  0.00  0.00  0.00")
+    lines.append(f"CONVECTION ON   {model.alpha_mlt:4.2f} TURBULENCE OFF  0.00  0.00  0.00  0.00")
+    if 1.0e-4 <= ab.atlas_scale < 100.0:
+        atlas_scale_eff = float(ab.atlas_scale)
+        scale_shift = 0.0
+    else:
+        atlas_scale_eff = 1.0
+        scale_shift = math.log10(max(float(ab.atlas_scale), 1.0e-30))
     lines.append(
-        f"ABUNDANCE SCALE  {ab.atlas_scale:9.5f} ABUNDANCE CHANGE 1 {ab.num_frac[1]:7.5f} 2 {ab.num_frac[2]:7.5f}"
+        f"ABUNDANCE SCALE  {atlas_scale_eff:9.5f} ABUNDANCE CHANGE 1 {ab.num_frac[1]:7.5f} 2 {ab.num_frac[2]:7.5f}"
     )
 
     # Elements Z = 3..99 in rows of 6 (final row Z = 99)
@@ -38,12 +51,16 @@ def write_atlas9_model(model: AtmosphereModel, output_path: str) -> str:
         end_z = min(start_z + 6, 100)
         row = " ABUNDANCE CHANGE"
         for z in range(start_z, end_z):
-            val = max(ab.atlas_change[z], -99.0)
+            raw_chg = float(ab.atlas_change[z])
+            if raw_chg <= -90.0:
+                val = -20.0
+            else:
+                val = max(min(raw_chg + scale_shift, 99.99), -20.0)
             row += f"{z:3d}{val:7.2f}"
         lines.append(row)
 
     nd = len(model.T)
-    lines.append(f"READ DECK6 {nd:2d} RHOX,T,P,XNE,ABROSS,ACCRAD,VTURB")
+    lines.append(f"READ DECK6 {nd} RHOX,T,P,XNE,ABROSS,ACCRAD,VTURB,FLXCNV,VCONV,VELSND")
 
     vturb_cms = model.vmicro_kms * 1.0e5
     four_pi = 4.0 * PI
@@ -68,39 +85,54 @@ def write_atlas9_model(model: AtmosphereModel, output_path: str) -> str:
     return output_path
 
 
-def parse_and_validate_atlas9(path: str) -> Dict[str, object]:
-    """Parse an ATLAS9 file and validate header, abundance cards, and 72 DECK6 rows."""
+def _require_valid(cond: bool, msg: str) -> None:
+    if not cond:
+        raise ValueError(msg)
+
+
+def parse_and_validate_atlas9(path: str, expected_layers: Optional[int] = None) -> Dict[str, object]:
+    """Parse an ATLAS9 file and validate header, abundance cards, and DECK6 rows."""
     with open(path, "r", encoding="ascii") as f:
         raw_lines = [ln.rstrip("\r\n") for ln in f]
 
-    assert any(ln.startswith("TEFF") and "GRAVITY" in ln for ln in raw_lines), "Missing TEFF/GRAVITY line"
-    assert any("OPACITY IFOP" in ln for ln in raw_lines), "Missing OPACITY IFOP line"
-    assert any("ABUNDANCE SCALE" in ln for ln in raw_lines), "Missing ABUNDANCE SCALE line"
+    _require_valid(any(ln.startswith("TEFF") and "GRAVITY" in ln for ln in raw_lines), "Missing TEFF/GRAVITY line")
+    _require_valid(any("OPACITY IFOP" in ln for ln in raw_lines), "Missing OPACITY IFOP line")
+    _require_valid(any("ABUNDANCE SCALE" in ln for ln in raw_lines), "Missing ABUNDANCE SCALE line")
 
     deck_idx = None
     for i, ln in enumerate(raw_lines):
         if ln.startswith("READ DECK6"):
             deck_idx = i
             break
-    assert deck_idx is not None, "Missing READ DECK6 header"
-    n_layers = int(raw_lines[deck_idx].split()[2])
-    assert n_layers == 72, f"Expected 72 layers, got {n_layers}"
+    if deck_idx is None:
+        raise ValueError("Missing READ DECK6 header")
+    deck_toks = raw_lines[deck_idx].split()
+    _require_valid(len(deck_toks) >= 3, f"Malformed READ DECK6 header: {raw_lines[deck_idx]}")
+    n_layers = int(deck_toks[2])
+    if expected_layers is not None:
+        _require_valid(n_layers == expected_layers, f"Expected {expected_layers} layers, got {n_layers}")
+    else:
+        _require_valid(n_layers >= 2, f"Expected >= 2 layers, got {n_layers}")
+    _require_valid(len(raw_lines) >= deck_idx + 1 + n_layers, f"Truncated DECK6 block: expected {n_layers} rows")
 
     rows = []
     for ln in raw_lines[deck_idx + 1 : deck_idx + 1 + n_layers]:
         vals = [float(x) for x in ln.split()]
-        assert len(vals) == 10, f"Expected 10 DECK6 columns, got {len(vals)} in: {ln}"
-        assert all(np.isfinite(vals)), f"Non-finite value in row: {ln}"
+        _require_valid(len(vals) == 10, f"Expected 10 DECK6 columns, got {len(vals)} in: {ln}")
+        _require_valid(bool(np.all(np.isfinite(vals))), f"Non-finite value in row: {ln}")
         rows.append(vals)
 
     arr = np.array(rows, dtype=np.float64)
-    assert np.all(np.diff(arr[:, 0]) > 0.0), "RHOX is not strictly increasing!"
-    assert np.all(np.diff(arr[:, 2]) > 0.0), "Gas pressure P is not strictly increasing!"
-    assert np.all(arr[:, 1] > 0.0) and np.all(arr[:, 3] > 0.0) and np.all(arr[:, 4] > 0.0)
+    _require_valid(bool(np.all(np.diff(arr[:, 0]) > 0.0)), "RHOX is not strictly increasing!")
+    _require_valid(bool(np.all(np.diff(arr[:, 2]) > 0.0)), "Gas pressure P is not strictly increasing!")
+    _require_valid(
+        bool(np.all(arr[:, 1] > 0.0) and np.all(arr[:, 3] > 0.0) and np.all(arr[:, 4] > 0.0)),
+        "T, XNE, and ABROSS must be strictly positive",
+    )
 
     footer = raw_lines[deck_idx + 1 + n_layers :]
-    assert any(ln.startswith("PRADK") for ln in footer), "Missing PRADK footer"
-    assert any("BEGIN" in ln and "COMPLETED" in ln for ln in footer), "Missing BEGIN ... COMPLETED footer"
+    _require_valid(any(ln.startswith("PRADK") for ln in footer), "Missing PRADK footer")
+    _require_valid(any("BEGIN" in ln and "COMPLETED" in ln for ln in footer), "Missing BEGIN ... COMPLETED footer")
 
     return {
         "n_layers": n_layers,

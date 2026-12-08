@@ -6,7 +6,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 from .atomic_opacity import AtomicOpacityTable, hummer_mihalas_w_numba
-from .constants import C_LIGHT, C2_CM_K, EV_TO_CM1, EV_TO_ERG, H_PLANCK, K_BOLTZ, RYD_EV, SIGMA_THOMSON
+from .constants import C_LIGHT, C2_CM_K, EV_TO_ERG, H_PLANCK, K_BOLTZ, RYD_EV, RYD_H_EV, SIGMA_THOMSON
 from .continuum import compute_channel_weights
 from .eos_chemistry import EOSState, compute_atomic_partition_functions
 from .exomol_opacity import MolecularOpacityTable
@@ -19,6 +19,8 @@ except ImportError:
     HAS_NUMBA = False
 
     def njit(*args, **kwargs):
+        if len(args) == 1 and callable(args[0]) and not kwargs:
+            return args[0]
         def wrapper(func):
             return func
         return wrapper
@@ -49,9 +51,10 @@ _H_PLANCK = H_PLANCK
 _K_BOLTZ = K_BOLTZ
 _C2_CM_K = C2_CM_K
 _EV_TO_ERG = EV_TO_ERG
-_RYD_EV = RYD_EV
+_RYD_H_EV = RYD_H_EV
 _SIGMA_THOMSON = SIGMA_THOMSON
 _E2RYD_CONST = (H_PLANCK * C_LIGHT) / (2.0 * RYD_EV * EV_TO_ERG)
+L_CONT_STRIDE = 26
 
 
 class LayerGridIndexCache:
@@ -109,7 +112,7 @@ def pack_single_layer_into(
     mi: np.ndarray,
     mw: np.ndarray,
 ) -> None:
-    """Pack a single layer's continuum scalars, 29-channel weights, and table indices."""
+    """Pack a single layer's continuum scalars, 33-channel weights, and table indices."""
     pl.fill(0.0)
     pl[0] = T
     pl[1] = st.P_e
@@ -117,12 +120,10 @@ def pack_single_layer_into(
     n_h1 = st.n_atom[1, 0]
     n_he1 = st.n_atom[2, 0]
     pl[3] = n_h1
-    pl[4] = st.n_atom[1, 1]
-    pl[5] = st.n_h_minus
-    pl[6] = n_he1
-    pl[7] = st.n_mol.get("H2", 0.0)
+    pl[4] = n_he1
+    pl[5] = st.n_mol.get("H2", 0.0)
 
-    theta = 5040.0 / max(T, 500.0)
+    theta = 5040.0 / max(T, 1400.0)
     pref = 1.0e-29 * n_h1 * pl[1]
     if pref > 0.0:
         sq_th = math.sqrt(theta)
@@ -133,8 +134,8 @@ def pack_single_layer_into(
         th_pows[3] = th_pows[2] * sq_th
         th_pows[4] = th_pows[2] * theta
         th_pows[5] = th_pows[4] * sq_th
-        pl[8:14] = pref * (_HM_FF_GT_03645 @ th_pows)
-        pl[14:20] = pref * (_HM_FF_SHORT @ th_pows)
+        pl[6:12] = pref * (_HM_FF_GT_03645 @ th_pows)
+        pl[12:18] = pref * (_HM_FF_SHORT @ th_pows)
 
     # Hummer & Mihalas (1988) pre-factors for dissolved Balmer (n=2) & Paschen (n=3) redward tails
     if n_h1 > 0.0:
@@ -143,34 +144,53 @@ def pack_single_layer_into(
         kT_ev = (K_BOLTZ * max(T, 100.0)) / EV_TO_ERG
         w2 = hummer_mihalas_w_numba(T, 2.0, n_h1, n_he1, pl[2])
         w3 = hummer_mihalas_w_numba(T, 3.0, n_h1, n_he1, pl[2])
-        pl[20] = w2
-        pl[21] = w3
-        pl[22] = (n_h1 / u_h1) * w2 * math.exp(-min(0.75 * RYD_EV / kT_ev, 500.0)) * 1.0e-18
-        pl[23] = (n_h1 / u_h1) * w3 * math.exp(-min((8.0 / 9.0) * RYD_EV / kT_ev, 500.0)) * 1.0e-18
+        pl[18] = w2
+        pl[19] = w3
+        pl[20] = (n_h1 / u_h1) * w2 * math.exp(-min(0.75 * RYD_H_EV / kT_ev, 500.0)) * 1.0e-18
+        pl[21] = (n_h1 / u_h1) * w3 * math.exp(-min((8.0 / 9.0) * RYD_H_EV / kT_ev, 500.0)) * 1.0e-18
+        pl[25] = n_h1 / u_h1
+    else:
+        pl[18] = 0.0
+        pl[19] = 0.0
+        pl[20] = 0.0
+        pl[21] = 0.0
+        pl[25] = 0.0
 
     lp = math.log10(max(Pg, 1.0e-30))
     if idx_cache.has_atom:
         aT = idx_cache.atom_T_list
-        iT = max(0, min(bisect_left(aT, T) - 1, idx_cache.atom_nTm1 - 1))
-        wT = max(0.0, min(1.0, (T - aT[iT]) / (aT[iT + 1] - aT[iT])))
+        if idx_cache.atom_nTm1 <= 0:
+            iT = 0
+            wT = 0.0
+        else:
+            iT = max(0, min(bisect_left(aT, T) - 1, idx_cache.atom_nTm1 - 1))
+            wT = max(0.0, min(1.0, (T - aT[iT]) / (aT[iT + 1] - aT[iT])))
         aP = idx_cache.atom_logP_list
-        iP = max(0, min(bisect_left(aP, lp) - 1, idx_cache.atom_nPm1 - 1))
-        wP = max(0.0, min(1.0, (lp - aP[iP]) / (aP[iP + 1] - aP[iP])))
+        if idx_cache.atom_nPm1 <= 0:
+            iP = 0
+            wP = 0.0
+        else:
+            iP = max(0, min(bisect_left(aP, lp) - 1, idx_cache.atom_nPm1 - 1))
+            wP = max(0.0, min(1.0, (lp - aP[iP]) / (aP[iP + 1] - aP[iP])))
         ai[0] = iT
-        ai[1] = iT + 1
+        ai[1] = min(iT + 1, idx_cache.atom_nTm1)
         ai[2] = iP
-        ai[3] = iP + 1
-        pl[40] = wT
-        pl[41] = wP
+        ai[3] = min(iP + 1, idx_cache.atom_nPm1)
+        pl[22] = wT
+        pl[23] = wP
 
-    # 29-channel continuum table lookup indices & layer weights
+    # 33-channel continuum table lookup indices & layer weights
     lT_c = math.log10(max(T, 100.0))
     cT = idx_cache.cont_logT_list
-    c_iT = max(0, min(bisect_left(cT, lT_c) - 1, idx_cache.cont_nTm1 - 1))
-    c_wT = max(0.0, min(1.0, (lT_c - cT[c_iT]) / (cT[c_iT + 1] - cT[c_iT])))
+    if idx_cache.cont_nTm1 <= 0:
+        c_iT = 0
+        c_wT = 0.0
+    else:
+        c_iT = max(0, min(bisect_left(cT, lT_c) - 1, idx_cache.cont_nTm1 - 1))
+        c_wT = max(0.0, min(1.0, (lT_c - cT[c_iT]) / (cT[c_iT + 1] - cT[c_iT])))
     ai[4] = c_iT
-    ai[5] = c_iT + 1
-    pl[42] = c_wT
+    ai[5] = min(c_iT + 1, idx_cache.cont_nTm1)
+    pl[24] = c_wT
 
     w_vec = compute_channel_weights(T, st)
     cw[:] = w_vec
@@ -187,13 +207,15 @@ def pack_single_layer_into(
         mw[m_i, 2] = n_m
         if n_m <= 1.0e-20:
             continue
-        if nPm == 1:
+        if nPm <= 1 or m_nPm1 <= 0:
             ip0, ip1, wp = 0, 0, 0.0
         else:
             ip0 = max(0, min(bisect_left(m_logP, lp) - 1, m_nPm1 - 1))
             ip1 = ip0 + 1
             wp = max(0.0, min(1.0, (lp - m_logP[ip0]) / (m_logP[ip1] - m_logP[ip0])))
-        if T <= m_T[0]:
+        if m_nTm1 <= 0:
+            it0, it1, wt = 0, 0, 0.0
+        elif T <= m_T[0]:
             it0, it1, wt = 0, 0, 0.0
         elif T >= m_T[m_nTm1]:
             it0, it1, wt = m_nTm1 - 1, m_nTm1, 1.0
@@ -218,7 +240,7 @@ def pack_layer_params(
     """Pack all atmospheric layers into compact contiguous arrays for CPU/GPU kernels."""
     Nd = len(T_arr)
     n_mol_alloc = max(len(idx_cache.mol_info), 1)
-    p_layer = np.zeros((Nd, 48), dtype=np.float64)
+    p_layer = np.zeros((Nd, L_CONT_STRIDE), dtype=np.float64)
     atom_idx = np.zeros((Nd, 7), dtype=np.int32)
     cont_w = np.zeros((Nd, N_CONT_CHANNELS), dtype=np.float64)
     cont_act = np.zeros((Nd, N_CONT_CHANNELS), dtype=np.int32)
@@ -247,8 +269,8 @@ def _eval_continuum_analytic_numba(wl_nm: float, p_layer: np.ndarray, k_row: int
     P_e = p_layer[k_row, 1]
     n_e = p_layer[k_row, 2]
     n_h1 = p_layer[k_row, 3]
-    n_he1 = p_layer[k_row, 6]
-    n_h2 = p_layer[k_row, 7]
+    n_he1 = p_layer[k_row, 4]
+    n_h2 = p_layer[k_row, 5]
 
     wl_um = wl_nm * 1.0e-3
     wl_cm = wl_nm * 1.0e-7
@@ -258,18 +280,18 @@ def _eval_continuum_analytic_numba(wl_nm: float, p_layer: np.ndarray, k_row: int
     if n_h1 > 0.0 and P_e > 0.0:
         lam_ff = wl_um if wl_um > 0.3645 else (wl_um if wl_um > 0.1823 else 0.1823)
         l2 = lam_ff * lam_ff
-        il2 = 1.0 / l2
+        il1 = 1.0 / lam_ff
+        il2 = il1 * il1
+        il3 = il2 * il1
         il4 = il2 * il2
-        il6 = il4 * il2
-        il8 = il4 * il4
-        off = 8 if wl_um > 0.3645 else 14
+        off = 6 if wl_um > 0.3645 else 12
         kff = (
             p_layer[k_row, off] * l2
             + p_layer[k_row, off + 1]
-            + p_layer[k_row, off + 2] * il2
-            + p_layer[k_row, off + 3] * il4
-            + p_layer[k_row, off + 4] * il6
-            + p_layer[k_row, off + 5] * il8
+            + p_layer[k_row, off + 2] * il1
+            + p_layer[k_row, off + 3] * il2
+            + p_layer[k_row, off + 4] * il3
+            + p_layer[k_row, off + 5] * il4
         )
         if kff > 0.0:
             kap += kff
@@ -280,32 +302,36 @@ def _eval_continuum_analytic_numba(wl_nm: float, p_layer: np.ndarray, k_row: int
     if n_h2 > 0.0 and P_e > 0.0:
         lam_c = 0.25 if wl_um < 0.25 else (40.0 if wl_um > 40.0 else wl_um)
         lam2 = lam_c * lam_c
-        k2ff = (4.8e-29 * theta + 1.1e-28 * theta * math.sqrt(theta)) * lam2 / (1.0 + 0.02 * lam2)
+        sq_th = math.sqrt(theta)
+        inv_l2 = 1.0 / (lam2 if lam2 > 0.04 else 0.04)
+        k2ff = 1.0e-27 * lam2 * sq_th * (2.45 + 0.70 * sq_th) * (1.0 + 0.08 * inv_l2)
         if k2ff > 0.0:
             kap += n_h2 * P_e * k2ff
 
     # 3) He- free-free
     if n_he1 > 0.0 and P_e > 0.0:
         lam_c = wl_um if wl_um > 0.2 else 0.2
-        khe = 2.0e-29 * (lam_c * lam_c) * (theta ** 1.15) * (1.0 + 0.15 * theta)
+        lam2 = lam_c * lam_c
+        sq_th = math.sqrt(theta)
+        khe = 1.40e-27 * lam2 * sq_th * (1.0 + 0.05 / (lam2 if lam2 > 0.04 else 0.04))
         kap += n_he1 * P_e * khe
 
     # 4) Hummer & Mihalas (1988) redward dissolved H I bound-free tail at Balmer & Paschen jumps
-    if n_h1 > 0.0 and wl_nm < 1050.0:
+    if n_h1 > 0.0 and wl_nm < 1880.0:
         e_ev = (_H_PLANCK * (_C_LIGHT / (wl_cm if wl_cm > 1.0e-7 else 1.0e-7))) / _EV_TO_ERG
-        chi3 = _RYD_EV / 9.0
-        if e_ev < chi3 or (wl_nm < 420.0 and e_ev < _RYD_EV * 0.25):
+        chi3 = _RYD_H_EV / 9.0
+        if e_ev < chi3 or (wl_nm < 660.0 and e_ev < _RYD_H_EV * 0.25):
             kT_ev = (_K_BOLTZ * (T if T > 100.0 else 100.0)) / _EV_TO_ERG
             arg_s = e_ev / kT_ev
             if arg_s > 500.0:
                 arg_s = 500.0
             stim = 1.0 - math.exp(-arg_s)
 
-            chi2 = _RYD_EV * 0.25
-            w2 = p_layer[k_row, 20]
-            pref2 = p_layer[k_row, 22]
-            if wl_nm < 420.0 and e_ev < chi2 and w2 > 0.0 and pref2 > 0.0:
-                d2 = 0.25 - e_ev / _RYD_EV
+            chi2 = _RYD_H_EV * 0.25
+            w2 = p_layer[k_row, 18]
+            pref2 = p_layer[k_row, 20]
+            if wl_nm < 660.0 and e_ev < chi2 and w2 > 0.0 and pref2 > 0.0:
+                d2 = 0.25 - e_ev / _RYD_H_EV
                 n_eff = 1.0 / math.sqrt(d2 if d2 > 1.0e-12 else 1.0e-12)
                 if n_eff > 2.5:
                     wu = hummer_mihalas_w_numba(T, n_eff, n_h1, n_he1, n_e)
@@ -320,10 +346,10 @@ def _eval_continuum_analytic_numba(wl_nm: float, p_layer: np.ndarray, k_row: int
                         rat = chi2 / e_ev
                         kap += pref2 * 110.846 * (rat * rat * rat) * frac * taper * stim
 
-            w3 = p_layer[k_row, 21]
-            pref3 = p_layer[k_row, 23]
+            w3 = p_layer[k_row, 19]
+            pref3 = p_layer[k_row, 21]
             if e_ev < chi3 and w3 > 0.0 and pref3 > 0.0:
-                d3 = (1.0 / 9.0) - e_ev / _RYD_EV
+                d3 = (1.0 / 9.0) - e_ev / _RYD_H_EV
                 n_eff = 1.0 / math.sqrt(d3 if d3 > 1.0e-12 else 1.0e-12)
                 if n_eff > 3.5:
                     wu = hummer_mihalas_w_numba(T, n_eff, n_h1, n_he1, n_e)
@@ -337,6 +363,31 @@ def _eval_continuum_analytic_numba(wl_nm: float, p_layer: np.ndarray, k_row: int
                         taper = 1.0 / (1.0 + math.exp(t_arg))
                         rat = chi3 / e_ev
                         kap += pref3 * 387.474 * (rat * rat * rat) * frac * taper * stim
+
+    # 4b) H I Kramers bound-free n = 7..40 with per-level HM88 w(n)
+    n_div_u = p_layer[k_row, 25]
+    if T > 2200.0 and n_div_u > 0.0:
+        e_ev_k = 1239.8419842 / (wl_nm if wl_nm > 1.0e-6 else 1.0e-6)
+        kT_ev_k = (_K_BOLTZ * T) / _EV_TO_ERG
+        arg_sk = e_ev_k / kT_ev_k
+        if arg_sk > 500.0:
+            arg_sk = 500.0
+        stim_k = -math.expm1(-arg_sk)
+        coeff_k = 0.0
+        for n_q in range(7, 41):
+            nf = float(n_q)
+            w_n = hummer_mihalas_w_numba(T, nf, n_h1, n_he1, n_e)
+            if w_n <= 0.0:
+                break
+            chi_n = _RYD_H_EV / (nf * nf)
+            if e_ev_k >= chi_n:
+                e_n = _RYD_H_EV - chi_n
+                ex_n = e_n / kT_ev_k
+                if ex_n < 500.0:
+                    coeff_k += n_div_u * w_n * math.exp(-ex_n) * (1.5814e-17 / (nf * nf * nf))
+        if coeff_k > 0.0:
+            rr = _RYD_H_EV / e_ev_k
+            kap += coeff_k * (rr * rr * rr) * stim_k
 
     # 5) Colgan+ (2016) H I / He I Rayleigh + Dalgarno & Williams (1962) H2 + Thomson scattering
     wl_r = wl_nm if wl_nm > 130.0 else 130.0
@@ -358,38 +409,6 @@ def _eval_continuum_analytic_numba(wl_nm: float, p_layer: np.ndarray, k_row: int
     sig = n_h1 * sig_h1 + n_h2 * sig_h2 + n_he1 * sig_he + n_e * _SIGMA_THOMSON
 
     return kap, sig
-
-
-@njit(parallel=True)
-def planck_all_layers_cpu_numba(wl_sub_nm: np.ndarray, T_arr: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    """Parallel CPU computation of B_lambda and dB_lambda/dT."""
-    Nd = len(T_arr)
-    Nlam = len(wl_sub_nm)
-    B = np.empty((Nd, Nlam), dtype=np.float64)
-    dBdT = np.empty((Nd, Nlam), dtype=np.float64)
-    two_hc2 = 2.0 * _H_PLANCK * _C_LIGHT * _C_LIGHT
-
-    for idx in prange(Nd * Nlam):
-        k = idx // Nlam
-        l = idx % Nlam
-        T = T_arr[k]
-        if T < 100.0:
-            T = 100.0
-        wl_cm = wl_sub_nm[l] * 1.0e-7
-        x = _C2_CM_K / (wl_cm * T)
-        if x > 500.0:
-            B[k, l] = 0.0
-            dBdT[k, l] = 0.0
-        else:
-            ex = math.exp(x)
-            ex_m1 = (ex - 1.0) if x > 1.0e-5 else (x + 0.5 * x * x)
-            wl2 = wl_cm * wl_cm
-            wl5 = wl2 * wl2 * wl_cm
-            b_val = (two_hc2 / wl5) / ex_m1
-            fac = (x * ex / ex_m1) if x > 1.0e-5 else (1.0 + 0.5 * x)
-            B[k, l] = b_val
-            dBdT[k, l] = b_val * fac / T
-    return B, dBdT
 
 
 @njit(parallel=True)
@@ -432,9 +451,9 @@ def opacity_all_layers_cpu_numba(
         cT0 = atom_idx[k, 4]
         cT1 = atom_idx[k, 5]
         c_nact = atom_idx[k, 6]
-        wT = p_layer[k, 40]
-        wP = p_layer[k, 41]
-        cwT = p_layer[k, 42]
+        wT = p_layer[k, 22]
+        wP = p_layer[k, 23]
+        cwT = p_layer[k, 24]
         cw0 = 1.0 - cwT
         wa00 = (1.0 - wT) * (1.0 - wP)
         wa10 = wT * (1.0 - wP)
@@ -448,7 +467,12 @@ def opacity_all_layers_cpu_numba(
 
             for jj in range(c_nact):
                 c = cont_act[k, jj]
-                cv = cw0 * float(cont_table[cT0, c, l_full]) + cwT * float(cont_table[cT1, c, l_full])
+                v0 = float(cont_table[cT0, c, l_full])
+                v1 = float(cont_table[cT1, c, l_full])
+                if v0 > 0.0 and v1 > 0.0 and (v1 > 1.5 * v0 or v0 > 1.5 * v1):
+                    cv = math.exp(cw0 * math.log(v0) + cwT * math.log(v1))
+                else:
+                    cv = cw0 * v0 + cwT * v1
                 if cv > 0.0:
                     kap += cont_w[k, c] * cv
 
@@ -530,9 +554,9 @@ def rosseland_single_layer_cpu_numba(
     cT0 = atom_idx[4]
     cT1 = atom_idx[5]
     c_nact = atom_idx[6]
-    wT = p_layer[0, 40]
-    wP = p_layer[0, 41]
-    cwT = p_layer[0, 42]
+    wT = p_layer[0, 22]
+    wP = p_layer[0, 23]
+    cwT = p_layer[0, 24]
     cw0 = 1.0 - cwT
     wa00 = (1.0 - wT) * (1.0 - wP)
     wa10 = wT * (1.0 - wP)
@@ -556,7 +580,12 @@ def rosseland_single_layer_cpu_numba(
 
             for jj in range(c_nact):
                 c = cont_act[0, jj]
-                cv = cw0 * float(cont_table[cT0, c, l_full]) + cwT * float(cont_table[cT1, c, l_full])
+                v0 = float(cont_table[cT0, c, l_full])
+                v1 = float(cont_table[cT1, c, l_full])
+                if v0 > 0.0 and v1 > 0.0 and (v1 > 1.5 * v0 or v0 > 1.5 * v1):
+                    cv = math.exp(cw0 * math.log(v0) + cwT * math.log(v1))
+                else:
+                    cv = cw0 * v0 + cwT * v1
                 if cv > 0.0:
                     kap += cont_w[0, c] * cv
 

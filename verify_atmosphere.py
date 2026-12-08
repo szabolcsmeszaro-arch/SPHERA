@@ -2,15 +2,13 @@
 
 import math
 import os
-import time
 import numpy as np
 
 from sphera import calculate_model_atmosphere
 from sphera.abundances import build_abundances
 from sphera.atomic_opacity import AtomicOpacityTable, load_gfall_lines
 from sphera.atlas9_io import parse_and_validate_atlas9
-from sphera.constants import PI, SIGMA_SB
-from sphera.continuum import compute_continuum_opacity
+from sphera.constants import SIGMA_SB
 from sphera.eos_chemistry import EOSSolver
 from sphera.exomol_opacity import load_molecular_opacities
 from sphera.gpu_kernels import (
@@ -174,9 +172,9 @@ def test_gpu_cpu_equivalence():
         np.ascontiguousarray(rt_c.K_lam, dtype=np.float64), np.ascontiguousarray(rt_c.H_surf_lam, dtype=np.float64),
         w_full, qn, SIGMA_SB,
     )
-    B_g, dB_g = planck_lambda_and_dBdT_gpu(wl_g, T_t)
+    _, dB_g = planck_lambda_and_dBdT_gpu(wl_g, T_t)
     J_g = build_vef_jacobian_gpu(
-        r_t, R1, 2800.0, k_sw, kap_c_dev, sig_c_dev, B_g, dB_g,
+        r_t, R1, 2800.0, k_sw, kap_c_dev, sig_c_dev, dB_g,
         rt_g.J_lam_gpu, rt_g.K_lam_gpu, rt_g.H_surf_lam_gpu, w_g, qn,
     )
     j_scale = float(np.max(np.abs(J_c)))
@@ -209,10 +207,12 @@ def test_cool_rgb_and_marcs_comparison():
     parsed = parse_and_validate_atlas9(os.path.join(work, "model_rgb_t2800_gm05.atm"))
     parsed_mod = parse_and_validate_marcs(os.path.join(work, "model_rgb_t2800_gm05.mod"))
     assert parsed_mod["n_depths"] == 56
+    T_rgb_1 = float(np.interp(0.0, m_rgb.log_tau_ross, m_rgb.T))
+    logPg_rgb_1 = float(np.interp(0.0, m_rgb.log_tau_ross, np.log10(np.maximum(m_rgb.P_gas, 1.0e-30))))
     print(
         f"[Test 4a] RGB 2800/-0.5: n_layers={parsed['n_layers']}, "
-        f"T=[{m_rgb.T[0]:.1f}..{m_rgb.T[55]:.1f}..{m_rgb.T[-1]:.1f}] K, "
-        f"logPg(tau=1)={math.log10(m_rgb.P_gas[55]):.3f}, "
+        f"T=[{m_rgb.T[0]:.1f}..{T_rgb_1:.1f}..{m_rgb.T[-1]:.1f}] K, "
+        f"logPg(tau=1)={logPg_rgb_1:.3f}, "
         f"z0/R1={(m_rgb.r[0]-m_rgb.R1)/m_rgb.R1:.3f}, "
         f"flux_err={m_rgb.max_flux_err_pct:.2f}%"
     )
@@ -231,12 +231,14 @@ def test_cool_rgb_and_marcs_comparison():
         output_path="model_marcs_t3000_g00.atm",
         work_dir=work,
     )
-    logPg_1 = math.log10(m_marcs.P_gas[55])
+    T_marcs_m5 = float(np.interp(-5.0, m_marcs.log_tau_ross, m_marcs.T))
+    T_marcs_1 = float(np.interp(0.0, m_marcs.log_tau_ross, m_marcs.T))
+    logPg_1 = float(np.interp(0.0, m_marcs.log_tau_ross, np.log10(np.maximum(m_marcs.P_gas, 1.0e-30))))
     parsed_marcs_mod = parse_and_validate_marcs(os.path.join(work, "model_marcs_t3000_g00.mod"))
     assert parsed_marcs_mod["n_depths"] == 56
     print(
-        f"[Test 4b] MARCS 3000/0.0: T_surf={m_marcs.T[15]:.1f} K (logtau=-5), "
-        f"T(tau=1)={m_marcs.T[55]:.1f} K, T_bot={m_marcs.T[-1]:.1f} K, "
+        f"[Test 4b] MARCS 3000/0.0: T_surf={T_marcs_m5:.1f} K (logtau=-5), "
+        f"T(tau=1)={T_marcs_1:.1f} K, T_bot={m_marcs.T[-1]:.1f} K, "
         f"logPg(tau=1)={logPg_1:.3f}, z0/R1={(m_marcs.r[0]-m_marcs.R1)/m_marcs.R1:.3f}, "
         f"flux_err={m_marcs.max_flux_err_pct:.2f}%"
     )

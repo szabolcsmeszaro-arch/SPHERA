@@ -14,60 +14,94 @@ import argparse
 import csv
 from dataclasses import dataclass
 from fnmatch import fnmatch
-import io
-import math
 import os
 import re
 import sys
 import time
 from typing import Dict, List, Optional, Tuple
 
-import matplotlib
+
+def _configure_early_cpu_threads() -> None:
+    """Apply ``--cpu-cores`` before importing Numba/SPHERA so thread pools honor it."""
+    argv = sys.argv[1:]
+    cores: Optional[int] = None
+    for i, tok in enumerate(argv):
+        if tok == "--cpu-cores" and i + 1 < len(argv):
+            try:
+                cores = int(argv[i + 1])
+            except ValueError:
+                pass
+            break
+        if tok.startswith("--cpu-cores="):
+            try:
+                cores = int(tok.split("=", 1)[1])
+            except ValueError:
+                pass
+            break
+    if cores is not None and cores > 0:
+        s_cores = str(cores)
+        os.environ["NUMBA_NUM_THREADS"] = s_cores
+        os.environ["OMP_NUM_THREADS"] = s_cores
+        os.environ["MKL_NUM_THREADS"] = s_cores
+
+
+_configure_early_cpu_threads()
+
+import matplotlib  # noqa: E402
 
 matplotlib.use("Agg")
 from matplotlib.backends.backend_pdf import PdfPages  # noqa: E402
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 
-from sphera.abundances import build_abundances  # noqa: E402
+from sphera.abundances import SOLAR_O16_O18, build_abundances  # noqa: E402
 from sphera.atomic_opacity import AtomicOpacityTable, ensure_gfall_file, load_gfall_lines  # noqa: E402
 from sphera.atlas9_io import parse_and_validate_atlas9, write_atlas9_model  # noqa: E402
 from sphera.eos_chemistry import EOSSolver  # noqa: E402
-from sphera.exomol_opacity import load_molecular_opacities  # noqa: E402
+from sphera.exomol_opacity import EXOMOL_REGISTRY, load_molecular_opacities  # noqa: E402
 from sphera.marcs_io import parse_and_validate_marcs, write_marcs_model  # noqa: E402
 from sphera.radiative_transfer import build_wavelength_grid  # noqa: E402
+from sphera.runner import _TeeStream  # noqa: E402
 from sphera.solver import solve_model_atmosphere  # noqa: E402
+from sphera_plots import save_detailed_model_pdf  # noqa: E402
 
 DEFAULT_MOLECULES: List[str] = [
     "H2O", "TiO", "VO", "ZrO", "CO", "OH", "CN", "CH", "NH",
     "SiO", "SiH", "MgH", "CaH", "FeH", "C2", "C3", "HCN", "C2H2",
 ]
 
+
+def resolve_molecules_list(
+    molecules_arg: Optional[str] = None, extra_molecules_arg: Optional[str] = None
+) -> List[str]:
+    """Parse ``--molecules`` / ``--extra-molecules`` into a deduplicated validated ExoMol list."""
+    if molecules_arg is not None:
+        raw = [m.strip() for m in molecules_arg.split(",") if m.strip()]
+    else:
+        raw = list(DEFAULT_MOLECULES)
+    if extra_molecules_arg is not None:
+        raw.extend(m.strip() for m in extra_molecules_arg.split(",") if m.strip())
+
+    seen = set()
+    resolved: List[str] = []
+    unknown: List[str] = []
+    for m in raw:
+        if m not in EXOMOL_REGISTRY:
+            unknown.append(m)
+            continue
+        if m not in seen:
+            seen.add(m)
+            resolved.append(m)
+    if unknown:
+        avail = ", ".join(sorted(EXOMOL_REGISTRY.keys()))
+        raise ValueError(f"Unknown ExoMol molecule(s): {', '.join(unknown)}. Available: {avail}")
+    return resolved
+
 _FILENAME_RE = re.compile(
     r"^(?P<prefix>ap|mp|ms)_t(?P<Teff>\d+(?:\.\d+)?)_g(?P<logg>[+-]?\d+(?:\.\d+)?)"
-    r"_m(?P<M_H>[+-]?\d+(?:\.\d+)?)_a(?P<alpha_M>[+-]?\d+(?:\.\d+)?)_c(?P<C_M>[+-]?\d+(?:\.\d+)?)\.mod$"
+    r"_m(?P<M_H>[+-]?\d+(?:\.\d+)?)_a(?P<alpha_M>[+-]?\d+(?:\.\d+)?)_c(?P<C_M>[+-]?\d+(?:\.\d+)?)"
+    r"(?:_o(?P<O_M>[+-]?\d+(?:\.\d+)?))?\.mod$"
 )
-
-
-class _TeeStream(io.TextIOBase):
-    """Mirror writes to both the primary terminal stream and a log file."""
-
-    def __init__(self, primary: io.TextIOBase, log_file: io.TextIOBase) -> None:
-        super().__init__()
-        self._primary = primary
-        self._log_file = log_file
-
-    def write(self, s: str) -> int:
-        if not s:
-            return 0
-        self._primary.write(s)
-        self._log_file.write(s)
-        self._log_file.flush()
-        return len(s)
-
-    def flush(self) -> None:
-        self._primary.flush()
-        self._log_file.flush()
 
 
 @dataclass
@@ -88,12 +122,16 @@ class ModelJob:
     out_mod_path: str
     out_pdf_path: str
     out_log_path: str
+    c12_c13: float = 89.0
+    o_m: Optional[float] = None
+    out_diag_pdf_path: str = ""
 
 
-def _read_marcs_vmicro_and_mass(mod_path: str, prefix: str) -> Tuple[float, float]:
-    """Read microturbulence [km/s] and stellar mass [Msun] from a MARCS header."""
+def _read_marcs_header_params(mod_path: str, prefix: str) -> Tuple[float, float, float]:
+    """Read microturbulence [km/s], stellar mass [Msun], and 12C/13C ratio from a MARCS header."""
     vmicro = 2.0 if prefix == "ms" else 1.0
     mass_msun = 1.0
+    c12_c13 = 89.0
     try:
         with open(mod_path, "r", encoding="ascii", errors="replace") as f:
             for _ in range(15):
@@ -106,9 +144,13 @@ def _read_marcs_vmicro_and_mass(mod_path: str, prefix: str) -> Tuple[float, floa
                     m_val = float(line.split()[0])
                     if m_val > 0.0:
                         mass_msun = m_val
+                elif "12C/13C" in line:
+                    m_iso = re.search(r"12C/13C\s*=\s*([0-9]+(?:\.[0-9]+)?)", line)
+                    if m_iso:
+                        c12_c13 = float(m_iso.group(1))
     except Exception:
         pass
-    return vmicro, mass_msun
+    return vmicro, mass_msun, c12_c13
 
 
 def _read_mod_status_line(mod_path: str) -> str:
@@ -125,6 +167,33 @@ def _read_mod_status_line(mod_path: str) -> str:
     except Exception:
         pass
     return ""
+
+
+def _read_mod_alpha_mlt(mod_path: str) -> Optional[float]:
+    """Read mixing-length parameter alpha_MLT from line 10 of a MARCS .mod file."""
+    try:
+        with open(mod_path, "r", encoding="ascii", errors="replace") as f:
+            for _ in range(15):
+                line = f.readline()
+                if not line:
+                    break
+                if "convection parameters" in line:
+                    return float(line.split()[0])
+    except Exception:
+        pass
+    return None
+
+
+def _read_atm_n_layers(atm_path: str) -> Optional[int]:
+    """Read depth layer count from the ``READ DECK6 <nd>`` card of an ATLAS9 .atm file."""
+    try:
+        with open(atm_path, "r", encoding="ascii", errors="replace") as f:
+            for line in f:
+                if line.startswith("READ DECK6"):
+                    return int(line.split()[2])
+    except Exception:
+        pass
+    return None
 
 
 def discover_jobs(
@@ -162,7 +231,8 @@ def discover_jobs(
             out_mod_path = os.path.join(output_dir, stem + ".mod")
             out_pdf_path = os.path.join(output_dir, stem + ".pdf")
             out_log_path = os.path.join(output_dir, stem + ".log")
-            vmicro, mass_msun = _read_marcs_vmicro_and_mass(full_path, prefix)
+            out_diag_pdf_path = os.path.join(output_dir, stem + "_diagnostics.pdf")
+            vmicro, mass_msun, c12_c13 = _read_marcs_header_params(full_path, prefix)
 
             jobs.append(
                 ModelJob(
@@ -180,17 +250,22 @@ def discover_jobs(
                     out_mod_path=out_mod_path,
                     out_pdf_path=out_pdf_path,
                     out_log_path=out_log_path,
+                    c12_c13=c12_c13,
+                    o_m=float(match.group("O_M")) if match.group("O_M") is not None else None,
+                    out_diag_pdf_path=out_diag_pdf_path,
                 )
             )
 
-    # Sort deterministically by cache group: (wl_min_nm, vmicro, M/H, a/M, C/M, Teff, logg)
+    # Sort deterministically by cache group: (wl_min_nm, vmicro, c12_c13, M/H, a/M, C/M, O/M, Teff, logg)
     jobs.sort(
         key=lambda j: (
             91.0 if j.teff > 3500.0 else 130.0,
             j.vmicro,
+            j.c12_c13,
             j.m_h,
             j.alpha_m,
             j.c_m,
+            j.o_m if j.o_m is not None else j.alpha_m,
             j.teff,
             j.logg,
             j.rel_path,
@@ -266,7 +341,12 @@ def _compute_all_rel_diffs(
 
 
 def _make_comparison_figure(
-    job: ModelJob, orig: Dict[str, object], new_m: Dict[str, object], status_note: str
+    job: ModelJob,
+    orig: Dict[str, object],
+    new_m: Dict[str, object],
+    status_note: str,
+    n_layers: Optional[int] = None,
+    alpha_mlt: Optional[float] = None,
 ):
     """Build a 2x3 matplotlib figure of relative differences vs. lgTauR for one model."""
     lg_r, panels = _compute_all_rel_diffs(orig, new_m)
@@ -280,10 +360,12 @@ def _make_comparison_figure(
         ax.axhline(0.0, color="0.35", lw=0.9, ls="--")
         if np.any(valid):
             ax.plot(lg_r[valid], rel[valid], color="C0", lw=1.6, marker="o", ms=2.4)
-        abs_v = np.abs(rel[valid])
-        max_abs = float(np.max(abs_v))
-        med_abs = float(np.median(abs_v))
-        stats_txt = f"max={max_abs:.2f}%\nmed={med_abs:.2f}%"
+            abs_v = np.abs(rel[valid])
+            max_abs = float(np.max(abs_v))
+            med_abs = float(np.median(abs_v))
+            stats_txt = f"max={max_abs:.2f}%\nmed={med_abs:.2f}%"
+        else:
+            stats_txt = "no valid data"
         if extra:
             stats_txt += f"\n{extra}"
         ax.text(
@@ -304,26 +386,41 @@ def _make_comparison_figure(
     for ax in axes[1, :]:
         ax.set_xlabel(r"$\lg \tau_{\mathrm{Ross}}$", fontsize=12)
 
+    extra_hdr = []
+    if job.o_m is not None:
+        extra_hdr.append(f"[O/M]={job.o_m:+.2f}")
+    if abs(job.c12_c13 - 89.0) > 1.0e-3:
+        extra_hdr.append(f"12C/13C={job.c12_c13:g}")
+    if n_layers is not None:
+        extra_hdr.append(f"N={n_layers}")
+    if alpha_mlt is not None:
+        extra_hdr.append(f"a_MLT={alpha_mlt:.2f}")
+    extra_str = (", " + ", ".join(extra_hdr)) if extra_hdr else ""
+
     hdr = (
         f"{job.rel_path} | Teff={job.teff:.0f} K, logg={job.logg:+.2f}, "
         f"[M/H]={job.m_h:+.2f}, [a/M]={job.alpha_m:+.2f}, [C/M]={job.c_m:+.2f}, "
-        f"vt={job.vmicro:.1f} km/s, M={job.mass_msun:.1f} Msun"
+        f"vt={job.vmicro:.1f} km/s, M={job.mass_msun:.1f} Msun{extra_str}"
     )
     if status_note:
         hdr += f"\n{status_note}"
-    fig.suptitle(hdr, fontsize=12, fontweight="bold")
+    fig.suptitle(hdr, fontsize=11.5, fontweight="bold")
     fig.tight_layout()
     return fig
 
 
-def save_model_comparison_pdf(job: ModelJob) -> str:
+def save_model_comparison_pdf(
+    job: ModelJob, n_layers: Optional[int] = None, alpha_mlt: Optional[float] = None
+) -> str:
     """Render and atomically write the comparison PDF for a single model."""
     os.makedirs(os.path.dirname(os.path.abspath(job.out_pdf_path)), exist_ok=True)
     plt.rcParams["figure.max_open_warning"] = 0
     orig = parse_and_validate_marcs(job.orig_path)
     new_m = parse_and_validate_marcs(job.out_mod_path)
     status_note = _read_mod_status_line(job.out_mod_path)
-    fig = _make_comparison_figure(job, orig, new_m, status_note)
+    eff_layers = n_layers if n_layers is not None else _read_atm_n_layers(job.out_atm_path)
+    eff_alpha = alpha_mlt if alpha_mlt is not None else _read_mod_alpha_mlt(job.out_mod_path)
+    fig = _make_comparison_figure(job, orig, new_m, status_note, n_layers=eff_layers, alpha_mlt=eff_alpha)
     tmp_pdf = job.out_pdf_path + ".tmp.pdf"
     try:
         fig.savefig(tmp_pdf, format="pdf", dpi=150)
@@ -411,7 +508,14 @@ def merge_comparison_pdfs(jobs: List[ModelJob], merged_pdf_path: str) -> int:
                     orig = parse_and_validate_marcs(job.orig_path)
                     new_m = parse_and_validate_marcs(job.out_mod_path)
                     status_note = _read_mod_status_line(job.out_mod_path)
-                    fig = _make_comparison_figure(job, orig, new_m, status_note)
+                    fig = _make_comparison_figure(
+                        job,
+                        orig,
+                        new_m,
+                        status_note,
+                        n_layers=_read_atm_n_layers(job.out_atm_path),
+                        alpha_mlt=_read_mod_alpha_mlt(job.out_mod_path),
+                    )
                     try:
                         pdf.savefig(fig, dpi=150)
                     finally:
@@ -463,18 +567,35 @@ def run_batch(args: argparse.Namespace) -> None:
         ensure_gfall_file(gfall_path)
         gfall_data = load_gfall_lines(gfall_path)
         use_gpu = not args.cpu
+        resolving_power = float(args.resolving_power)
+        n_layers = int(args.n_layers)
+        o16_o18 = float(args.o16_o18)
+        include_isotopologues = not args.no_isotopologues
+        pressure_broadening = not args.no_pressure_broadening
+        detailed_plots = not args.no_detailed_plots
+        molecules = resolve_molecules_list(args.molecules, args.extra_molecules)
+        try:
+            alpha_mlt = float(args.alpha_mlt)
+        except ValueError:
+            alpha_mlt = str(args.alpha_mlt)
+        print(
+            f"[Batch] Config: R={resolving_power:.0f}, N_layers={n_layers}, alpha_MLT={alpha_mlt}, "
+            f"molecules={len(molecules)}, isotopologues={include_isotopologues}, "
+            f"PB={pressure_broadening}, detailed_plots={detailed_plots}"
+        )
 
-        cur_mol_key: Optional[Tuple[float, float]] = None
+        cur_mol_key: Optional[Tuple[float, float, float, float, bool, bool]] = None
         cur_wl_nm: Optional[np.ndarray] = None
         cur_mol_tables = None
 
-        cur_atom_key: Optional[Tuple[float, float, float, float, float]] = None
+        cur_atom_key: Optional[Tuple[float, float, float, float, float, Optional[float], float, float]] = None
         cur_abund = None
         cur_atom_table = None
 
         summary_csv = os.path.join(output_dir, "batch_summary.csv")
         csv_fields = [
-            "rel_path", "teff", "logg", "m_h", "alpha_m", "c_m", "vmicro", "mass_msun",
+            "rel_path", "teff", "logg", "m_h", "alpha_m", "c_m", "o_m", "c12_c13",
+            "vmicro", "mass_msun", "n_layers", "alpha_mlt",
             "status", "converged", "n_iterations", "max_flux_err_pct", "max_div_err_pct",
             "elapsed_s", "error",
         ]
@@ -483,23 +604,47 @@ def run_batch(args: argparse.Namespace) -> None:
         n_conv = 0
         n_fail = 0
 
+        prev_rows: Dict[str, Dict[str, str]] = {}
+        if os.path.exists(summary_csv):
+            try:
+                with open(summary_csv, "r", newline="", encoding="utf-8") as prev_cf:
+                    for row in csv.DictReader(prev_cf):
+                        rp = row.get("rel_path", "")
+                        if rp:
+                            prev_rows[rp] = row
+            except Exception:
+                prev_rows = {}
+
         with open(summary_csv, "w", newline="", encoding="utf-8") as cf:
             writer = csv.DictWriter(cf, fieldnames=csv_fields)
             writer.writeheader()
 
             for i_job, job in enumerate(jobs, 1):
-                # Resume support: reuse validated existing outputs unless --overwrite
-                if not args.overwrite and os.path.exists(job.out_mod_path) and os.path.exists(job.out_atm_path):
+                # Resume support: reuse validated existing outputs matching n_layers unless --overwrite
+                has_diag = (not detailed_plots) or os.path.exists(job.out_diag_pdf_path)
+                if (
+                    not args.overwrite
+                    and os.path.exists(job.out_mod_path)
+                    and os.path.exists(job.out_atm_path)
+                    and has_diag
+                ):
                     try:
                         parse_and_validate_marcs(job.out_mod_path)
-                        parse_and_validate_atlas9(job.out_atm_path)
+                        parse_and_validate_atlas9(job.out_atm_path, expected_layers=n_layers)
                         note = _read_mod_status_line(job.out_mod_path)
                         if not os.path.exists(job.out_pdf_path):
-                            save_model_comparison_pdf(job)
-                            print(f"[{i_job}/{len(jobs)}] Generated missing PDF for {job.rel_path}")
+                            try:
+                                save_model_comparison_pdf(job, n_layers=n_layers)
+                                print(f"[{i_job}/{len(jobs)}] Generated missing PDF for {job.rel_path}")
+                            except Exception as pdf_exc:
+                                print(f"[{i_job}/{len(jobs)}] WARNING: PDF failed for {job.rel_path}: {pdf_exc}")
                         else:
                             print(f"[{i_job}/{len(jobs)}] Skipping existing validated {job.rel_path} ({note})")
                         n_skipped += 1
+                        prev = prev_rows.get(job.rel_path, {})
+                        flux_m = re.search(r"flux=([0-9.]+)%", note or "")
+                        div_m = re.search(r"div=([0-9.]+)%", note or "")
+                        mod_alpha = _read_mod_alpha_mlt(job.out_mod_path)
                         writer.writerow(
                             {
                                 "rel_path": job.rel_path,
@@ -508,15 +653,19 @@ def run_batch(args: argparse.Namespace) -> None:
                                 "m_h": job.m_h,
                                 "alpha_m": job.alpha_m,
                                 "c_m": job.c_m,
+                                "o_m": job.o_m if job.o_m is not None else "",
+                                "c12_c13": job.c12_c13,
                                 "vmicro": job.vmicro,
                                 "mass_msun": job.mass_msun,
-                                "status": "SKIPPED_EXISTING",
-                                "converged": "NOT" not in note if note else "",
-                                "n_iterations": "",
-                                "max_flux_err_pct": "",
-                                "max_div_err_pct": "",
-                                "elapsed_s": 0.0,
-                                "error": "",
+                                "n_layers": n_layers,
+                                "alpha_mlt": prev.get("alpha_mlt") or (f"{mod_alpha:.3f}" if mod_alpha is not None else str(alpha_mlt)),
+                                "status": prev.get("status") or "SKIPPED_EXISTING",
+                                "converged": prev.get("converged") if prev.get("converged") not in (None, "") else (("CONVERGED" in note and "NOT CONVERGED" not in note) if note else ""),
+                                "n_iterations": prev.get("n_iterations", ""),
+                                "max_flux_err_pct": prev.get("max_flux_err_pct") or (flux_m.group(1) if flux_m else ""),
+                                "max_div_err_pct": prev.get("max_div_err_pct") or (div_m.group(1) if div_m else ""),
+                                "elapsed_s": prev.get("elapsed_s") if prev.get("elapsed_s") not in (None, "") else 0.0,
+                                "error": prev.get("error", ""),
                             }
                         )
                         cf.flush()
@@ -525,11 +674,13 @@ def run_batch(args: argparse.Namespace) -> None:
                         pass
 
                 t_job0 = time.perf_counter()
+                om_log = f", [O/M]={job.o_m:+.2f}" if job.o_m is not None else ""
                 print("-" * 72)
                 print(
                     f"[{i_job}/{len(jobs)}] Computing {job.rel_path} "
                     f"(Teff={job.teff:.0f} K, logg={job.logg:+.2f}, [M/H]={job.m_h:+.2f}, "
-                    f"[a/M]={job.alpha_m:+.2f}, [C/M]={job.c_m:+.2f}, vt={job.vmicro:.1f} km/s, M={job.mass_msun:.1f})"
+                    f"[a/M]={job.alpha_m:+.2f}, [C/M]={job.c_m:+.2f}{om_log}, "
+                    f"vt={job.vmicro:.1f} km/s, M={job.mass_msun:.1f}, N={n_layers})"
                 )
 
                 os.makedirs(os.path.dirname(os.path.abspath(job.out_log_path)), exist_ok=True)
@@ -538,20 +689,34 @@ def run_batch(args: argparse.Namespace) -> None:
                     sys.stdout = _TeeStream(orig_stdout, log_fh)
                     try:
                         wl_min_nm = 91.0 if job.teff > 3500.0 else 130.0
-                        mol_key = (wl_min_nm, job.vmicro)
+                        mol_key = (wl_min_nm, job.vmicro, job.c12_c13, o16_o18, include_isotopologues, pressure_broadening)
                         if mol_key != cur_mol_key:
                             cur_wl_nm, _ = build_wavelength_grid(
-                                wl_min_nm=wl_min_nm, wl_max_nm=50000.0, resolving_power=10000.0
+                                wl_min_nm=wl_min_nm, wl_max_nm=50000.0, resolving_power=resolving_power
                             )
                             cur_mol_tables = load_molecular_opacities(
-                                DEFAULT_MOLECULES, work_dir, cur_wl_nm, vmicro_kms=job.vmicro
+                                molecules,
+                                work_dir,
+                                cur_wl_nm,
+                                vmicro_kms=job.vmicro,
+                                c12_c13=job.c12_c13,
+                                o16_o18=o16_o18,
+                                include_isotopologues=include_isotopologues,
+                                pressure_broadening=pressure_broadening,
                             )
                             cur_mol_key = mol_key
                             cur_atom_key = None
 
-                        atom_key = (wl_min_nm, job.vmicro, job.m_h, job.alpha_m, job.c_m)
+                        atom_key = (wl_min_nm, job.vmicro, job.m_h, job.alpha_m, job.c_m, job.o_m, job.c12_c13, o16_o18)
                         if atom_key != cur_atom_key:
-                            cur_abund = build_abundances(m_h=job.m_h, alpha_m=job.alpha_m, c_m=job.c_m)
+                            cur_abund = build_abundances(
+                                m_h=job.m_h,
+                                alpha_m=job.alpha_m,
+                                c_m=job.c_m,
+                                o_m=job.o_m,
+                                c12_c13=job.c12_c13,
+                                o16_o18=o16_o18,
+                            )
                             eos = EOSSolver(cur_abund)
                             cur_atom_table = AtomicOpacityTable.build(
                                 gfall_data, cur_wl_nm, eos, cur_abund, vmicro_kms=job.vmicro
@@ -563,20 +728,32 @@ def run_batch(args: argparse.Namespace) -> None:
                             logg=job.logg,
                             abund=cur_abund,
                             vmicro_kms=job.vmicro,
-                            molecules=DEFAULT_MOLECULES,
+                            molecules=molecules,
                             wl_full_nm=cur_wl_nm,
                             atomic_table=cur_atom_table,
                             mol_tables=cur_mol_tables,
                             mass_msun=job.mass_msun,
                             use_gpu=use_gpu,
+                            alpha_mlt=alpha_mlt,
+                            n_layers=n_layers,
                         )
 
                         os.makedirs(os.path.dirname(os.path.abspath(job.out_mod_path)), exist_ok=True)
                         write_atlas9_model(model, job.out_atm_path)
-                        parse_and_validate_atlas9(job.out_atm_path)
+                        parse_and_validate_atlas9(job.out_atm_path, expected_layers=n_layers)
                         write_marcs_model(model, job.out_mod_path)
                         parse_and_validate_marcs(job.out_mod_path)
-                        save_model_comparison_pdf(job)
+                        try:
+                            save_model_comparison_pdf(job, n_layers=n_layers, alpha_mlt=model.alpha_mlt)
+                        except Exception as pdf_exc:
+                            print(f"[Batch] WARNING: Comparison PDF generation failed for {job.rel_path}: {pdf_exc}")
+
+                        if detailed_plots and job.out_diag_pdf_path:
+                            try:
+                                save_detailed_model_pdf(model, job.out_diag_pdf_path, log_path=job.out_log_path)
+                                print(f"[Batch] Saved 12-page diagnostic PDF: {os.path.basename(job.out_diag_pdf_path)}")
+                            except Exception as diag_exc:
+                                print(f"[Batch] WARNING: Detailed diagnostic PDF failed for {job.rel_path}: {diag_exc}")
 
                         elapsed = time.perf_counter() - t_job0
                         status_str = "CONVERGED" if model.converged else "NOT CONVERGED"
@@ -597,8 +774,12 @@ def run_batch(args: argparse.Namespace) -> None:
                                 "m_h": job.m_h,
                                 "alpha_m": job.alpha_m,
                                 "c_m": job.c_m,
+                                "o_m": job.o_m if job.o_m is not None else "",
+                                "c12_c13": job.c12_c13,
                                 "vmicro": job.vmicro,
                                 "mass_msun": job.mass_msun,
+                                "n_layers": n_layers,
+                                "alpha_mlt": round(float(model.alpha_mlt), 4),
                                 "status": status_str,
                                 "converged": model.converged,
                                 "n_iterations": model.n_iterations,
@@ -621,8 +802,12 @@ def run_batch(args: argparse.Namespace) -> None:
                                 "m_h": job.m_h,
                                 "alpha_m": job.alpha_m,
                                 "c_m": job.c_m,
+                                "o_m": job.o_m if job.o_m is not None else "",
+                                "c12_c13": job.c12_c13,
                                 "vmicro": job.vmicro,
                                 "mass_msun": job.mass_msun,
+                                "n_layers": n_layers,
+                                "alpha_mlt": str(alpha_mlt),
                                 "status": "ERROR",
                                 "converged": False,
                                 "n_iterations": "",
@@ -650,8 +835,11 @@ def run_batch(args: argparse.Namespace) -> None:
             if not args.overwrite and os.path.exists(job.out_pdf_path):
                 n_plot_skip += 1
                 continue
-            save_model_comparison_pdf(job)
-            n_plotted += 1
+            try:
+                save_model_comparison_pdf(job)
+                n_plotted += 1
+            except Exception as pdf_exc:
+                print(f"[PDF] WARNING: failed for {job.rel_path}: {pdf_exc}")
         print(f"[PDF] Rendered {n_plotted} per-model PDFs (skipped existing={n_plot_skip}).")
 
     if not args.no_merge_pdf:
@@ -702,6 +890,52 @@ def main() -> None:
     )
     parser.add_argument(
         "--cpu", action="store_true", help="Disable GPU acceleration and run on CPU"
+    )
+    parser.add_argument(
+        "--cpu-cores",
+        type=int,
+        default=None,
+        help="Optional CPU thread limit for Numba/OpenMP/MKL (default: all cores)",
+    )
+    parser.add_argument(
+        "--resolving-power", type=float, default=20000.0, help="Wavelength grid resolving power R (default: 20000.0)"
+    )
+    parser.add_argument(
+        "--n-layers", type=int, default=72, help="Number of atmospheric depth layers (default: 72; e.g. 144)"
+    )
+    parser.add_argument(
+        "--alpha-mlt", default="1.5", help="MLT mixing-length parameter or preset name, e.g. '1.5', 'magic2015', 'magic2015_ds' (default: 1.5)"
+    )
+    parser.add_argument(
+        "--molecules",
+        default=None,
+        help="Comma-separated ExoMol molecules overriding the default 18 species (e.g. 'H2O,TiO,CO,OH')",
+    )
+    parser.add_argument(
+        "--extra-molecules",
+        default=None,
+        help="Comma-separated additional ExoMol species to append to the default 18 (e.g. 'CH4,NH3,CO2,CrH')",
+    )
+    parser.add_argument(
+        "--o16-o18",
+        type=float,
+        default=SOLAR_O16_O18,
+        help=f"Oxygen isotopic ratio 16O/18O (default: {SOLAR_O16_O18:g})",
+    )
+    parser.add_argument(
+        "--no-isotopologues",
+        action="store_true",
+        help="Disable multi-isotopologue (13C, 18O, 46-50Ti) molecular blending",
+    )
+    parser.add_argument(
+        "--no-pressure-broadening",
+        action="store_true",
+        help="Disable H2/He pressure broadening for ExoMol line-list molecules",
+    )
+    parser.add_argument(
+        "--no-detailed-plots",
+        action="store_true",
+        help="Skip generating the 12-page diagnostic PDF (<stem>_diagnostics.pdf) per computed model",
     )
     args = parser.parse_args()
     run_batch(args)

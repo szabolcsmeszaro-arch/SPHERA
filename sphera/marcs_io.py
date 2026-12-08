@@ -9,7 +9,7 @@ from scipy.interpolate import PchipInterpolator
 
 from .constants import K_BOLTZ, PI, SIGMA_SB
 from .continuum import compute_continuum_opacity
-from .convection_hse import ALPHA_MLT, NU_MLT, Y_MLT
+from .convection_hse import NU_MLT, Y_MLT
 from .eos_chemistry import EOSState, EOSSolver
 from .solver import AtmosphereModel
 
@@ -83,9 +83,12 @@ def write_marcs_model(model: AtmosphereModel, output_path: str) -> str:
         f"{model.mass_msun:5.1f}        Mass [Msun]",
         f"{ab.m_h:+6.2f}{ab.alpha_m:+6.2f} Metallicity [Fe/H] and [alpha/Fe]",
         f"  {model.R1:10.4E} Radius [cm] at Tau(Rosseland)=1.0",
-        f"{lum_lsun:12.5f} Luminosity [Lsun]",
-        f"  {ALPHA_MLT:4.2f} {NU_MLT:4.2f} {Y_MLT:5.3f} 0.00 are the convection parameters: alpha, nu, y and beta",
-        f"  {ab.x_mass:7.5f} {ab.y_mass:7.5f} {ab.z_mass:8.2E} are X, Y and Z, 12C/13C=89 (=solar)",
+        f"{f'{lum_lsun:12.5E}' if (lum_lsun >= 1.0e6 or (lum_lsun > 0.0 and lum_lsun < 1.0e-3)) else f'{lum_lsun:12.5f}'} Luminosity [Lsun]",
+        f"  {model.alpha_mlt:4.2f} {NU_MLT:4.2f} {Y_MLT:5.3f} 0.00 are the convection parameters: alpha, nu, y and beta",
+        (
+            f"  {ab.x_mass:7.5f} {ab.y_mass:7.5f} {ab.z_mass:8.2E} are X, Y and Z, "
+            f"12C/13C={'89 (=solar)' if abs(ab.c12_c13 - 89.0) < 0.05 else f'{ab.c12_c13:g}'}"
+        ),
         "Logarithmic chemical number abundances, H always 12.00",
     ]
 
@@ -99,25 +102,27 @@ def write_marcs_model(model: AtmosphereModel, output_path: str) -> str:
     lines.append(f"{n56:4d} Number of depth points")
     lines.append("Model structure")
 
-    # Compute 5000 A (500 nm) continuum optical depth on the 72-layer grid
+    # Reuse precomputed tau_500 when present and matching length; else integrate d(tau_Ross)
     nd72 = len(model.T)
-    wl_500 = np.array([500.0], dtype=np.float64)
-    chi5_vol = np.empty(nd72, dtype=np.float64)
-    for k in range(nd72):
-        kap5, sig5 = compute_continuum_opacity(wl_500, model.eos_states[k])
-        chi5_vol[k] = float(kap5[0] + sig5[0])
-
-    ln_tau72 = np.log(model.tau_ross)
-    f5 = model.tau_ross * chi5_vol / np.maximum(model.rho * model.chi_ross, 1.0e-35)
-    tau5_72 = np.empty(nd72, dtype=np.float64)
-    tau5_72[0] = f5[0]
-    for k in range(1, nd72):
-        tau5_72[k] = tau5_72[k - 1] + 0.5 * (ln_tau72[k] - ln_tau72[k - 1]) * (f5[k - 1] + f5[k])
+    tau_500_existing = getattr(model, "tau_500", None)
+    if tau_500_existing is not None and len(tau_500_existing) == nd72:
+        tau5_72 = np.asarray(tau_500_existing, dtype=np.float64)
+    else:
+        wl_500 = np.array([500.0], dtype=np.float64)
+        chi5_vol = np.empty(nd72, dtype=np.float64)
+        for k in range(nd72):
+            kap5, sig5 = compute_continuum_opacity(wl_500, model.eos_states[k])
+            chi5_vol[k] = float(kap5[0] + sig5[0])
+        g5 = chi5_vol / np.maximum(model.rho * model.chi_ross, 1.0e-35)
+        tau5_72 = np.empty(nd72, dtype=np.float64)
+        tau5_72[0] = model.tau_ross[0] * g5[0]
+        for k in range(1, nd72):
+            tau5_72[k] = tau5_72[k - 1] + 0.5 * (g5[k - 1] + g5[k]) * (model.tau_ross[k] - model.tau_ross[k - 1])
     lg_tau5_72 = np.log10(np.maximum(tau5_72, 1.0e-30))
 
     fconv_frac_72 = np.clip(model.F_conv_layer / (flux * (model.R1 / model.r) ** 2), 0.0, 1.0)
 
-    # Monotone PCHIP interpolation from 72-layer log10(tau_Ross) onto standard 56-point MARCS grid
+    # Monotone PCHIP interpolation from Nd-layer log10(tau_Ross) onto standard 56-point MARCS grid
     x72 = model.log_tau_ross
     x56 = MARCS_LG_TAUR
     T_56 = np.maximum(PchipInterpolator(x72, model.T)(x56), 100.0)
@@ -199,60 +204,88 @@ def write_marcs_model(model: AtmosphereModel, output_path: str) -> str:
     return output_path
 
 
+def _require_valid(cond: bool, msg: str) -> None:
+    if not cond:
+        raise ValueError(msg)
+
+
 def parse_and_validate_marcs(path: str) -> Dict[str, object]:
     """Parse a MARCS .mod file and validate headers, 92 abundances, structure tables, and partial pressures."""
     with open(path, "r", encoding="ascii") as f:
         raw_lines = [ln.rstrip("\r\n") for ln in f]
 
-    assert any("Teff [K]" in ln for ln in raw_lines[:10]), "Missing Teff [K] header"
-    assert any("Flux [erg/cm2/s]" in ln for ln in raw_lines[:10]), "Missing Flux header"
-    assert any("Surface gravity [cm/s2]" in ln for ln in raw_lines[:10]), "Missing Surface gravity header"
-    assert any("Microturbulence parameter" in ln for ln in raw_lines[:10]), "Missing Microturbulence header"
-    assert any(("Mass [Msun]" in ln or "No mass for plane-parallel" in ln) for ln in raw_lines[:10]), "Missing Mass header"
-    assert any(("Radius [cm]" in ln or "radius for plane-parallel" in ln) for ln in raw_lines[:12]), "Missing Radius header"
-    assert any("Luminosity [Lsun]" in ln for ln in raw_lines[:12]), "Missing Luminosity header"
+    _require_valid(any("Teff [K]" in ln for ln in raw_lines[:10]), "Missing Teff [K] header")
+    _require_valid(any("Flux [erg/cm2/s]" in ln for ln in raw_lines[:10]), "Missing Flux header")
+    _require_valid(any("Surface gravity [cm/s2]" in ln for ln in raw_lines[:10]), "Missing Surface gravity header")
+    _require_valid(any("Microturbulence parameter" in ln for ln in raw_lines[:10]), "Missing Microturbulence header")
+    _require_valid(any(("Mass [Msun]" in ln or "No mass for plane-parallel" in ln) for ln in raw_lines[:10]), "Missing Mass header")
+    _require_valid(any(("Radius [cm]" in ln or "radius for plane-parallel" in ln) for ln in raw_lines[:12]), "Missing Radius header")
+    _require_valid(any("Luminosity [Lsun]" in ln for ln in raw_lines[:12]), "Missing Luminosity header")
 
     ab_idx = next((i for i, ln in enumerate(raw_lines) if ln.startswith("Logarithmic chemical number abundances")), None)
-    assert ab_idx is not None, "Missing abundance header"
+    if ab_idx is None:
+        raise ValueError("Missing abundance header")
     abund_vals: List[float] = []
     idx = ab_idx + 1
     while idx < len(raw_lines) and "Number of depth points" not in raw_lines[idx]:
         abund_vals.extend(_parse_float_tokens(raw_lines[idx]))
         idx += 1
-    assert len(abund_vals) == 92, f"Expected 92 abundances, got {len(abund_vals)}"
-    assert abs(abund_vals[0] - 12.0) < 1e-6, f"Expected H=12.00, got {abund_vals[0]}"
+    _require_valid(len(abund_vals) == 92, f"Expected 92 abundances, got {len(abund_vals)}")
+    _require_valid(abs(abund_vals[0] - 12.0) < 1e-6, f"Expected H=12.00, got {abund_vals[0]}")
+    _require_valid(idx < len(raw_lines), "Missing 'Number of depth points' line")
 
-    n_depths = int(raw_lines[idx].split()[0])
-    assert n_depths == 56, f"Expected 56 MARCS depth points, got {n_depths}"
+    nd_toks = raw_lines[idx].split()
+    _require_valid(len(nd_toks) >= 1, f"Malformed 'Number of depth points' line: {raw_lines[idx]}")
+    n_depths = int(nd_toks[0])
+    _require_valid(n_depths == 56, f"Expected 56 MARCS depth points, got {n_depths}")
 
     t1_hdr = next((i for i, ln in enumerate(raw_lines) if "lgTau5" in ln and "Depth" in ln), None)
-    assert t1_hdr is not None, "Missing Structure Table 1 header"
+    if t1_hdr is None:
+        raise ValueError("Missing Structure Table 1 header")
+    _require_valid(len(raw_lines) >= t1_hdr + 1 + n_depths, "Truncated MARCS Structure Table 1 rows")
     t1_rows = [_parse_float_tokens(ln) for ln in raw_lines[t1_hdr + 1 : t1_hdr + 1 + n_depths]]
-    assert len(t1_rows) == n_depths and all(len(r) == 9 and np.all(np.isfinite(r)) for r in t1_rows)
+    _require_valid(
+        len(t1_rows) == n_depths and all(len(r) == 9 and bool(np.all(np.isfinite(r))) for r in t1_rows),
+        "Malformed or non-finite MARCS Structure Table 1 row",
+    )
     t1 = np.array(t1_rows, dtype=np.float64)
-    assert np.all(np.diff(t1[:, 1]) > 0.0), "MARCS lgTauR is not strictly increasing"
-    assert np.all(np.diff(t1[:, 2]) > 0.0), "MARCS lgTau5 is not strictly increasing"
-    assert np.all(np.diff(t1[:, 3]) > 0.0), "MARCS Depth is not strictly increasing"
-    assert np.all(t1[:, 6] > 0.0), "MARCS Pg must be strictly positive"
-    assert np.all(np.diff(t1[:, 6] + t1[:, 7] + t1[:, 8]) > 0.0), "MARCS Ptot is not strictly increasing"
+    _require_valid(bool(np.all(np.diff(t1[:, 1]) > 0.0)), "MARCS lgTauR is not strictly increasing")
+    _require_valid(bool(np.all(np.diff(t1[:, 2]) > 0.0)), "MARCS lgTau5 is not strictly increasing")
+    _require_valid(bool(np.all(np.diff(t1[:, 3]) > 0.0)), "MARCS Depth is not strictly increasing")
+    _require_valid(bool(np.all(t1[:, 6] > 0.0)), "MARCS Pg must be strictly positive")
+    _require_valid(bool(np.all(np.diff(t1[:, 6] + t1[:, 7] + t1[:, 8]) > 0.0)), "MARCS Ptot is not strictly increasing")
 
     t2_hdr = t1_hdr + 1 + n_depths
-    assert "KappaRoss" in raw_lines[t2_hdr] and "RHOX" in raw_lines[t2_hdr], "Missing Structure Table 2 header"
+    _require_valid(t2_hdr < len(raw_lines), "Truncated MARCS file before Structure Table 2 header")
+    _require_valid("KappaRoss" in raw_lines[t2_hdr] and "RHOX" in raw_lines[t2_hdr], "Missing Structure Table 2 header")
+    _require_valid(len(raw_lines) >= t2_hdr + 1 + n_depths, "Truncated MARCS Structure Table 2 rows")
     t2_rows = [_parse_float_tokens(ln) for ln in raw_lines[t2_hdr + 1 : t2_hdr + 1 + n_depths]]
-    assert len(t2_rows) == n_depths and all(len(r) == 8 and np.all(np.isfinite(r)) for r in t2_rows)
+    _require_valid(
+        len(t2_rows) == n_depths and all(len(r) == 8 and bool(np.all(np.isfinite(r))) for r in t2_rows),
+        "Malformed or non-finite MARCS Structure Table 2 row",
+    )
     t2 = np.array(t2_rows, dtype=np.float64)
-    assert np.all(t2[:, 2] > 0.0) and np.all(t2[:, 3] > 0.0) and np.all(t2[:, 4] > 0.0)
-    assert np.all(np.diff(t2[:, 7]) > 0.0), "MARCS RHOX is not strictly increasing"
+    _require_valid(
+        bool(np.all(t2[:, 2] > 0.0) and np.all(t2[:, 3] > 0.0) and np.all(t2[:, 4] > 0.0)),
+        "MARCS KappaRoss, Density, and Mu must be strictly positive",
+    )
+    _require_valid(bool(np.all(np.diff(t2[:, 7]) > 0.0)), "MARCS RHOX is not strictly increasing")
 
     pp_idx = t2_hdr + 1 + n_depths
-    assert raw_lines[pp_idx].startswith("Assorted logarithmic partial pressures"), "Missing partial pressures section"
+    _require_valid(pp_idx < len(raw_lines), "Truncated MARCS file before partial pressures section")
+    _require_valid(raw_lines[pp_idx].startswith("Assorted logarithmic partial pressures"), "Missing partial pressures section")
     pos = pp_idx + 1
     for b_idx in range(3):
+        _require_valid(pos < len(raw_lines), f"Truncated MARCS file before partial pressure block {b_idx+1} header")
         hdr = raw_lines[pos]
-        assert hdr.strip().startswith("k"), f"Missing partial pressure block {b_idx+1} header"
+        _require_valid(hdr.strip().startswith("k"), f"Missing partial pressure block {b_idx+1} header")
         pos += 1
+        _require_valid(pos + n_depths <= len(raw_lines), f"Truncated MARCS partial pressure block {b_idx+1} rows")
         rows_b = [_parse_float_tokens(ln) for ln in raw_lines[pos : pos + n_depths]]
-        assert len(rows_b) == n_depths and all(len(r) == 12 and np.all(np.isfinite(r)) for r in rows_b)
+        _require_valid(
+            len(rows_b) == n_depths and all(len(r) == 12 and bool(np.all(np.isfinite(r))) for r in rows_b),
+            f"Malformed or non-finite MARCS partial pressure block {b_idx+1} row",
+        )
         pos += n_depths
 
     return {

@@ -9,9 +9,9 @@ from typing import Optional, Tuple
 import numpy as np
 
 from .abundances import ATOMIC_WEIGHTS, AbundanceTable
-from .constants import A0_BOHR, C2_CM_K, C_LIGHT, E_CHARGE, EV_TO_ERG, H_PLANCK, K_BOLTZ, M_ELECTRON, M_U, PI, RYD_EV
-from .eos_chemistry import EOSSolver
-from .modern_physics_data import get_stehle_hutcheon_tables
+from .constants import A0_BOHR, C2_CM_K, C_LIGHT, E_CHARGE, EV_TO_CM1, EV_TO_ERG, H_PLANCK, K_BOLTZ, M_ELECTRON, M_U, PI, RYD_EV, RYD_H_EV
+from .eos_chemistry import EOSSolver, IP1_EV, IP2_EV
+from .modern_physics_data import get_allard_alkali_tables, get_barklem_abo_tables, get_stehle_hutcheon_tables
 
 try:
     from numba import njit, prange
@@ -20,6 +20,8 @@ except ImportError:
     HAS_NUMBA = False
 
     def njit(*args, **kwargs):
+        if len(args) == 1 and callable(args[0]) and not kwargs:
+            return args[0]
         def wrapper(func):
             return func
         return wrapper
@@ -127,6 +129,7 @@ def _parse_gfall_raw(gfall_path: str, wl_min_nm: float = 90.0, wl_max_nm: float 
                 e1 = abs(float(line[24:36]))
                 e2 = abs(float(line[52:64]))
                 e_low = e1 if e1 < e2 else e2
+                e_up = e2 if e1 < e2 else e1
 
                 s_gr = line[80:86].strip()
                 s_gs = line[86:92].strip()
@@ -134,24 +137,37 @@ def _parse_gfall_raw(gfall_path: str, wl_min_nm: float = 90.0, wl_max_nm: float 
                 gr = float(s_gr) if s_gr else 0.0
                 gs = float(s_gs) if s_gs else 0.0
                 gw = float(s_gw) if s_gw else 0.0
+                ref = line[98:102].strip() if len(line) >= 102 else b""
+
+                s_x1 = line[109:115].strip() if len(line) >= 115 else ""
+                s_x2 = line[118:124].strip() if len(line) >= 124 else ""
+                x1 = float(s_x1) if s_x1 else 0.0
+                x2 = float(s_x2) if s_x2 else 0.0
             except ValueError:
                 bad += 1
                 continue
 
             wl_cm = wl * 1.0e-7
-            gam_rad = (10.0 ** gr) if gr > 0.0 else (0.2223 / (wl_cm * wl_cm))
-            gam_stark = (10.0 ** gs) if gs < 0.0 else 1.0e-6
+            gam_rad = (10.0 ** gr) if gr != 0.0 else (0.2223 / (wl_cm * wl_cm))
+            gam_stark = (10.0 ** gs) if (gs != 0.0 and gs <= 3.0 and ref != b"K04A") else 1.0e-6
 
-            if gw < 0.0:
+            if gw < 0.0 and ref != b"K04A":
                 gam_vdw = 10.0 ** gw
-            elif gw > 20.0:
-                # Packed Barklem-O'Mara format: int(gw) = sigma [a0^2], frac(gw) = alpha
-                sigma_bo = float(int(gw))
-                gam_vdw = 1.0e-8 * (sigma_bo / 300.0) ** 0.4
             else:
-                # Unsöld (1955) approximation with MARCS enhancement factor
+                # Unsöld (1955) delta <r^2> approximation at T=1e4 K with MARCS enhancement factor.
+                # Convert linear C6^nu [cm^6/s] to angular C6^omega = 2*pi*C6^nu before Lindholm-Foley 8.08*(C6^omega)^0.4*v^0.6.
                 enh = unsold_enh.get(z, 2.5) if ion == 0 else 2.5
                 gam_vdw = enh * 2.5e-8
+                if ion <= 1:
+                    chi_cm1 = (float(IP1_EV[z]) if ion == 0 else float(IP2_EV[z])) * EV_TO_CM1
+                    if chi_cm1 > 0.0 and e_up < chi_cm1 and e_low < chi_cm1:
+                        zeff = float(ion + 1)
+                        n2_lo = (zeff * zeff * 109737.316) / (chi_cm1 - e_low)
+                        n2_up = (zeff * zeff * 109737.316) / (chi_cm1 - e_up)
+                        dr2 = 2.5 * (n2_up * n2_up - n2_lo * n2_lo) / (zeff * zeff)
+                        if dr2 > 0.0:
+                            c6_omega = 2.0 * PI * 6.46e-34 * dr2
+                            gam_vdw = enh * 8.08 * (c6_omega ** 0.4) * 4.98e3
 
             if idx >= len(wl_arr):
                 new_cap = int(len(wl_arr) * 1.25) + 10000
@@ -165,7 +181,7 @@ def _parse_gfall_raw(gfall_path: str, wl_min_nm: float = 90.0, wl_max_nm: float 
                 gvdw_arr.resize(new_cap)
 
             wl_arr[idx] = wl
-            gf_arr[idx] = 10.0 ** loggf
+            gf_arr[idx] = 10.0 ** (loggf + x1 + x2)
             z_arr[idx] = z
             ion_arr[idx] = ion
             elow_arr[idx] = e_low
@@ -177,23 +193,104 @@ def _parse_gfall_raw(gfall_path: str, wl_min_nm: float = 90.0, wl_max_nm: float 
     wl_vac = air_to_vacuum_nm(wl_arr[:idx])
     order = np.argsort(wl_vac)
 
+    wl_sorted = np.ascontiguousarray(wl_vac[order], dtype=np.float64)
+    z_sorted = np.ascontiguousarray(z_arr[:idx][order], dtype=np.uint8)
+    ion_sorted = np.ascontiguousarray(ion_arr[:idx][order], dtype=np.uint8)
+    elow_sorted = np.ascontiguousarray(elow_arr[:idx][order], dtype=np.float32)
+    gvdw_sorted = np.ascontiguousarray(gvdw_arr[:idx][order], dtype=np.float32)
+    vdw_texp_sorted = np.full(idx, 0.3, dtype=np.float32)
+
+    n_abo_matched = _apply_barklem_abo_to_gfall(
+        wl_sorted, z_sorted, ion_sorted, elow_sorted, gvdw_sorted, vdw_texp_sorted
+    )
+
     data = {
-        "wl_vac_nm": wl_vac[order],
+        "wl_vac_nm": wl_sorted,
         "gf": gf_arr[:idx][order],
-        "z": z_arr[:idx][order],
-        "ion": ion_arr[:idx][order],
-        "e_low_cm1": elow_arr[:idx][order],
+        "z": z_sorted,
+        "ion": ion_sorted,
+        "e_low_cm1": elow_sorted,
         "gam_rad": grad_arr[:idx][order],
         "gam_stark": gstark_arr[:idx][order],
-        "gam_vdw": gvdw_arr[:idx][order],
+        "gam_vdw": gvdw_sorted,
+        "vdw_texp": vdw_texp_sorted,
     }
     elapsed = time.time() - t0
-    print(f"[Atomic] Parsed {idx:,} lines from gfall (skipped {bad} malformed) in {elapsed:.2f}s.")
+    print(
+        f"[Atomic] Parsed {idx:,} lines from gfall (skipped {bad} malformed, "
+        f"{n_abo_matched:,} matched to Barklem ABO) in {elapsed:.2f}s."
+    )
     return data
 
 
+def _apply_barklem_abo_to_gfall(
+    wl_sorted: np.ndarray,
+    z_sorted: np.ndarray,
+    ion_sorted: np.ndarray,
+    elow_sorted: np.ndarray,
+    gvdw_sorted: np.ndarray,
+    vdw_texp_sorted: np.ndarray,
+) -> int:
+    """Overlay Barklem (2000a, 2005, 2007) ABO vdW widths and T-exponents onto sorted gfall lines."""
+    abo = get_barklem_abo_tables()
+    if abo is None or len(wl_sorted) == 0:
+        return 0
+
+    abo_wl = abo["wl_vac_nm"]
+    abo_z = abo["z"]
+    abo_ion = abo["ion"]
+    abo_elow = abo["e_low_cm1"]
+    abo_sig = abo["sigma_a02"]
+    abo_alp = abo["alpha"]
+
+    v0 = 1.0e6
+    m_h = 1.00794
+    k_boltz = K_BOLTZ
+    a0_2 = A0_BOHR * A0_BOHR
+
+    # Precompute gamma_vdw(T=1e4 K) per unit n_HI and T-exponent (1 - alpha)/2 for each ABO line
+    n_abo = len(abo_wl)
+    gam_1e4 = np.empty(n_abo, dtype=np.float32)
+    texp_arr = np.empty(n_abo, dtype=np.float32)
+    for j in range(n_abo):
+        zj = int(abo_z[j])
+        ma = float(ATOMIC_WEIGHTS[zj])
+        m_red = (m_h * ma / (m_h + ma)) * M_U
+        v_bar = math.sqrt(8.0 * k_boltz * 10000.0 / (PI * m_red))
+        alp = float(abo_alp[j])
+        sig_cm2 = float(abo_sig[j]) * a0_2
+        g_val = 2.0 * ((4.0 / PI) ** (0.5 * alp)) * math.gamma(2.0 - 0.5 * alp) * v0 * sig_cm2 * ((v_bar / v0) ** (1.0 - alp))
+        gam_1e4[j] = g_val
+        texp_arr[j] = 0.5 * (1.0 - alp)
+
+    i0_all = np.searchsorted(wl_sorted, abo_wl - 0.03, side="left")
+    i1_all = np.searchsorted(wl_sorted, abo_wl + 0.03, side="right")
+    upgraded = np.zeros(len(wl_sorted), dtype=np.bool_)
+
+    for j in range(n_abo):
+        i0 = int(i0_all[j])
+        i1 = int(i1_all[j])
+        if i1 <= i0:
+            continue
+        zj = abo_z[j]
+        ij = abo_ion[j]
+        ej = abo_elow[j]
+        m = (z_sorted[i0:i1] == zj) & (ion_sorted[i0:i1] == ij) & (np.abs(elow_sorted[i0:i1] - ej) <= 50.0)
+        if np.any(m):
+            sub_idx = i0 + np.flatnonzero(m)
+            gvdw_sorted[sub_idx] = gam_1e4[j]
+            vdw_texp_sorted[sub_idx] = texp_arr[j]
+            upgraded[sub_idx] = True
+
+    return int(np.count_nonzero(upgraded))
+
+
+_GFALL_PARSER_VER = 5
+
+
 def load_gfall_lines(gfall_path: str, cache_path: Optional[str] = None) -> dict:
-    """Load Kurucz gfall lines, creating/using a fast binary .npz cache."""
+    """Load Kurucz gfall lines (downloading gfall08oct17.dat if missing), creating/using a fast binary .npz cache."""
+    ensure_gfall_file(gfall_path)
     if cache_path is None:
         cache_path = os.path.splitext(gfall_path)[0] + "_cache.npz"
 
@@ -204,10 +301,15 @@ def load_gfall_lines(gfall_path: str, cache_path: Optional[str] = None) -> dict:
     if os.path.exists(cache_path):
         try:
             with np.load(cache_path) as npz:
-                if int(npz["src_size"]) == src_size and int(npz["src_mtime"]) == src_mtime:
+                if (
+                    "parser_ver" in npz
+                    and int(npz["parser_ver"]) == _GFALL_PARSER_VER
+                    and int(npz["src_size"]) == src_size
+                    and int(npz["src_mtime"]) == src_mtime
+                ):
                     t0 = time.time()
                     data = {k: npz[k] for k in (
-                        "wl_vac_nm", "gf", "z", "ion", "e_low_cm1", "gam_rad", "gam_stark", "gam_vdw"
+                        "wl_vac_nm", "gf", "z", "ion", "e_low_cm1", "gam_rad", "gam_stark", "gam_vdw", "vdw_texp"
                     )}
                     data["_src_dir"] = os.path.dirname(os.path.abspath(gfall_path))
                     data["_src_size"] = src_size
@@ -218,12 +320,23 @@ def load_gfall_lines(gfall_path: str, cache_path: Optional[str] = None) -> dict:
             pass
 
     data = _parse_gfall_raw(gfall_path)
-    np.savez(
-        cache_path,
-        src_size=np.array(src_size, dtype=np.int64),
-        src_mtime=np.array(src_mtime, dtype=np.int64),
-        **data,
-    )
+    tmp_cache = cache_path + ".tmp.npz"
+    try:
+        np.savez(
+            tmp_cache,
+            parser_ver=np.array(_GFALL_PARSER_VER, dtype=np.int32),
+            src_size=np.array(src_size, dtype=np.int64),
+            src_mtime=np.array(src_mtime, dtype=np.int64),
+            **data,
+        )
+        os.replace(tmp_cache, cache_path)
+    except Exception:
+        if os.path.exists(tmp_cache):
+            try:
+                os.remove(tmp_cache)
+            except OSError:
+                pass
+        raise
     print(f"[Atomic] Saved binary cache to {cache_path}")
     data["_src_dir"] = os.path.dirname(os.path.abspath(gfall_path))
     data["_src_size"] = src_size
@@ -235,8 +348,8 @@ def load_gfall_lines(gfall_path: str, cache_path: Optional[str] = None) -> dict:
 def _voigt_humlicek(a: float, v: float) -> float:
     """Fast Humlicek (1982) w4 approximation for the Voigt function H(a, v)."""
     av = abs(v)
-    if a < 1.0e-6 and av > 4.5:
-        return 0.5641895835477563 * a / (v * v + a * a)
+    if a < 1.0e-7 and av <= 2.5:
+        return math.exp(-v * v)
     if av > 15.0 or (a + av) > 15.0:
         # Region I asymptotic
         t = a - 1j * v
@@ -245,10 +358,7 @@ def _voigt_humlicek(a: float, v: float) -> float:
     # Humlicek (1982) region II/III/IV unified complex rational approximation
     t = a - 1j * v
     s = av + a
-    if s >= 15.0:
-        w = t * 0.5641895835477563 / (0.5 + t * t)
-        return w.real
-    elif s >= 5.5:
+    if s >= 5.5:
         u = t * t
         w = t * (1.410474 + u * 0.5641896) / (0.75 + u * (3.0 + u))
         return w.real
@@ -280,6 +390,7 @@ def _compute_atomic_grid_numba(
     line_grad: np.ndarray,
     line_gstark: np.ndarray,
     line_gvdw: np.ndarray,
+    line_vdw_texp: np.ndarray,
     atomic_weights: np.ndarray,
     T_grid: np.ndarray,
     n_atom_grid: np.ndarray,     # (nT, nP, 93, 3)
@@ -314,6 +425,7 @@ def _compute_atomic_grid_numba(
         n6 = n_6_grid[iT, iP]
         cutoff_kappa = cutoff_grid[iT, iP]
         t_vdw = (T * 1.0e-4) ** 0.3
+        t_stark = (T * 1.0e-4) ** (1.0 / 6.0)
 
         out_row = np.zeros(nLam, dtype=np.float64)
 
@@ -344,7 +456,9 @@ def _compute_atomic_grid_numba(
             if line_coeff < cutoff_kappa * 0.1:
                 continue
 
-            gam_tot = line_grad[l_idx] + line_gstark[l_idx] * ne + line_gvdw[l_idx] * t_vdw * n6
+            texp = line_vdw_texp[l_idx]
+            t_vdw_line = t_vdw if abs(texp - 0.3) < 1.0e-6 else ((T * 1.0e-4) ** texp)
+            gam_tot = line_grad[l_idx] + line_gstark[l_idx] * ne * t_stark + line_gvdw[l_idx] * t_vdw_line * n6
             a_voigt = gam_tot * inv_4pi / dnu_D
 
             while k_idx_hint < nLam - 1 and wl_grid_nm[k_idx_hint + 1] < wl0:
@@ -454,13 +568,13 @@ def _expint_e1(x: float) -> float:
 
 @njit(inline="always")
 def _holtsmark_q(beta: float, P: float) -> float:
-    """Griem (1960) / HLINOP Debye-shielded Holtsmark quasistatic profile."""
+    """Area-conserving Hooper (1968) / Griem (1960) Debye-shielded Holtsmark microfield profile."""
     if beta > 500.0:
         b2 = beta * beta
         return (1.5 / math.sqrt(beta) + 27.0 / b2) / b2
     if beta < 1.0e-12:
         beta = 1.0e-12
-    # Linear interpolation correction over P in [0, 0.8]
+    # Linear interpolation over Debye shielding parameter P in [0, 0.8]
     p_cl = 0.0 if P < 0.0 else (0.8 if P > 0.8 else P)
     im = int(5.0 * p_cl)
     if im > 3:
@@ -469,31 +583,38 @@ def _holtsmark_q(beta: float, P: float) -> float:
     wtpp = 5.0 * (p_cl - 0.2 * im)
     wtpm = 1.0 - wtpp
 
-    if beta <= 25.12:
-        c7_ip = (
-            0.504 * wtpp + 0.389 * wtpm if im == 3 else (
-            0.389 * wtpp + 0.260 * wtpm if im == 2 else (
-            0.260 * wtpp + 0.128 * wtpm if im == 1 else
-            0.128 * wtpp + 0.005 * wtpm))
-        )
-        # Smooth Griem core/wing blend (PROB7 amplitude smoothly tracked across beta)
-        corr = max(0.25, 1.0 - c7_ip * math.exp(-0.18 * (beta - 2.0) ** 2))
-        wt = 0.5 * (10.0 - beta)
-        if wt < 0.0:
-            wt = 0.0
-        elif wt > 1.0:
-            wt = 1.0
-        b2 = beta * beta
-        pr1 = (8.0 / (83.0 + (2.0 + 0.95 * b2) * beta)) if beta <= 10.0 else 0.0
-        pr2 = ((1.5 / math.sqrt(beta) + 27.0 / b2) / b2) if beta >= 8.0 else 0.0
-        return (pr1 * wt + pr2 * (1.0 - wt)) * corr
+    # Hooper (1968) microfield screening contraction scale s(P) and normalization integrals
+    s_tbl = (1.0, 0.913, 0.789, 0.665, 0.553)
+    norm_tbl = (0.999694, 1.001946, 1.004887, 1.007443, 1.009360)
+    s_p = s_tbl[ip] * wtpp + s_tbl[im] * wtpm
+    inv_norm = 1.0 / (norm_tbl[ip] * wtpp + norm_tbl[im] * wtpm)
+
+    u = beta / s_p
+    u2 = u * u
+    wt_u = 0.5 * (10.0 - u)
+    if wt_u < 0.0:
+        wt_u = 0.0
+    elif wt_u > 1.0:
+        wt_u = 1.0
+    pr1 = (8.0 / (83.0 + (2.0 + 0.95 * u2) * u)) if u <= 10.0 else 0.0
+    pr2 = ((1.5 / math.sqrt(u) + 27.0 / u2) / u2) if u >= 8.0 else 0.0
+    val_core = (pr1 * wt_u + pr2 * (1.0 - wt_u)) / s_p
+    if beta <= 15.0:
+        return val_core * inv_norm
+
     cc_vals = (511.318, 1.532, 4.044, 19.266, 41.812)
     dd_vals = (-6.070, -4.528, -8.759, -14.984, -23.956)
     cc = cc_vals[ip] * wtpp + cc_vals[im] * wtpm
     dd = dd_vals[ip] * wtpp + dd_vals[im] * wtpm
     b2 = beta * beta
-    corr = 1.0 + dd / (cc + beta * math.sqrt(beta))
-    return ((1.5 / math.sqrt(beta) + 27.0 / b2) / b2) * corr
+    corr_hi = 1.0 + dd / (cc + beta * math.sqrt(beta))
+    if corr_hi < 0.0:
+        corr_hi = 0.0
+    val_hi = ((1.5 / math.sqrt(beta) + 27.0 / b2) / b2) * corr_hi
+    if beta >= 35.0:
+        return val_hi * inv_norm
+    w_bl = 0.5 * (1.0 - math.cos(PI * (beta - 15.0) / 20.0))
+    return ((1.0 - w_bl) * val_core + w_bl * val_hi) * inv_norm
 
 
 @njit(parallel=True)
@@ -535,14 +656,21 @@ def _compute_hydrogen_grid_numba(
     inv_4pi = 1.0 / (4.0 * PI)
     c_light = C_LIGHT
     k_ev = K_BOLTZ / EV_TO_ERG
-    ryd_ev = RYD_EV
+    ryd_ev = RYD_H_EV
     inv_sqrt_pi = 1.0 / math.sqrt(PI)
     m_h_g = 1.00794 * M_U
     v_micro2 = vmicro_cms * vmicro_cms
 
-    bpo_up = (3, 4, 5)
     bpo_sig = (1180.0, 2320.0, 4208.0)
     bpo_alp = (0.677, 0.455, 0.380)
+    inv_sqrt3 = math.sqrt(1.0 / 3.0)
+
+    sh_covered = np.zeros((7, 31), dtype=np.uint8)
+    for l_i in range(nSH):
+        nl_s = int(sh_n_lo[l_i])
+        nu_s = int(sh_n_up[l_i])
+        if 1 <= nl_s <= 6 and nl_s < nu_s <= 30:
+            sh_covered[nl_s, nu_s] = 1
 
     nTP = nT * nP
     for itp in prange(nTP):
@@ -587,9 +715,11 @@ def _compute_hydrogen_grid_numba(
             p0_off = sh_prof_off[l_i]
 
             ne_max = math.exp(sh_ln_nes_flat[ne0_off + nne - 1])
-            if ne > ne_max * 1.05:
-                continue
-            ne_eff = ne if ne >= math.exp(sh_ln_nes_flat[ne0_off]) else math.exp(sh_ln_nes_flat[ne0_off])
+            ne_min = math.exp(sh_ln_nes_flat[ne0_off])
+            ne_eff = ne_max if ne > ne_max else (ne_min if ne < ne_min else ne)
+            w_sh = 1.0
+            if ne < ne_min:
+                w_sh = max(0.0, (ne - 0.1 * ne_min) / max(0.9 * ne_min, 1.0e-30))
             ln_ne = math.log(ne_eff)
             F0 = 1.25e-9 * (ne_eff ** (2.0 / 3.0))
 
@@ -631,7 +761,6 @@ def _compute_hydrogen_grid_numba(
             nu0 = c_light / (wl0 * 1.0e-7)
 
             # Locate wl0 in sorted wl_grid_nm
-            k_c = 0
             lo_b = 0
             hi_b = nLam - 1
             while lo_b < hi_b:
@@ -647,14 +776,31 @@ def _compute_hydrogen_grid_numba(
             if n_lo == 2 and (n_up == 3 or n_up == 4 or n_up == 5):
                 idx_bpo = n_up - 3
                 gam_self = _bpo_gamma_self(T, bpo_sig[idx_bpo], bpo_alp[idx_bpo], n_hi)
-            elif n_lo == 1 or n_lo == 2:
-                # Ali & Griem (1966) resonance broadening
-                g_ratio = 1.0 / float(n_up * n_up) if n_lo == 1 else (4.0 / float(n_up * n_up))
-                gam_self = 1.5 * PI * math.sqrt(g_ratio) * (E_CHARGE * E_CHARGE * gf / (float(2 * n_lo * n_lo) * M_ELECTRON * 2.0 * PI * nu0)) * n_hi
+            elif n_lo == 1:
+                # Ali & Griem (1966) Lyman 1s <-> np resonance broadening FWHM [rad/s]: sqrt(g_1s / g_np) = sqrt(2/6) = 1/sqrt(3)
+                gam_self = 3.84 * PI * inv_sqrt3 * (E_CHARGE * E_CHARGE * gf / (2.0 * M_ELECTRON * 2.0 * PI * nu0)) * n_hi
+            elif n_lo == 2:
+                # Ali & Griem (1966) Balmer lower-level 2p <-> 1s Lyman-alpha resonance coupling
+                f12 = 0.4162
+                nu12 = 2.46607e15
+                gam_self = 3.84 * PI * inv_sqrt3 * (E_CHARGE * E_CHARGE * f12 / (M_ELECTRON * 2.0 * PI * nu12)) * n_hi
 
+            wl_cm_0 = wl0 * 1.0e-7
+            gam_self += 0.2223 / (wl_cm_0 * wl_cm_0)
             dnu_D = nu0 * v_th_over_c
             a_self = gam_self * inv_4pi / dnu_D
-            coeff_self = prefac_voigt * n_div_u * gf * occ / dnu_D
+            coeff_voigt = prefac_voigt * n_div_u * gf * occ / dnu_D
+
+            c0_00 = p0_off + (jne * nt + jt)
+            c0_01 = p0_off + ((jne + 1) * nt + jt)
+            ln_p_c = (
+                (1.0 - wne) * ((1.0 - wt) * sh_ln_prof_flat[c0_00] + wt * sh_ln_prof_flat[c0_00 + 1])
+                + wne * ((1.0 - wt) * sh_ln_prof_flat[c0_01] + wt * sh_ln_prof_flat[c0_01 + 1])
+            )
+            dIdnu_0 = math.exp(ln_p_c) if ln_p_c > -700.0 else 0.0
+            dnu_eff = dnu_D if dIdnu_0 <= 0.0 else max(dnu_D, inv_sqrt_pi / dIdnu_0)
+            a_eff = gam_self * inv_4pi / dnu_eff
+            coeff_eff = prefac_voigt * n_div_u * gf * occ / dnu_eff
 
             # Evaluate line within adaptive window around wl0 (up to +-120 nm for Halpha/Lya/etc.)
             max_wing_nm = 140.0 if n_up <= 5 else 35.0
@@ -686,11 +832,16 @@ def _compute_hydrogen_grid_numba(
                         lnp = lnp_edge - 2.5 * (lx - sh_ln_dnu_flat[x0_off + ix_last])
                         dIdnu = math.exp(lnp) if lnp > -700.0 else 0.0
                         val = amp * dIdnu
+                        v_abs = abs(nu_k - nu0)
                         if gam_self > 0.0:
-                            v_dop = abs(nu_k - nu0) / dnu_D
-                            h_ex = _voigt_humlicek(a_self, v_dop) - (math.exp(-v_dop * v_dop) if v_dop < 26.0 else 0.0)
-                            if h_ex > 0.0:
-                                val += coeff_self * h_ex
+                            v_eff = v_abs / dnu_eff
+                            h_ex = _voigt_humlicek(a_eff, v_eff) - (math.exp(-v_eff * v_eff) if v_eff < 26.0 else 0.0)
+                            val += coeff_eff * h_ex
+                            if val < 0.0:
+                                val = 0.0
+                        if w_sh < 1.0:
+                            v_dop = v_abs / dnu_D
+                            val = w_sh * val + (1.0 - w_sh) * (coeff_voigt * _voigt_humlicek(a_self, v_dop))
                         row[k] += val
                         if step_cnt >= 4 and val < cutoff_k:
                             break
@@ -719,19 +870,23 @@ def _compute_hydrogen_grid_numba(
                     lnp = (1.0 - wx) * lnp0 + wx * lnp1
                     dIdnu = math.exp(lnp) if lnp > -700.0 else 0.0
                     val = amp * dIdnu
+                    v_abs = abs(nu_k - nu0)
                     if gam_self > 0.0:
-                        v_dop = abs(nu_k - nu0) / dnu_D
-                        h_ex = _voigt_humlicek(a_self, v_dop) - (math.exp(-v_dop * v_dop) if v_dop < 26.0 else 0.0)
-                        if h_ex > 0.0:
-                            val += coeff_self * h_ex
+                        v_eff = v_abs / dnu_eff
+                        h_ex = _voigt_humlicek(a_eff, v_eff) - (math.exp(-v_eff * v_eff) if v_eff < 26.0 else 0.0)
+                        val += coeff_eff * h_ex
+                        if val < 0.0:
+                            val = 0.0
+                    if w_sh < 1.0:
+                        v_dop = v_abs / dnu_D
+                        val = w_sh * val + (1.0 - w_sh) * (coeff_voigt * _voigt_humlicek(a_self, v_dop))
                     row[k] += val
                     if step_cnt >= 4 and val < cutoff_k:
                         break
                     k += direction
                     step_cnt += 1
 
-        # 2) Brackett series (n=4 -> m=5..30): Goldwire gf + Griem (1960, 1967) Holtsmark/impact/Doppler + HM88
-        E_4 = ryd_ev * (1.0 - 1.0 / 16.0)
+        # 2) Brackett (n=4), Pfund (n=5), Humphreys (n=6): Goldwire gf + Griem (1960, 1967) + HM88
         ne_safe = ne if ne > 1.0e8 else 1.0e8
         ne_1_6 = ne_safe ** (1.0 / 6.0)
         F0_br = 1.25e-9 * (ne_safe ** (2.0 / 3.0))
@@ -739,116 +894,418 @@ def _compute_hydrogen_grid_numba(
         gcon1 = 0.2 + 0.09 * math.sqrt(T / 10000.0) / (1.0 + ne_safe / 1.0e13)
         gcon2 = 0.2 / (1.0 + ne_safe / 1.0e15)
 
-        for m_up in range(5, 31):
-            w_u = w_occ[m_up]
-            if w_u < 1.0e-12:
-                continue
-            E_up = ryd_ev * (1.0 - 1.0 / float(m_up * m_up))
-            dE = E_up - E_4
-            occ = w_u * (math.exp(-min(beta_ev * E_4, 500.0)) - math.exp(-min(beta_ev * E_up, 500.0)))
-            if occ <= 1.0e-35:
-                continue
-            wl0 = 1239.841984 / dE  # nm
-            if wl0 < wl_grid_nm[0] * 0.8 or wl0 > wl_grid_nm[nLam - 1] * 1.2:
-                continue
+        for n_lo_g in (4, 5, 6):
+            nf_lo = float(n_lo_g)
+            g_lo = 2.0 * nf_lo * nf_lo
+            E_lo_g = ryd_ev * (1.0 - 1.0 / (nf_lo * nf_lo))
+            ginf = 0.2027 / (nf_lo ** 0.71)
+            gca = 0.124 / nf_lo
+            fkn = 1.9603 * nf_lo
+            wtc = 0.45 - 2.4 / (nf_lo ** 3) * (nf_lo - 1.0)
+            for m_up in range(n_lo_g + 1, 31):
+                if sh_covered[n_lo_g, m_up] != 0:
+                    continue
+                w_u = w_occ[m_up]
+                if w_u < 1.0e-12:
+                    continue
+                E_up = ryd_ev * (1.0 - 1.0 / float(m_up * m_up))
+                dE = E_up - E_lo_g
+                occ = w_u * (math.exp(-min(beta_ev * E_lo_g, 500.0)) - math.exp(-min(beta_ev * E_up, 500.0)))
+                if occ <= 1.0e-35:
+                    continue
+                wl0 = 1239.841984 / dE  # nm
+                if wl0 < wl_grid_nm[0] * 0.8 or wl0 > wl_grid_nm[nLam - 1] * 1.2:
+                    continue
 
-            # Goldwire / HLINOP Brackett oscillator strength (n = 4)
-            n4 = 4.0
-            mf = float(m_up)
-            ginf = 0.2027 / (n4 ** 0.71)
-            gca = 0.124 / n4
-            fkn = 1.9603 * n4
-            fk = fkn * ((mf / ((mf - n4) * (mf + n4))) ** 3)
-            xmn12 = (mf - n4) ** 1.2
-            wtc = 0.45 - 2.4 / 64.0 * 3.0
-            wt_f = (xmn12 - 1.0) / (xmn12 + wtc)
-            f_4m = fk * (1.0 - wt_f * ginf - (0.222 + gca / mf) * (1.0 - wt_f))
-            gf_4m = 32.0 * f_4m
+                # Goldwire / HLINOP oscillator strength (general n_lo)
+                mf = float(m_up)
+                fk = fkn * ((mf / ((mf - nf_lo) * (mf + nf_lo))) ** 3)
+                xmn12 = (mf - nf_lo) ** 1.2
+                wt_f = (xmn12 - 1.0) / (xmn12 + wtc)
+                f_nm = fk * (1.0 - wt_f * ginf - (0.222 + gca / mf) * (1.0 - wt_f))
+                gf_nm = g_lo * f_nm
 
-            nu0 = c_light / (wl0 * 1.0e-7)
-            dnu_D = nu0 * v_th_over_c
-            amp = sigma_line_const * n_div_u * gf_4m * occ
+                nu0 = c_light / (wl0 * 1.0e-7)
+                dnu_D = nu0 * v_th_over_c
+                amp = sigma_line_const * n_div_u * gf_nm * occ
 
-            # Griem Knm constant
-            if m_up == 5:
-                knm = 0.582
-            elif m_up == 6:
-                knm = 0.866
-            elif m_up == 7:
-                knm = 1.020
-            else:
-                knm = 5.5e-5 * 256.0 * (mf ** 4) / (mf * mf - 16.0) / (1.0 + 0.13 / (mf - 4.0))
-
-            wty1 = 1.0 / (1.0 + ne_safe / (1.0e14 if m_up - 4 <= 3 else 1.0e13))
-            y1b = 2.0 / (1.0 + 0.012 / T * math.sqrt(ne_safe / T))
-            wl0_A = wl0 * 10.0
-            c1con = knm / wl0_A * ((mf * mf - 16.0) ** 2) / (16.0 * mf * mf)
-            y1scal = 320.0 * (((T / 10000.0) ** 0.3) / ne_1_6) * wty1 + y1b * (1.0 - wty1)
-            C1 = F0_br * 78940.0 / T * c1con * y1scal
-            C2 = (F0_br * F0_br) / (5.96e-23 * ne_safe) * ((knm / wl0_A) ** 2)
-            G1 = 6.77 * math.sqrt(max(C1, 1.0e-30))
-            d_lam_to_dnu = (wl0_A * wl0_A * 1.0e-8) / c_light  # d(wl_A)/dnu
-            width_b0 = G1 * max(0.0, 0.2114 + math.log(max(math.sqrt(C2) / max(C1, 1.0e-30), 1.0e-30))) * (1.0 - gcon1 - gcon2)
-            phi_imp0 = (1.0 / (PI * width_b0)) if width_b0 > 1.0e-20 else 1.0e30
-            phi_qs0 = _holtsmark_q(0.0, P_shield)
-            dI_dnu_stark0 = ((phi_imp0 + phi_qs0) / max(knm * F0_br, 1.0e-30)) * d_lam_to_dnu
-            dI_dnu_dop0 = inv_sqrt_pi / dnu_D
-            core_atten = dI_dnu_stark0 / (dI_dnu_dop0 + dI_dnu_stark0)
-
-            lo_b = 0
-            hi_b = nLam - 1
-            while lo_b < hi_b:
-                mid = (lo_b + hi_b) // 2
-                if wl_grid_nm[mid] < wl0:
-                    lo_b = mid + 1
+                # Griem Knm constant
+                if n_lo_g == 4 and m_up == 5:
+                    knm = 0.582
+                elif n_lo_g == 4 and m_up == 6:
+                    knm = 0.866
+                elif n_lo_g == 4 and m_up == 7:
+                    knm = 1.020
                 else:
-                    hi_b = mid
-            k_c = lo_b
+                    knm = 5.5e-5 * (nf_lo ** 4) * (mf ** 4) / (mf * mf - nf_lo * nf_lo) / (1.0 + 0.13 / (mf - nf_lo))
 
-            max_w_nm = 60.0 if m_up <= 8 else 25.0
-            for direction in (-1, 1):
-                k = k_c if direction == -1 else (k_c + 1)
-                step_cnt = 0
-                while 0 <= k < nLam:
-                    wl_k = wl_grid_nm[k]
-                    if abs(wl_k - wl0) > max_w_nm:
-                        break
-                    nu_k = c_light / (wl_k * 1.0e-7)
-                    dl_A = abs(wl_k - wl0) * 10.0
-                    beta = dl_A / max(F0_br * knm, 1.0e-30)
-                    y1 = C1 * beta
-                    y2 = C2 * beta * beta
-                    if y2 <= 1.0e-4 and y1 <= 1.0e-5:
-                        width_b = G1 * max(0.0, 0.2114 + math.log(max(math.sqrt(C2) / max(C1, 1.0e-30), 1.0e-30))) * (1.0 - gcon1 - gcon2)
+                wty1 = 1.0 / (1.0 + ne_safe / (1.0e14 if m_up - n_lo_g <= 3 else 1.0e13))
+                y1b = 2.0 / (1.0 + 0.012 / T * math.sqrt(ne_safe / T))
+                wl0_A = wl0 * 10.0
+                c1con = knm / wl0_A * ((mf * mf - nf_lo * nf_lo) ** 2) / (nf_lo * nf_lo * mf * mf)
+                y1scal = 320.0 * (((T / 10000.0) ** 0.3) / ne_1_6) * wty1 + y1b * (1.0 - wty1)
+                C1 = F0_br * 78940.0 / T * c1con * y1scal
+                C2 = (F0_br * F0_br) / (5.96e-23 * ne_safe) * ((knm / wl0_A) ** 2)
+                G1 = 6.77 * math.sqrt(max(C1, 1.0e-30))
+                d_lam_to_dnu = (wl0_A * wl0_A * 1.0e-8) / c_light  # d(wl_A)/dnu
+                width_b0 = G1 * max(0.0, 0.2114 + math.log(max(math.sqrt(C2) / max(C1, 1.0e-30), 1.0e-30))) * (1.0 - gcon1 - gcon2)
+                T0_hs = _holtsmark_q(0.0, P_shield)
+                b_h = 1.0 / max(PI * T0_hs, 1.0e-12)
+                phi_stark0 = _holtsmark_q(width_b0, P_shield)
+                dI_dnu_stark0 = (phi_stark0 / max(knm * F0_br, 1.0e-30)) * d_lam_to_dnu
+                dI_dnu_dop0 = inv_sqrt_pi / dnu_D
+                w_stk = 1.0 / max(PI * dI_dnu_stark0, 1.0e-30)
+                a_stk = w_stk / dnu_D
+
+                lo_b = 0
+                hi_b = nLam - 1
+                while lo_b < hi_b:
+                    mid = (lo_b + hi_b) // 2
+                    if wl_grid_nm[mid] < wl0:
+                        lo_b = mid + 1
                     else:
-                        t_w = G1 * (0.5 * math.exp(-min(80.0, y1)) + _expint_e1(y1) - 0.5 * _expint_e1(y2)) * (
-                            1.0 - gcon1 / (1.0 + (90.0 * y1) ** 3) - gcon2 / (1.0 + 2000.0 * y1)
-                        )
-                        width_b = t_w if t_w > 1.0e-20 else 0.0
-                    phi_imp = (width_b / (PI * (width_b * width_b + beta * beta))) if width_b > 0.0 else 0.0
-                    ps = (0.9 * y1) ** 2
-                    qe = (ps + 0.03 * math.sqrt(y1)) / (ps + 1.0) if y1 > 0.0 else 0.0
-                    phi_qs = _holtsmark_q(beta, P_shield) * (1.0 + qe)
-                    # Convert combined Stark profile to Hz^-1 and convolve smoothly with Doppler core near center
-                    dI_dlamA = (phi_imp + phi_qs) * math.sqrt(wl_k / wl0) / max(knm * F0_br, 1.0e-30)
-                    if nu_k < nu0:
-                        dI_dlamA *= math.exp(max((H_PLANCK * (nu_k - nu0)) / (K_BOLTZ * T), -50.0))
-                    dI_dnu_stark = dI_dlamA * d_lam_to_dnu
-                    v_dop = abs(nu_k - nu0) / dnu_D
-                    dI_dnu_dop = (inv_sqrt_pi / dnu_D) * math.exp(-v_dop * v_dop) if v_dop < 26.0 else 0.0
-                    # Continuous core-attenuated Doppler + Stark wing blend
-                    vd2 = v_dop * v_dop
-                    dI_dnu = core_atten * dI_dnu_dop + (vd2 / (1.0 + vd2)) * dI_dnu_stark
-                    val = amp * dI_dnu
-                    row[k] += val
-                    if step_cnt >= 4 and val < cutoff_k:
-                        break
-                    k += direction
-                    step_cnt += 1
+                        hi_b = mid
+                k_c = lo_b
+
+                max_w_nm = 60.0 if m_up <= n_lo_g + 4 else 25.0
+                for direction in (-1, 1):
+                    k = k_c if direction == -1 else (k_c + 1)
+                    step_cnt = 0
+                    while 0 <= k < nLam:
+                        wl_k = wl_grid_nm[k]
+                        if abs(wl_k - wl0) > max_w_nm:
+                            break
+                        nu_k = c_light / (wl_k * 1.0e-7)
+                        dl_A = abs(wl_k - wl0) * 10.0
+                        beta = dl_A / max(F0_br * knm, 1.0e-30)
+                        y1 = C1 * beta
+                        y2 = C2 * beta * beta
+                        if y2 <= 1.0e-4 and y1 <= 1.0e-5:
+                            width_b = G1 * max(0.0, 0.2114 + math.log(max(math.sqrt(C2) / max(C1, 1.0e-30), 1.0e-30))) * (1.0 - gcon1 - gcon2)
+                        else:
+                            t_w = G1 * (0.5 * math.exp(-min(80.0, y1)) + _expint_e1(y1) - 0.5 * _expint_e1(y2)) * (
+                                1.0 - gcon1 / (1.0 + (90.0 * y1) ** 3) - gcon2 / (1.0 + 2000.0 * y1)
+                            )
+                            width_b = t_w if t_w > 1.0e-20 else 0.0
+                        ps = (0.9 * y1) ** 2
+                        qe = (ps + 0.03 * math.sqrt(y1)) / (ps + 1.0) if y1 > 0.0 else 0.0
+                        phi_stark = _holtsmark_q(math.hypot(beta, width_b), P_shield) * (1.0 + qe)
+                        if width_b > 0.0:
+                            phi_stark += (width_b / (PI * (width_b * width_b + beta * beta))) * (beta * beta / (beta * beta + b_h * b_h))
+                        # Convert normalized Stark profile to Hz^-1 and blend smoothly with Doppler Voigt core
+                        dI_dlamA = phi_stark * math.sqrt(wl_k / wl0) / max(knm * F0_br, 1.0e-30)
+                        if nu_k < nu0:
+                            dI_dlamA *= math.exp(max((H_PLANCK * (nu_k - nu0)) / (K_BOLTZ * T), -50.0))
+                        dI_dnu_stark = dI_dlamA * d_lam_to_dnu
+                        dnu_abs = abs(nu_k - nu0)
+                        v_dop = dnu_abs / dnu_D
+                        vd2 = v_dop * v_dop
+                        L_s = w_stk / (PI * (w_stk * w_stk + dnu_abs * dnu_abs))
+                        dI_dnu = _voigt_humlicek(a_stk, v_dop) * dI_dnu_dop0 + (vd2 / (1.0 + vd2)) * (dI_dnu_stark - L_s)
+                        if dI_dnu < 0.0:
+                            dI_dnu = 0.0
+                        val = amp * dI_dnu
+                        row[k] += val
+                        if step_cnt >= 4 and val < cutoff_k:
+                            break
+                        k += direction
+                        step_cnt += 1
 
         for k in range(nLam):
             kappa_h[iT, iP, k] = row[k]
     return kappa_h
+
+
+@njit(inline="always")
+def _abo_gamma_hi(
+    T: float,
+    sigma_a02: float,
+    alpha_abo: float,
+    mass_alk_amu: float,
+    n_h1: float,
+) -> float:
+    """Barklem, Anstee & O'Mara (1998) angular FWHM [rad/s] for alkali-H I collisions."""
+    if n_h1 <= 0.0:
+        return 0.0
+    m_red = (1.00794 * mass_alk_amu / (1.00794 + mass_alk_amu)) * M_U
+    v_bar = math.sqrt(8.0 * K_BOLTZ * T / (PI * m_red))
+    v0 = 1.0e6
+    sig_cm2 = sigma_a02 * _A0_BOHR * _A0_BOHR
+    g_fac = math.gamma(2.0 - 0.5 * alpha_abo)
+    fac_4pi = (4.0 / PI) ** (0.5 * alpha_abo)
+    return 2.0 * fac_4pi * g_fac * v0 * sig_cm2 * ((v_bar / v0) ** (1.0 - alpha_abo)) * n_h1
+
+
+@njit(inline="always")
+def _bilinear_ln_xsec(
+    ln_xsec_sub: np.ndarray,
+    logP_grid: np.ndarray,
+    T_grid: np.ndarray,
+    logP_val: float,
+    T_val: float,
+    k_sub: int,
+) -> float:
+    """Bilinear lookup of ln(sigma [cm^2/atom]) in (log10 P_eff, T_clamped) at local index k_sub."""
+    nP = len(logP_grid)
+    nT = len(T_grid)
+    if nP == 1:
+        ip0, ip1, wp = 0, 0, 0.0
+    elif logP_val <= logP_grid[0]:
+        ip0, ip1, wp = 0, 0, 0.0
+    elif logP_val >= logP_grid[nP - 1]:
+        ip0, ip1, wp = nP - 1, nP - 1, 0.0
+    else:
+        lo_p = 0
+        hi_p = nP - 1
+        while hi_p - lo_p > 1:
+            mid = (lo_p + hi_p) // 2
+            if logP_grid[mid] <= logP_val:
+                lo_p = mid
+            else:
+                hi_p = mid
+        ip0 = lo_p
+        ip1 = lo_p + 1
+        wp = (logP_val - logP_grid[ip0]) / max(logP_grid[ip1] - logP_grid[ip0], 1.0e-12)
+
+    if nT == 1:
+        it0, it1, wt = 0, 0, 0.0
+    elif T_val <= T_grid[0]:
+        it0, it1, wt = 0, 0, 0.0
+    elif T_val >= T_grid[nT - 1]:
+        it0, it1, wt = nT - 1, nT - 1, 0.0
+    else:
+        lo_t = 0
+        hi_t = nT - 1
+        while hi_t - lo_t > 1:
+            mid = (lo_t + hi_t) // 2
+            if T_grid[mid] <= T_val:
+                lo_t = mid
+            else:
+                hi_t = mid
+        it0 = lo_t
+        it1 = lo_t + 1
+        wt = (T_val - T_grid[it0]) / max(T_grid[it1] - T_grid[it0], 1.0e-12)
+
+    if ip0 == ip1:
+        if it0 == it1:
+            return float(ln_xsec_sub[ip0, it0, k_sub])
+        return (1.0 - wt) * float(ln_xsec_sub[ip0, it0, k_sub]) + wt * float(ln_xsec_sub[ip0, it1, k_sub])
+    v0 = (1.0 - wt) * float(ln_xsec_sub[ip0, it0, k_sub]) + wt * float(ln_xsec_sub[ip0, it1, k_sub])
+    v1 = (1.0 - wt) * float(ln_xsec_sub[ip1, it0, k_sub]) + wt * float(ln_xsec_sub[ip1, it1, k_sub])
+    return (1.0 - wp) * v0 + wp * v1
+
+
+def _resample_allard_to_wl(
+    wl_arr: np.ndarray,
+    alk_wl: np.ndarray,
+    alk_ln_xsec: np.ndarray,
+) -> Tuple[int, int, np.ndarray]:
+    """Slice wl_arr overlapping alk_wl and linearly interpolate ln_xsec onto wl_arr[k_lo:k_hi]."""
+    k_lo = int(np.searchsorted(wl_arr, float(alk_wl[0]), side="left"))
+    k_hi = int(np.searchsorted(wl_arr, float(alk_wl[-1]), side="right"))
+    if k_hi <= k_lo:
+        return 0, 0, np.empty((1, 1, 1), dtype=np.float32)
+
+    wl_sub = wl_arr[k_lo:k_hi]
+    idx_hi = np.clip(np.searchsorted(alk_wl, wl_sub), 1, len(alk_wl) - 1)
+    idx_lo = idx_hi - 1
+    w = ((wl_sub - alk_wl[idx_lo]) / np.maximum(alk_wl[idx_hi] - alk_wl[idx_lo], 1.0e-12)).astype(np.float32)
+    sub_ln = (1.0 - w)[None, None, :] * alk_ln_xsec[:, :, idx_lo] + w[None, None, :] * alk_ln_xsec[:, :, idx_hi]
+    return k_lo, k_hi, np.ascontiguousarray(sub_ln, dtype=np.float32)
+
+
+@njit(parallel=True)
+def _compute_alkali_resonance_grid_numba(
+    wl_grid_nm: np.ndarray,
+    T_grid: np.ndarray,
+    n_atom_grid: np.ndarray,
+    n_e_grid: np.ndarray,
+    n_h2_grid: np.ndarray,
+    u_part_grid: np.ndarray,
+    vmicro_cms: float,
+    u_na_tmax: float,
+    u_k_tmax: float,
+    na_logP: np.ndarray,
+    na_T: np.ndarray,
+    na_k_lo: int,
+    na_k_hi: int,
+    na_ln_sub: np.ndarray,
+    k_logP: np.ndarray,
+    k_T: np.ndarray,
+    k_k_lo: int,
+    k_k_hi: int,
+    k_ln_sub: np.ndarray,
+) -> np.ndarray:
+    """Evaluate unified Allard (2016, 2019) + Barklem ABO + radiative/Stark alkali D1/D2 wings [cm^-1]."""
+    nT = len(T_grid)
+    nP = n_e_grid.shape[1]
+    nLam = len(wl_grid_nm)
+    kappa_alk = np.zeros((nT, nP, nLam), dtype=np.float64)
+
+    prefac_const = math.sqrt(PI) * (E_CHARGE * E_CHARGE) / (M_ELECTRON * C_LIGHT)
+    c_light = C_LIGHT
+    c2 = C2_CM_K
+    k_boltz = K_BOLTZ
+    inv_4pi = 1.0 / (4.0 * PI)
+    vm2 = vmicro_cms * vmicro_cms
+    m_na = 22.98977 * M_U
+    m_k = 38.96371 * M_U
+
+    has_na_tbl = na_k_hi > na_k_lo
+    has_k_tbl = k_k_hi > k_k_lo
+    na_lp_min = na_logP[0]
+    na_p_min = 10.0 ** na_lp_min
+    na_T_max = na_T[len(na_T) - 1]
+    k_lp_min = k_logP[0]
+    k_p_min = 10.0 ** k_lp_min
+    k_T_max = k_T[len(k_T) - 1]
+
+    nTP = nT * nP
+    for itp in prange(nTP):
+        iT = itp // nP
+        iP = itp % nP
+        T = T_grid[iT]
+        invT = c2 / T
+        ne = n_e_grid[iT, iP]
+        n_h1 = n_atom_grid[iT, iP, 1, 0]
+        n_he1 = n_atom_grid[iT, iP, 2, 0]
+        n_h2 = n_h2_grid[iT, iP]
+
+        # Effective Allard perturber pressure (0.85 H2 + 0.15 He reference mixture scaled to He = 0.5*H2)
+        n_pert_eff = (n_h2 + 0.5 * n_he1) / 0.925
+        n_pert_he_eq = (0.5 * n_he1) / 0.925
+        f_h2_mix = min(1.0, (n_h2 / max(n_h2 + n_he1, 1.0e-30)) / 0.15)
+        t_stark = (T * 1.0e-4) ** (1.0 / 6.0)
+        P_eff = n_pert_eff * k_boltz * T
+        logP_eff = math.log10(P_eff) if P_eff > 1.0e-30 else -30.0
+        if P_eff <= 0.0:
+            w_hiP = 0.0
+        elif logP_eff <= 5.7:
+            w_hiP = 0.0
+        elif logP_eff >= 6.5:
+            w_hiP = 1.0
+        else:
+            w_hiP = 0.5 * (1.0 - math.cos(PI * (logP_eff - 5.7) / 0.8))
+
+        # Evaluate Na I (Z=11) then K I (Z=19)
+        for sp_idx in range(2):
+            if sp_idx == 0:
+                z = 11
+                n_sp = n_atom_grid[iT, iP, z, 0]
+                if n_sp <= 0.0:
+                    continue
+                u_sp = max(u_part_grid[iT, z, 0], 1.0)
+                u_tmax = max(u_na_tmax, 1.0)
+                v_th_over_c = math.sqrt(2.0 * k_boltz * T / m_na + vm2) / c_light
+                wl_d2, gf_d2, grad_d2 = 589.1583, 1.2810, 6.15e7
+                wl_d1, gf_d1, grad_d1 = 589.7558, 0.6398, 6.14e7
+                gam_stark = 2.0e-6
+                gam_hi = _abo_gamma_hi(T, 407.0, 0.237, 22.98977, n_h1)
+                t_2000 = (T / 2000.0) ** 0.30
+                gam_h2he = 1.19e-8 * t_2000 * n_pert_eff
+                gam_he_fallback = 1.19e-8 * t_2000 * n_pert_he_eq
+                dl1, dl2 = 0.30, 1.00
+                has_tbl = has_na_tbl
+                k_lo_t, k_hi_t = na_k_lo, na_k_hi
+                lp_min, p_min, t_max = na_lp_min, na_p_min, na_T_max
+            else:
+                z = 19
+                n_sp = n_atom_grid[iT, iP, z, 0]
+                if n_sp <= 0.0:
+                    continue
+                u_sp = max(u_part_grid[iT, z, 0], 1.0)
+                u_tmax = max(u_k_tmax, 1.0)
+                v_th_over_c = math.sqrt(2.0 * k_boltz * T / m_k + vm2) / c_light
+                wl_d2, gf_d2, grad_d2 = 766.7009, 1.3394, 3.80e7
+                wl_d1, gf_d1, grad_d1 = 770.1083, 0.6668, 3.75e7
+                gam_stark = 4.0e-6
+                gam_hi = _abo_gamma_hi(T, 456.0, 0.249, 38.96371, n_h1)
+                t_2000 = (T / 2000.0) ** 0.30
+                gam_h2he = 1.84e-8 * t_2000 * n_pert_eff
+                gam_he_fallback = 1.84e-8 * t_2000 * n_pert_he_eq
+                dl1, dl2 = 0.40, 1.20
+                has_tbl = has_k_tbl
+                k_lo_t, k_hi_t = k_k_lo, k_k_hi
+                lp_min, p_min, t_max = k_lp_min, k_p_min, k_T_max
+
+            nu_d2 = c_light / (wl_d2 * 1.0e-7)
+            nu_d1 = c_light / (wl_d1 * 1.0e-7)
+            dnu_D_d2 = nu_d2 * v_th_over_c
+            dnu_D_d1 = nu_d1 * v_th_over_c
+            stim_d2 = 1.0 - math.exp(-min((1.0e7 / wl_d2) * invT, 500.0))
+            stim_d1 = 1.0 - math.exp(-min((1.0e7 / wl_d1) * invT, 500.0))
+            coeff_d2 = prefac_const * (1.0 / u_sp) * gf_d2 * stim_d2 / dnu_D_d2
+            coeff_d1 = prefac_const * (1.0 / u_sp) * gf_d1 * stim_d1 / dnu_D_d1
+
+            gam_non_d2 = grad_d2 + gam_stark * ne * t_stark + gam_hi + (1.0 - f_h2_mix) * gam_he_fallback
+            gam_non_d1 = grad_d1 + gam_stark * ne * t_stark + gam_hi + (1.0 - f_h2_mix) * gam_he_fallback
+            a_non_d2 = gam_non_d2 * inv_4pi / dnu_D_d2
+            a_non_d1 = gam_non_d1 * inv_4pi / dnu_D_d1
+            a_full_d2 = (grad_d2 + gam_stark * ne * t_stark + gam_hi + gam_h2he) * inv_4pi / dnu_D_d2
+            a_full_d1 = (grad_d1 + gam_stark * ne * t_stark + gam_hi + gam_h2he) * inv_4pi / dnu_D_d1
+
+            k_start = k_lo_t if has_tbl else 0
+            k_end = k_hi_t if has_tbl else nLam
+            for k in range(k_start, k_end):
+                wl_k = wl_grid_nm[k]
+                dl_min = abs(wl_k - wl_d2)
+                dl1_cur = abs(wl_k - wl_d1)
+                if dl1_cur < dl_min:
+                    dl_min = dl1_cur
+
+                if (not has_tbl or P_eff <= 0.0) and dl_min > 60.0:
+                    continue
+
+                dl1_eff = dl1 * (1.0 - 0.5 * w_hiP)
+                dl2_eff = dl2 * (1.0 - 0.5 * w_hiP)
+                if dl_min <= dl1_eff:
+                    s_wing = 0.0
+                elif dl_min >= dl2_eff:
+                    s_wing = 1.0
+                else:
+                    s_wing = 0.5 * (1.0 - math.cos(PI * (dl_min - dl1_eff) / (dl2_eff - dl1_eff)))
+
+                sig_allard = 0.0
+                if has_tbl and P_eff > 0.0 and s_wing > 0.0:
+                    T_q = T if T <= t_max else t_max
+                    P_tbl = n_pert_eff * k_boltz * T_q
+                    lp_tbl = math.log10(P_tbl) if P_tbl > 1.0e-30 else -30.0
+                    lp_q = lp_tbl if lp_tbl >= lp_min else lp_min
+                    if sp_idx == 0:
+                        ln_s = _bilinear_ln_xsec(na_ln_sub, na_logP, na_T, lp_q, T_q, k - k_lo_t)
+                    else:
+                        ln_s = _bilinear_ln_xsec(k_ln_sub, k_logP, k_T, lp_q, T_q, k - k_lo_t)
+                    sig_allard = math.exp(ln_s)
+                    if P_tbl < p_min:
+                        sig_allard *= P_tbl / p_min
+                    if T > t_max:
+                        stim_T = 1.0 - math.exp(-min((1.0e7 / wl_k) * invT, 500.0))
+                        stim_Tm = 1.0 - math.exp(-min((1.0e7 / wl_k) * (c2 / t_max), 500.0))
+                        sig_allard *= (u_tmax / u_sp) * (stim_T / max(stim_Tm, 1.0e-30))
+                    sig_allard *= f_h2_mix
+
+                sig_v_full = 0.0
+                sig_v_non = 0.0
+                if dl_min <= 60.0:
+                    nu_k = c_light / (wl_k * 1.0e-7)
+                    v_d2 = (nu_d2 - nu_k) / dnu_D_d2
+                    v_d1 = (nu_d1 - nu_k) / dnu_D_d1
+                    if s_wing < 1.0:
+                        sig_v_full = (
+                            coeff_d2 * _voigt_humlicek(a_full_d2, v_d2)
+                            + coeff_d1 * _voigt_humlicek(a_full_d1, v_d1)
+                        )
+                    if s_wing > 0.0:
+                        w_non = 1.0 if dl_min <= 50.0 else 0.5 * (1.0 + math.cos(PI * (dl_min - 50.0) / 10.0))
+                        sig_v_non = w_non * (
+                            coeff_d2 * _voigt_humlicek(a_non_d2, v_d2)
+                            + coeff_d1 * _voigt_humlicek(a_non_d1, v_d1)
+                        )
+
+                sig_tot = (1.0 - s_wing) * sig_v_full + s_wing * (sig_allard + sig_v_non)
+                kappa_alk[iT, iP, k] += n_sp * sig_tot
+
+    return kappa_alk
 
 
 class AtomicOpacityTable:
@@ -889,7 +1346,7 @@ class AtomicOpacityTable:
         cache_path: Optional[str] = None
         if cache_dir is not None:
             h = hashlib.sha256()
-            h.update(b"v2_sh99_bc16")
+            h.update(b"v8_abo_vdw_hooper_ag66_alkalihe")
             h.update(f"{int(gfall_data.get('_src_size', 0))}:{int(gfall_data.get('_src_mtime', 0))}".encode("ascii"))
             h.update(np.ascontiguousarray(abund.ratio_to_h[1:93], dtype=np.float64).tobytes())
             h.update(f"{float(vmicro_kms):.8f}:{float(T_min):.4f}:{float(T_max):.4f}:{float(logP_min):.4f}:{float(logP_max):.4f}:{len(wl_arr)}".encode("ascii"))
@@ -927,8 +1384,18 @@ class AtomicOpacityTable:
         line_ab = ab_factor[z_all]
         boltz_min = np.exp(-np.minimum(elow_all * (C2_CM_K / 22000.0), 100.0))
         score = line_ab * gf_all * boltz_min
-        # Exclude Z=1 (H I) from gfall; handled via Stehle-Hutcheon (1999) + BPO (2000) + Griem + HM88
-        mask = (wl_all >= wl_min) & (wl_all <= wl_max) & (z_all >= 2) & (line_ab > 0.0) & (score > 1.0e-13)
+        # Exclude Z=1 (H I -> SH99/BPO2000/Griem) and Na I / K I resonance doublets (-> Allard 2016/2019 + ABO)
+        is_na_res = (z_all == 11) & (ion_all == 0) & (elow_all < 100.0) & (wl_all >= 588.0) & (wl_all <= 591.0)
+        is_k_res = (z_all == 19) & (ion_all == 0) & (elow_all < 100.0) & (wl_all >= 765.0) & (wl_all <= 772.0)
+        mask = (
+            (wl_all >= wl_min)
+            & (wl_all <= wl_max)
+            & (z_all >= 2)
+            & (~is_na_res)
+            & (~is_k_res)
+            & (line_ab > 0.0)
+            & (score > 1.0e-13)
+        )
 
         line_wl = np.ascontiguousarray(wl_all[mask], dtype=np.float64)
         line_gf = np.ascontiguousarray(gf_all[mask], dtype=np.float64)
@@ -938,17 +1405,27 @@ class AtomicOpacityTable:
         line_grad = np.ascontiguousarray(gfall_data["gam_rad"][mask], dtype=np.float64)
         line_gstark = np.ascontiguousarray(gfall_data["gam_stark"][mask], dtype=np.float64)
         line_gvdw = np.ascontiguousarray(gfall_data["gam_vdw"][mask], dtype=np.float64)
+        if "vdw_texp" in gfall_data:
+            line_vdw_texp = np.ascontiguousarray(gfall_data["vdw_texp"][mask], dtype=np.float64)
+        else:
+            line_vdw_texp = np.full(len(line_wl), 0.3, dtype=np.float64)
 
-        T_grid = np.array([
-            800.0, 1100.0, 1500.0, 2000.0, 2500.0, 3000.0, 3500.0, 4100.0, 4800.0,
-            5600.0, 6600.0, 7800.0, 9200.0, 11000.0, 13500.0, 16500.0, 20500.0, 26000.0
-        ], dtype=np.float64)
+        if abs(float(T_min) - 800.0) <= 1.0e-6 and abs(float(T_max) - 26000.0) <= 1.0e-6:
+            T_grid = np.array([
+                800.0, 1100.0, 1500.0, 2000.0, 2500.0, 3000.0, 3500.0, 4100.0, 4800.0,
+                5600.0, 6600.0, 7800.0, 9200.0, 11000.0, 13500.0, 16500.0, 20500.0, 26000.0
+            ], dtype=np.float64)
+        else:
+            t_lo = max(float(T_min), 100.0)
+            t_hi = max(float(T_max), t_lo + 1.0)
+            T_grid = np.geomspace(t_lo, t_hi, 18, dtype=np.float64)
         logP_grid = np.linspace(logP_min, logP_max, 16, dtype=np.float64)
 
         nT, nP = len(T_grid), len(logP_grid)
         n_atom_grid = np.zeros((nT, nP, 93, 3), dtype=np.float64)
         n_e_grid = np.zeros((nT, nP), dtype=np.float64)
         n_6_grid = np.zeros((nT, nP), dtype=np.float64)
+        n_h2_grid = np.zeros((nT, nP), dtype=np.float64)
         cutoff_grid = np.zeros((nT, nP), dtype=np.float64)
         u_part_grid = np.ones((nT, 93, 3), dtype=np.float64)
 
@@ -970,6 +1447,7 @@ class AtomicOpacityTable:
                 n_atom_grid[iT, iP] = st.n_atom
                 n_e_grid[iT, iP] = st.n_e
                 n_6_grid[iT, iP] = st.P_6 / (1.380649e-16 * T)
+                n_h2_grid[iT, iP] = st.n_mol.get("H2", 0.0)
                 # Cut off line wings below 1e-6 cm^2/g mass opacity (~1e-4 of continuum)
                 cutoff_grid[iT, iP] = max(1.0e-22, 1.0e-6 * st.rho)
 
@@ -984,6 +1462,7 @@ class AtomicOpacityTable:
             line_grad,
             line_gstark,
             line_gvdw,
+            line_vdw_texp,
             np.ascontiguousarray(ATOMIC_WEIGHTS[:93], dtype=np.float64),
             T_grid,
             n_atom_grid,
@@ -1020,7 +1499,33 @@ class AtomicOpacityTable:
             sh["lam_nm_flat"],
             sh["ln_prof_flat"],
         )
-        kappa_grid = kappa_heavy.astype(np.float64) + kappa_h
+        alk_tbls = get_allard_alkali_tables()
+        na_k_lo, na_k_hi, na_ln_sub = _resample_allard_to_wl(wl_arr, alk_tbls["na_wl_nm"], alk_tbls["na_ln_xsec"])
+        k_k_lo, k_k_hi, k_ln_sub = _resample_allard_to_wl(wl_arr, alk_tbls["k_wl_nm"], alk_tbls["k_ln_xsec"])
+        U0_na_tmax, _, _ = compute_atomic_partition_functions(float(alk_tbls["na_T"][-1]))
+        U0_k_tmax, _, _ = compute_atomic_partition_functions(float(alk_tbls["k_T"][-1]))
+        kappa_alkali = _compute_alkali_resonance_grid_numba(
+            wl_arr,
+            T_grid,
+            n_atom_grid,
+            n_e_grid,
+            n_h2_grid,
+            u_part_grid,
+            vmicro_kms * 1.0e5,
+            float(U0_na_tmax[11]),
+            float(U0_k_tmax[19]),
+            np.ascontiguousarray(alk_tbls["na_logP"], dtype=np.float64),
+            np.ascontiguousarray(alk_tbls["na_T"], dtype=np.float64),
+            na_k_lo,
+            na_k_hi,
+            na_ln_sub,
+            np.ascontiguousarray(alk_tbls["k_logP"], dtype=np.float64),
+            np.ascontiguousarray(alk_tbls["k_T"], dtype=np.float64),
+            k_k_lo,
+            k_k_hi,
+            k_ln_sub,
+        )
+        kappa_grid = kappa_heavy.astype(np.float64) + kappa_h + kappa_alkali
         ln_kappa_grid = np.log(np.maximum(kappa_grid, 1.0e-35)).astype(np.float32)
         if cache_path is not None:
             os.makedirs(cache_dir, exist_ok=True)
@@ -1039,21 +1544,33 @@ class AtomicOpacityTable:
     def evaluate(self, T: float, P_gas: float, lam_slice: Optional[slice] = None) -> np.ndarray:
         """Bilinear interpolation in (T, log10 P_gas) returning kappa_atom [cm^-1]."""
         lp = math.log10(max(P_gas, 1.0e-30))
-        iT = int(np.searchsorted(self.T_grid, T)) - 1
-        iT = max(0, min(iT, len(self.T_grid) - 2))
-        wT = (T - self.T_grid[iT]) / (self.T_grid[iT + 1] - self.T_grid[iT])
-        wT = max(0.0, min(1.0, wT))
+        nT = len(self.T_grid)
+        if nT <= 1 or T <= self.T_grid[0]:
+            iT0, iT1, wT = 0, 0, 0.0
+        elif T >= self.T_grid[-1]:
+            iT0, iT1, wT = nT - 1, nT - 1, 0.0
+        else:
+            iT0 = max(0, min(int(np.searchsorted(self.T_grid, T)) - 1, nT - 2))
+            iT1 = iT0 + 1
+            wT = (T - self.T_grid[iT0]) / max(self.T_grid[iT1] - self.T_grid[iT0], 1.0e-12)
+            wT = max(0.0, min(1.0, wT))
 
-        iP = int(np.searchsorted(self.logP_grid, lp)) - 1
-        iP = max(0, min(iP, len(self.logP_grid) - 2))
-        wP = (lp - self.logP_grid[iP]) / (self.logP_grid[iP + 1] - self.logP_grid[iP])
-        wP = max(0.0, min(1.0, wP))
+        nP = len(self.logP_grid)
+        if nP <= 1 or lp <= self.logP_grid[0]:
+            iP0, iP1, wP = 0, 0, 0.0
+        elif lp >= self.logP_grid[-1]:
+            iP0, iP1, wP = nP - 1, nP - 1, 0.0
+        else:
+            iP0 = max(0, min(int(np.searchsorted(self.logP_grid, lp)) - 1, nP - 2))
+            iP1 = iP0 + 1
+            wP = (lp - self.logP_grid[iP0]) / max(self.logP_grid[iP1] - self.logP_grid[iP0], 1.0e-12)
+            wP = max(0.0, min(1.0, wP))
 
         sl = slice(None) if lam_slice is None else lam_slice
         ln_k = (
-            (1.0 - wT) * (1.0 - wP) * self.ln_kappa_grid[iT, iP, sl]
-            + wT * (1.0 - wP) * self.ln_kappa_grid[iT + 1, iP, sl]
-            + (1.0 - wT) * wP * self.ln_kappa_grid[iT, iP + 1, sl]
-            + wT * wP * self.ln_kappa_grid[iT + 1, iP + 1, sl]
+            (1.0 - wT) * (1.0 - wP) * self.ln_kappa_grid[iT0, iP0, sl]
+            + wT * (1.0 - wP) * self.ln_kappa_grid[iT1, iP0, sl]
+            + (1.0 - wT) * wP * self.ln_kappa_grid[iT0, iP1, sl]
+            + wT * wP * self.ln_kappa_grid[iT1, iP1, sl]
         )
         return np.exp(ln_k)

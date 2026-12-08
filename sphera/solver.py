@@ -3,12 +3,13 @@
 from dataclasses import dataclass
 import math
 import time
-from typing import Callable, Dict, List, Optional, Tuple
+from types import SimpleNamespace
+from typing import Dict, List, Optional, Tuple, Union
 import numpy as np
 
 from .abundances import AbundanceTable
 from .atomic_opacity import AtomicOpacityTable
-from .constants import G_GRAV, M_SUN, PI, SIGMA_SB
+from .constants import G_GRAV, M_SUN, SIGMA_SB
 from .continuum import compute_continuum_opacity
 from .convection_hse import (
     ALPHA_MLT,
@@ -18,14 +19,15 @@ from .convection_hse import (
     henyey_mlt_point,
     henyey_mlt_point_and_dnabla,
     integrate_spherical_hse,
+    resolve_alpha_mlt,
 )
 from .cpu_kernels import (
     HAS_NUMBA as HAS_CPU_NUMBA,
+    L_CONT_STRIDE,
     LayerGridIndexCache,
     opacity_all_layers_cpu_numba,
     pack_layer_params,
     pack_single_layer_into,
-    planck_all_layers_cpu_numba,
     rosseland_single_layer_cpu_numba,
 )
 from .eos_chemistry import EOSState, EOSSolver
@@ -89,6 +91,10 @@ class AtmosphereModel:
     T_init: Optional[np.ndarray] = None
     tau_500: Optional[np.ndarray] = None
     opacity_breakdown: Optional[Dict[str, np.ndarray]] = None
+    q_rad: Optional[np.ndarray] = None
+    q_thermal: Optional[np.ndarray] = None
+    alpha_mlt: float = ALPHA_MLT
+    alpha_mlt_source: str = "fixed"
 
 class OpacityEngine:
     """Combines continuum, atomic gfall Voigt, and ExoMol molecular OS opacities."""
@@ -116,6 +122,7 @@ class OpacityEngine:
         self._mol_names = list(mol_tables.keys())
         self._Nmol = len(self._mol_names)
         cont_logT_grid, cont_table = get_continuum_grid_table(self.wl_full_nm)
+        self._cont_logT_grid = np.ascontiguousarray(cont_logT_grid, dtype=np.float64)
         self._cont_table = np.ascontiguousarray(cont_table, dtype=np.float32)
         self._idx_cache = LayerGridIndexCache(atomic_table, self._mol_names, mol_tables, cont_logT_grid)
 
@@ -169,7 +176,7 @@ class OpacityEngine:
             self._mol_off_s4 = self._mol_off
 
         n_m_alloc = max(self._Nmol, 1)
-        self._h_p1 = np.zeros((1, 48), dtype=np.float64)
+        self._h_p1 = np.zeros((1, L_CONT_STRIDE), dtype=np.float64)
         self._h_ai1 = np.zeros((1, 7), dtype=np.int32)
         self._h_cw1 = np.zeros((1, N_CONT_CHANNELS), dtype=np.float64)
         self._h_ca1 = np.zeros((1, N_CONT_CHANNELS), dtype=np.int32)
@@ -196,11 +203,15 @@ class OpacityEngine:
         if not HAS_CPU_NUMBA:
             return
         T_vals = sorted({max(float(t), 100.0) for t in T_arr})
+        T_set = set(T_vals)
+        stale = [key for key in self._hse_dbdt_cache if key[1] == stride and key[0] not in T_set]
+        for key in stale:
+            del self._hse_dbdt_cache[key]
         missing = [t for t in T_vals if (t, stride) not in self._hse_dbdt_cache]
         if not missing:
             return
         wl_sub, _ = self._get_subgrid(stride)
-        _, dBdT = planck_all_layers_cpu_numba(wl_sub, np.array(missing, dtype=np.float64))
+        _, dBdT = planck_lambda_and_dBdT(wl_sub, np.array(missing, dtype=np.float64))
         for idx, t in enumerate(missing):
             self._hse_dbdt_cache[(t, stride)] = np.ascontiguousarray(dBdT[idx], dtype=np.float64)
 
@@ -217,7 +228,9 @@ class OpacityEngine:
         """Return (kappa_vol [cm^-1], sigma_vol [cm^-1]) on wl_full_nm[::stride]."""
         sl = slice(None, None, stride)
         wl_sub = self.wl_full_nm[sl]
-        kappa, sigma = compute_continuum_opacity(wl_sub, eos_state)
+        kappa, sigma = compute_continuum_opacity(
+            wl_sub, eos_state, cont_grid=(self.wl_full_nm, self._cont_logT_grid, self._cont_table)
+        )
 
         if self.atomic_table is not None:
             kappa = kappa + self.atomic_table.evaluate(T, P_gas, lam_slice=sl)
@@ -325,6 +338,7 @@ def _build_starting_model(
     mass_msun: float,
     tau_ross: np.ndarray,
     opacity_engine: OpacityEngine,
+    alpha_mlt: float = ALPHA_MLT,
 ) -> HSEStructure:
     """Construct MARCS-style spherical gray radiative + convective-adiabatic starting model."""
     Nd = len(tau_ross)
@@ -384,14 +398,14 @@ def _build_starting_model(
 
             if nabla_rad > nad_m and tau_ross[k] > 0.05:
                 f_rad_diff = rad_pref * nabla_rad
-                f_conv_0, _ = henyey_mlt_point(Tm, Pm, rhom, cpm, Qm, nad_m, gm, chim, nabla_rad)
+                f_conv_0, _ = henyey_mlt_point(Tm, Pm, rhom, cpm, Qm, nad_m, gm, chim, nabla_rad, alpha_mlt=alpha_mlt)
                 if f_rad_diff + f_conv_0 > f_req:
                     lo = max(0.02, nad_m * 0.999)
                     hi = nabla_rad
                     for _b in range(36):
                         mid = 0.5 * (lo + hi)
                         fr = rad_pref * mid
-                        fc, _ = henyey_mlt_point(Tm, Pm, rhom, cpm, Qm, nad_m, gm, chim, mid)
+                        fc, _ = henyey_mlt_point(Tm, Pm, rhom, cpm, Qm, nad_m, gm, chim, mid, alpha_mlt=alpha_mlt)
                         if fr + fc > f_req:
                             hi = mid
                         else:
@@ -406,7 +420,7 @@ def _build_starting_model(
                     for _b in range(36):
                         mid = 0.5 * (lo + hi)
                         fr = rad_pref * mid
-                        fc, _ = henyey_mlt_point(Tm, Pm, rhom, cpm, Qm, nad_m, gm, chim, mid)
+                        fc, _ = henyey_mlt_point(Tm, Pm, rhom, cpm, Qm, nad_m, gm, chim, mid, alpha_mlt=alpha_mlt)
                         if fr + fc > f_req:
                             hi = mid
                         else:
@@ -436,7 +450,6 @@ def _build_starting_model(
 
 def _compute_hybrid_residual(
     T: np.ndarray,
-    P_gas: np.ndarray,
     r: np.ndarray,
     R1: float,
     Teff: float,
@@ -444,7 +457,7 @@ def _compute_hybrid_residual(
     rt: RTResult,
     F_conv_mid: np.ndarray,
 ) -> Tuple[np.ndarray, float, float]:
-    """Compute 72-element hybrid residual (divergence for k<=k_switch, luminosity flux for m>=k_switch)."""
+    """Compute Nd-element hybrid residual (divergence for k<=k_switch, luminosity flux for m>=k_switch)."""
     Nd = len(T)
     flux_target = SIGMA_SB * (Teff ** 4)
 
@@ -488,15 +501,22 @@ def _compute_convective_jacobian(
     chi_ross: np.ndarray,
     mass_g: float,
     q_thermal: np.ndarray,
+    alpha_mlt: float = ALPHA_MLT,
+    g_rad: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """Exact analytical + Tm-chain-rule Jacobian of convective contributions to the 72-element residual."""
+    """Exact analytical + Tm-chain-rule Jacobian of convective contributions to the N-layer residual."""
     Nd = len(T)
     J_conv = np.zeros((Nd, Nd), dtype=np.float64)
 
     flux_target = SIGMA_SB * (Teff ** 4)
     r_mid = 0.5 * (r[:-1] + r[1:])
+    dr_mid = np.maximum(r[:-1] - r[1:], 1.0)
+    dr_cell = np.empty(Nd, dtype=np.float64)
+    dr_cell[0] = 0.5 * dr_mid[0]
+    dr_cell[1:-1] = 0.5 * (dr_mid[:-1] + dr_mid[1:])
+    dr_cell[-1] = 0.5 * dr_mid[-1]
 
-    for m in range(k_switch, Nd - 1):
+    for m in range(0, Nd - 1):
         dlnP = math.log(max(P_gas[m + 1] / P_gas[m], 1.0e-8))
         if dlnP <= 1.0e-8:
             continue
@@ -511,25 +531,62 @@ def _compute_convective_jacobian(
         nad_m = 0.5 * (eos_states[m].nabla_ad + eos_states[m + 1].nabla_ad)
         chim = math.sqrt(chi_ross[m] * chi_ross[m + 1])
         gm = G_GRAV * mass_g / (r_mid[m] * r_mid[m])
+        if g_rad is not None:
+            gm = max(gm - 0.5 * (float(g_rad[m]) + float(g_rad[m + 1])), 0.05 * gm)
 
-        fc, _, dF_dnab = henyey_mlt_point_and_dnabla(Tm, Pm, rhom, cpm, Qm, nad_m, gm, chim, nabla_T)
+        fc, _, dF_dnab = henyey_mlt_point_and_dnabla(
+            Tm, Pm, rhom, cpm, Qm, nad_m, gm, chim, nabla_T, alpha_mlt=alpha_mlt
+        )
         if fc <= 0.0:
             continue
 
         dTm = 1.0e-5 * Tm
-        fc_tp, _ = henyey_mlt_point(Tm + dTm, Pm, rhom, cpm, Qm, nad_m, gm, chim, nabla_T)
-        fc_tm, _ = henyey_mlt_point(Tm - dTm, Pm, rhom, cpm, Qm, nad_m, gm, chim, nabla_T)
+        fc_tp, _ = henyey_mlt_point(Tm + dTm, Pm, rhom, cpm, Qm, nad_m, gm, chim, nabla_T, alpha_mlt=alpha_mlt)
+        fc_tm, _ = henyey_mlt_point(Tm - dTm, Pm, rhom, cpm, Qm, nad_m, gm, chim, nabla_T, alpha_mlt=alpha_mlt)
         dF_dTm = (fc_tp - fc_tm) / (2.0 * dTm)
 
         dfc_dTlo = dF_dnab * (-1.0 / (T_lo * dlnP)) + dF_dTm * (0.5 * Tm / T_lo)
         dfc_dThi = dF_dnab * (1.0 / (T_hi * dlnP)) + dF_dTm * (0.5 * Tm / T_hi)
 
-        scale_row = ((r_mid[m] / R1) ** 2) / flux_target
-        row_idx = m + 1
-        J_conv[row_idx, m] += scale_row * dfc_dTlo
-        J_conv[row_idx, m + 1] += scale_row * dfc_dThi
+        # Flux row (m >= k_switch)
+        if m >= k_switch:
+            scale_row = ((r_mid[m] / R1) ** 2) / flux_target
+            row_idx = m + 1
+            J_conv[row_idx, m] += scale_row * dfc_dTlo
+            J_conv[row_idx, m + 1] += scale_row * dfc_dThi
+
+        # Divergence rows (k <= k_switch)
+        if m <= k_switch:
+            s_m = -((r_mid[m] / r[m]) ** 2) / (
+                max(dr_cell[m], 1.0) * max(float(q_thermal[m]), 1.0e-30)
+            )
+            J_conv[m, m] += s_m * dfc_dTlo
+            J_conv[m, m + 1] += s_m * dfc_dThi
+        if m + 1 <= k_switch:
+            s_mp1 = ((r_mid[m] / r[m + 1]) ** 2) / (
+                max(dr_cell[m + 1], 1.0) * max(float(q_thermal[m + 1]), 1.0e-30)
+            )
+            J_conv[m + 1, m] += s_mp1 * dfc_dTlo
+            J_conv[m + 1, m + 1] += s_mp1 * dfc_dThi
 
     return J_conv
+
+
+def _solve_lm_step(J_scaled: np.ndarray, res: np.ndarray, lm_damp: float) -> np.ndarray:
+    """Solve J_scaled * du = -res with row-equilibrated diagonal damping (no J^T J squaring)."""
+    Nd = len(res)
+    row_scale = np.maximum(np.linalg.norm(J_scaled, axis=1), 1.0e-12)
+    J_eq = J_scaled / row_scale[:, None]
+    r_eq = res / row_scale
+
+    diag_j = np.diag(J_eq)
+    diag_mag = np.maximum(np.abs(diag_j), 1.0e-2)
+    diag_sign = np.where(diag_j < 0.0, -1.0, 1.0)
+    A_mat = J_eq + float(lm_damp) * np.diag(diag_sign * diag_mag)
+    try:
+        return np.linalg.solve(A_mat, -r_eq)
+    except np.linalg.LinAlgError:
+        return np.linalg.lstsq(A_mat + 1.0e-2 * np.eye(Nd, dtype=np.float64), -r_eq, rcond=None)[0]
 
 
 def solve_model_atmosphere(
@@ -543,9 +600,16 @@ def solve_model_atmosphere(
     mol_tables: Dict[str, MolecularOpacityTable],
     mass_msun: float = 1.0,
     use_gpu: bool = True,
+    alpha_mlt: Union[float, str] = ALPHA_MLT,
+    n_layers: int = 72,
 ) -> AtmosphereModel:
     """Solve coupled 1D spherical OS stellar model atmosphere in two wavelength stages."""
     t_start = time.time()
+    n_layers_i = int(n_layers)
+    if not (20 <= n_layers_i <= 256):
+        raise ValueError(f"n_layers must be in [20, 256], got {n_layers}")
+    alpha_val, alpha_src = resolve_alpha_mlt(alpha_mlt, Teff, logg, abund.m_h)
+    print(f"[Conv] alpha_MLT = {alpha_val:.3f} ({alpha_src})")
     eos = EOSSolver(abund)
     using_gpu = bool(use_gpu and gpu_available())
     if using_gpu:
@@ -554,15 +618,20 @@ def solve_model_atmosphere(
     else:
         opacity_engine = OpacityEngine(wl_full_nm, eos, atomic_table, mol_tables)
 
-    log_tau_ross, tau_ross = build_tau_ross_grid(72)
+    log_tau_ross, tau_ross = build_tau_ross_grid(n_layers_i)
     Nd = len(tau_ross)
+    dlogtau = float(np.median(np.abs(np.diff(log_tau_ross))))
+    smooth_thresh = 0.04 * Teff * ((dlogtau / 0.125) ** 2)
     mass_g = mass_msun * M_SUN
     # Switch between divergence equations (tau <= 0.025) and spherical luminosity equations
     k_switch = int(np.searchsorted(tau_ross, 0.025))
     k_switch = max(10, min(k_switch, Nd - 10))
 
-    print(f"[Solver] Constructing spherical gray + convective-adiabatic starting model (Teff={Teff:.0f} K, logg={logg:.2f})...")
-    hse = _build_starting_model(Teff, logg, mass_msun, tau_ross, opacity_engine)
+    print(
+        f"[Solver] Constructing spherical gray + convective-adiabatic starting model "
+        f"(Teff={Teff:.0f} K, logg={logg:.2f}, N_layers={Nd})..."
+    )
+    hse = _build_starting_model(Teff, logg, mass_msun, tau_ross, opacity_engine, alpha_mlt=alpha_val)
     T_init_start = hse.T.copy()
     T = hse.T.copy()
     P_gas = hse.P_gas.copy()
@@ -590,6 +659,7 @@ def solve_model_atmosphere(
         chi_cur: np.ndarray,
         max_fc_ref: float,
         lim: float,
+        g_rad_cur: Optional[np.ndarray] = None,
     ) -> np.ndarray:
         dT_loc = dT_in.copy()
         mr = float(np.max(np.abs(dT_loc / T_base)))
@@ -598,12 +668,20 @@ def solve_model_atmosphere(
         fc_cap = max(10.0 * flux_target_bol, 5.0 * max_fc_ref)
         for _g in range(7):
             T_try = np.maximum(T_base + dT_loc, T_floor)
-            if np.max(np.abs(np.diff(T_try[:k_switch], 2))) > 0.04 * Teff:
+            if np.max(np.abs(np.diff(T_try[:k_switch], 2))) > smooth_thresh:
                 T_sm = T_try.copy()
                 T_sm[1 : k_switch] = 0.15 * T_try[0 : k_switch - 1] + 0.70 * T_try[1 : k_switch] + 0.15 * T_try[2 : k_switch + 1]
                 T_try = T_sm
             fc_try, _, _, _ = compute_convection_profile(
-                T_try, P_cur, r_cur, eos_cur, chi_cur, mass_g, k_min_conv=k_switch
+                T_try,
+                P_cur,
+                r_cur,
+                eos_cur,
+                chi_cur,
+                mass_g,
+                alpha_mlt=alpha_val,
+                k_min_conv=0,
+                g_rad=g_rad_cur,
             )
             if float(np.max(fc_try)) <= fc_cap or _g == 6:
                 return T_try
@@ -618,7 +696,7 @@ def solve_model_atmosphere(
             wl_sub_gpu, w_sub_gpu = opacity_engine.get_subgrid_gpu(stride)
         print(f"[Solver] === {stage_name}: N_lambda={len(wl_sub):,} ===")
 
-        hse_stride = max(stride, 4)
+        hse_stride = stride
 
         def _ross_stage(_k: int, T_k: float, P_k: float) -> Tuple[EOSState, float]:
             return opacity_engine.rosseland_at_tp(T_k, P_k, stride=hse_stride, with_thermo=False)
@@ -642,7 +720,6 @@ def solve_model_atmosphere(
         chi_ross_prev: Optional[np.ndarray] = None
         max_fc_prev = 0.0
         J_scaled_prev: Optional[np.ndarray] = None
-        diag_scale_prev: Optional[np.ndarray] = None
         res_prev: Optional[np.ndarray] = None
         reject_count = 0
         accepted_iters = 0
@@ -671,7 +748,7 @@ def solve_model_atmosphere(
             eos_states = hse.eos_states
             rho = np.array([st.rho for st in eos_states], dtype=np.float64)
 
-            # 2) Opacity evaluation across all 72 layers + Planck + Rosseland
+            # 2) Opacity evaluation across all Nd layers + Planck + Rosseland
             # 3) Solve 1D spherical Feautrier + ALI scattering RT
             if using_gpu:
                 kappa_gpu, sigma_gpu = opacity_engine.all_layers_gpu(T, P_gas, eos_states, stride=stride)
@@ -696,19 +773,20 @@ def solve_model_atmosphere(
 
             # 4) Henyey MLT convection (gated to photosphere/interior m >= k_switch)
             F_conv_mid, _, F_conv_layer_cur, v_conv_layer_cur = compute_convection_profile(
-                T, P_gas, r, eos_states, chi_ross, mass_g, k_min_conv=k_switch
+                T, P_gas, r, eos_states, chi_ross, mass_g, alpha_mlt=alpha_val, k_min_conv=0, g_rad=g_rad
             )
 
-            # 5) Hybrid 72-equation residual
+            # 5) Hybrid Nd-equation residual
             res, max_div_err, max_flux_err = _compute_hybrid_residual(
-                T, P_gas, r, hse.R1, Teff, k_switch, rt, F_conv_mid
+                T, r, hse.R1, Teff, k_switch, rt, F_conv_mid
             )
             score = max(max_flux_err, 0.5 * max_div_err)
 
+            t_tau1_it = float(np.interp(0.0, log_tau_ross, T))
             print(
                 f"  iter {eval_it:2d}: max|div|={max_div_err*100:6.2f}%  "
                 f"max|flux|={max_flux_err*100:6.2f}%  "
-                f"T_top={T[0]:.1f} K  T(tau=1)={T[55]:.1f} K  z0/R1={(r[0]-hse.R1)/hse.R1:.3f}"
+                f"T_top={T[0]:.1f} K  T(tau=1)={t_tau1_it:.1f} K  z0/R1={(r[0]-hse.R1)/hse.R1:.3f}"
             )
 
             if score < best_score:
@@ -725,10 +803,18 @@ def solve_model_atmosphere(
                         if using_gpu
                         else rt.H_surf_lam.copy()
                     )
+                    rt_cpu = SimpleNamespace(
+                        g_rad=rt.g_rad.copy(),
+                        F_rad_mid=rt.F_rad_mid.copy(),
+                        pradk=float(rt.pradk),
+                        P_rad=rt.P_rad.copy(),
+                        q_rad=rt.q_rad.copy(),
+                        q_thermal=rt.q_thermal.copy(),
+                    )
                     best_stage2_state = (
                         hse,
                         chi_ross.copy(),
-                        rt,
+                        rt_cpu,
                         F_conv_mid.copy(),
                         F_conv_layer_cur.copy(),
                         v_conv_layer_cur.copy(),
@@ -736,6 +822,11 @@ def solve_model_atmosphere(
                         max_flux_err,
                         h_surf_cpu,
                     )
+
+            if eval_it >= 2 and max_flux_err < tol_flux and max_div_err < max(tol_flux * 3.0, 1.0e-2):
+                print(f"[Solver] {stage_name} converged in {eval_it} iterations!")
+                stage_converged = True
+                break
 
             # Adaptive Levenberg-Marquardt backtracking when a step degrades residual or spikes violently
             bad_step = (
@@ -753,11 +844,7 @@ def solve_model_atmosphere(
                     break
                 lm_damp = min(lm_damp * 5.0, 100.0)
                 step_scale = max(step_scale * 0.5, 0.02)
-                A_back = J_scaled_prev + lm_damp * np.diag(diag_scale_prev)  # type: ignore
-                try:
-                    du_back = np.linalg.solve(A_back, -res_prev)  # type: ignore
-                except np.linalg.LinAlgError:
-                    du_back = np.linalg.lstsq(A_back + 1.0e-2 * np.eye(Nd), -res_prev, rcond=None)[0]  # type: ignore
+                du_back = _solve_lm_step(J_scaled_prev, res_prev, lm_damp)  # type: ignore
                 dT_back = du_back * T_prev * step_scale
                 lim = max_rel_step * step_scale
                 T = _apply_dT_safe(
@@ -769,6 +856,7 @@ def solve_model_atmosphere(
                     chi_ross_prev,    # type: ignore
                     max_fc_prev,
                     lim,
+                    g_rad_cur=g_rad_prev,
                 )
                 P_gas = P_prev.copy()
                 r = r_prev.copy()
@@ -777,17 +865,13 @@ def solve_model_atmosphere(
                 continue
 
             accepted_iters += 1
-            if max_flux_err < tol_flux and max_div_err < max(tol_flux * 3.0, 1.0e-2) and accepted_iters >= 2:
-                print(f"[Solver] {stage_name} converged in {eval_it} iterations!")
-                stage_converged = True
-                break
 
             reject_count = 0
             lm_damp = max(lm_damp * 0.5, 5.0e-4)
             step_scale = min(step_scale * 1.25, 1.0)
             g_rad_next = 0.5 * g_rad + 0.5 * np.clip(rt.g_rad, 0.0, 0.90 * G_GRAV * mass_g / (r * r))
 
-            # 6) Assemble 72x72 radiative VEF + convective Jacobian
+            # 6) Assemble Nd x Nd radiative VEF + convective Jacobian
             if using_gpu:
                 J_rad = build_vef_jacobian_gpu(
                     np.ascontiguousarray(r, dtype=np.float64),
@@ -796,13 +880,14 @@ def solve_model_atmosphere(
                     int(k_switch),
                     kappa_gpu,
                     sigma_gpu,
-                    rt.B_lam_gpu,
                     rt.dBdT_lam_gpu,
                     rt.J_lam_gpu,
                     rt.K_lam_gpu,
                     rt.H_surf_lam_gpu,
                     w_sub_gpu,
                     np.maximum(rt.q_thermal, 1.0e-30),
+                    B_lam_gpu=B_lam_gpu,
+                    dln_chi_dT_gpu=None,
                 )
             else:
                 dln_chi_dT = np.zeros((1, 1), dtype=np.float64)
@@ -824,21 +909,29 @@ def solve_model_atmosphere(
                     SIGMA_SB,
                 )
             J_conv = _compute_convective_jacobian(
-                T, P_gas, r, hse.R1, Teff, k_switch, eos_states, chi_ross, mass_g, rt.q_thermal
+                T,
+                P_gas,
+                r,
+                hse.R1,
+                Teff,
+                k_switch,
+                eos_states,
+                chi_ross,
+                mass_g,
+                rt.q_thermal,
+                alpha_mlt=alpha_val,
+                g_rad=g_rad,
             )
             J_tot = J_rad + J_conv
 
             J_scaled = J_tot * T[None, :]
-            diag_scale = np.maximum(np.abs(np.diag(J_scaled)), 1.0e-2)
-            A_mat = J_scaled + lm_damp * np.diag(diag_scale)
-            try:
-                du = np.linalg.solve(A_mat, -res)
-            except np.linalg.LinAlgError:
-                du = np.linalg.lstsq(A_mat + 1.0e-2 * np.eye(Nd), -res, rcond=None)[0]
+            du = _solve_lm_step(J_scaled, res, lm_damp)
 
             dT = du * T * step_scale
             max_fc_cur = float(np.max(F_conv_mid))
-            T_new = _apply_dT_safe(T, dT, P_gas, r, eos_states, chi_ross, max_fc_cur, max_rel_step)
+            T_new = _apply_dT_safe(
+                T, dT, P_gas, r, eos_states, chi_ross, max_fc_cur, max_rel_step, g_rad_cur=g_rad
+            )
 
             prev_score = score
             T_prev = T.copy()
@@ -849,13 +942,12 @@ def solve_model_atmosphere(
             chi_ross_prev = chi_ross.copy()
             max_fc_prev = max_fc_cur
             J_scaled_prev = J_scaled
-            diag_scale_prev = diag_scale
             res_prev = res.copy()
 
             max_dT_abs = float(np.max(np.abs(T_new - T)))
             T = T_new
             g_rad = g_rad_next
-            if step_scale >= 0.5 and max_dT_abs < tol_dT and max_flux_err < tol_flux * 1.5 and max_div_err < 1.5e-2:
+            if step_scale >= 0.5 and max_dT_abs < tol_dT and max_flux_err < tol_flux and max_div_err < max(tol_flux * 3.0, 1.0e-2):
                 print(f"[Solver] {stage_name} reached dT={max_dT_abs:.2f} K < {tol_dT:.2f} K.")
                 stage_converged = True
                 break
@@ -897,9 +989,9 @@ def solve_model_atmosphere(
         v_sound = np.array([st.v_sound for st in eos_states], dtype=np.float64)
     else:
         def _ross_final(_k: int, T_k: float, P_k: float) -> Tuple[EOSState, float]:
-            return opacity_engine.rosseland_at_tp(T_k, P_k, stride=4, with_thermo=False)
+            return opacity_engine.rosseland_at_tp(T_k, P_k, stride=1, with_thermo=False)
 
-        opacity_engine.prepare_hse_cache(T, stride=4)
+        opacity_engine.prepare_hse_cache(T, stride=1)
         hse = integrate_spherical_hse(
             T,
             tau_ross,
@@ -938,23 +1030,23 @@ def solve_model_atmosphere(
             rt_final = solve_spherical_rt(r, T, rho, wl_full_nm, w_full, kappa_f, sigma_f, B_lam=B_full, dBdT_lam=dBdT_full)
             H_surf_lam_cpu = rt_final.H_surf_lam
         F_conv_mid, _, F_conv_layer, v_conv_layer = compute_convection_profile(
-            T, P_gas, r, eos_states, chi_ross, mass_g, k_min_conv=k_switch
+            T, P_gas, r, eos_states, chi_ross, mass_g, alpha_mlt=alpha_val, k_min_conv=0, g_rad=g_rad
         )
         _, max_div_err, max_flux_err = _compute_hybrid_residual(
-            T, P_gas, r, hse.R1, Teff, k_switch, rt_final, F_conv_mid
+            T, r, hse.R1, Teff, k_switch, rt_final, F_conv_mid
         )
 
+    cont_grid = (opacity_engine.wl_full_nm, opacity_engine._cont_logT_grid, opacity_engine._cont_table)
     wl_500 = np.array([500.0], dtype=np.float64)
     chi5_vol = np.empty(Nd, dtype=np.float64)
     for k in range(Nd):
-        kap5, sig5 = compute_continuum_opacity(wl_500, eos_states[k])
+        kap5, sig5 = compute_continuum_opacity(wl_500, eos_states[k], cont_grid=cont_grid)
         chi5_vol[k] = float(kap5[0] + sig5[0])
-    ln_t72 = np.log(tau_ross)
-    f5 = tau_ross * chi5_vol / np.maximum(rho * chi_ross, 1.0e-35)
+    g5 = chi5_vol / np.maximum(rho * chi_ross, 1.0e-35)
     tau_500_arr = np.empty(Nd, dtype=np.float64)
-    tau_500_arr[0] = f5[0]
+    tau_500_arr[0] = tau_ross[0] * g5[0]
     for k in range(1, Nd):
-        tau_500_arr[k] = tau_500_arr[k - 1] + 0.5 * (ln_t72[k] - ln_t72[k - 1]) * (f5[k - 1] + f5[k])
+        tau_500_arr[k] = tau_500_arr[k - 1] + 0.5 * (g5[k - 1] + g5[k]) * (tau_ross[k] - tau_ross[k - 1])
     
     target_lgtau = (-4.0, -1.0, 0.0, 1.0)
     sel_indices = sorted({int(np.argmin(np.abs(log_tau_ross - lg_t))) for lg_t in target_lgtau})
@@ -972,7 +1064,7 @@ def solve_model_atmosphere(
         tk = float(T[k_idx])
         pk = float(P_gas[k_idx])
         stk = eos_states[k_idx]
-        kc, sc = compute_continuum_opacity(wl_bd, stk)
+        kc, sc = compute_continuum_opacity(wl_bd, stk, cont_grid=cont_grid)
         kap_cont_bd[i_s] = kc
         sig_scat_bd[i_s] = sc
         if atomic_table is not None:
@@ -996,10 +1088,12 @@ def solve_model_atmosphere(
     }
 
     status_str = "CONVERGED" if stage2_converged else "NOT CONVERGED"
+    t_tau1_fin = float(np.interp(0.0, log_tau_ross, T))
+    logpg_tau1_fin = float(np.interp(0.0, log_tau_ross, np.log10(np.maximum(P_gas, 1.0e-30))))
     print(
         f"[Solver] Complete in {time.time() - t_start:.1f}s ({total_iters} iters) [{status_str}]: "
         f"max|div|={max_div_err*100:.2f}%, max|flux|={max_flux_err*100:.2f}%, "
-        f"T(tau=1)={T[55]:.1f} K, logPg(tau=1)={math.log10(P_gas[55]):.3f}"
+        f"T(tau=1)={t_tau1_fin:.1f} K, logPg(tau=1)={logpg_tau1_fin:.3f}"
     )
 
     return AtmosphereModel(
@@ -1038,4 +1132,8 @@ def solve_model_atmosphere(
         T_init=T_init_start,
         tau_500=tau_500_arr,
         opacity_breakdown=opacity_breakdown_data,
+        q_rad=rt_final.q_rad.copy(),
+        q_thermal=rt_final.q_thermal.copy(),
+        alpha_mlt=alpha_val,
+        alpha_mlt_source=alpha_src,
     )

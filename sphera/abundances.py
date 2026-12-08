@@ -1,24 +1,20 @@
 """Solar reference abundances (Grevesse, Asplund & Sauval 2007) and abundance scaling."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import math
 from typing import Dict, Optional
 import numpy as np
 
-ELEMENT_SYMBOLS = [
-    "",
-    "H", "He", "Li", "Be", "B", "C", "N", "O", "F", "Ne",
-    "Na", "Mg", "Al", "Si", "P", "S", "Cl", "Ar", "K", "Ca",
-    "Sc", "Ti", "V", "Cr", "Mn", "Fe", "Co", "Ni", "Cu", "Zn",
-    "Ga", "Ge", "As", "Se", "Br", "Kr", "Rb", "Sr", "Y", "Zr",
-    "Nb", "Mo", "Tc", "Ru", "Rh", "Pd", "Ag", "Cd", "In", "Sn",
-    "Sb", "Te", "I", "Xe", "Cs", "Ba", "La", "Ce", "Pr", "Nd",
-    "Pm", "Sm", "Eu", "Gd", "Tb", "Dy", "Ho", "Er", "Tm", "Yb",
-    "Lu", "Hf", "Ta", "W", "Re", "Os", "Ir", "Pt", "Au", "Hg",
-    "Tl", "Pb", "Bi", "Po", "At", "Rn", "Fr", "Ra", "Ac", "Th",
-    "Pa", "U", "Np", "Pu", "Am", "Cm", "Bk", "Cf", "Es",
-]
-
-SYMBOL_TO_Z: Dict[str, int] = {sym: z for z, sym in enumerate(ELEMENT_SYMBOLS) if z > 0}
+# Solar isotopic ratios & Ti isotopic fractions (Grevesse et al. 2007; Asplund et al. 2009; IUPAC)
+SOLAR_C12_C13 = 89.0
+SOLAR_O16_O18 = 500.0
+SOLAR_TI_ISOTOPES: Dict[int, float] = {
+    46: 0.0825,
+    47: 0.0744,
+    48: 0.7372,
+    49: 0.0541,
+    50: 0.0518,
+}
 
 # Alpha elements per MARCS (Gustafsson et al. 2008, Section 4, p. 955)
 ALPHA_ELEMENTS = frozenset({8, 10, 12, 14, 16, 18, 20, 22})
@@ -75,6 +71,25 @@ class AbundanceTable:
     y_mass: float                # Helium mass fraction Y
     z_mass: float                # Metal mass fraction Z
     c_to_o: float                # C/O number ratio
+    c12_c13: float = SOLAR_C12_C13
+    o16_o18: float = SOLAR_O16_O18
+    ti_isotopes: Dict[int, float] = field(default_factory=lambda: dict(SOLAR_TI_ISOTOPES))
+
+
+def _normalize_ti_isotopes(ti_isotopes: Optional[Dict[int, float]]) -> Dict[int, float]:
+    """Validate and normalize Ti isotopic fractions across mass numbers 46..50."""
+    if ti_isotopes is None:
+        return dict(SOLAR_TI_ISOTOPES)
+    raw: Dict[int, float] = {}
+    for m in (46, 47, 48, 49, 50):
+        v = float(ti_isotopes.get(m, 0.0))
+        if not math.isfinite(v) or v < 0.0:
+            raise ValueError(f"ti_isotopes[{m}] must be finite and non-negative, got {v!r}.")
+        raw[m] = v
+    tot = sum(raw.values())
+    if not math.isfinite(tot) or tot <= 0.0:
+        raise ValueError("ti_isotopes fractions must have a strictly positive finite sum over mass numbers 46..50.")
+    return {m: v / tot for m, v in raw.items()}
 
 
 def build_abundances(
@@ -82,6 +97,9 @@ def build_abundances(
     alpha_m: float = 0.0,
     c_m: float = 0.0,
     o_m: Optional[float] = None,
+    c12_c13: float = SOLAR_C12_C13,
+    o16_o18: float = SOLAR_O16_O18,
+    ti_isotopes: Optional[Dict[int, float]] = None,
 ) -> AbundanceTable:
     """Construct scaled elemental abundances from solar GAS07 composition.
 
@@ -91,6 +109,11 @@ def build_abundances(
     changing ``[O/M]`` relative to metallicity while other alpha elements keep
     ``alpha_m`` (yielding ``[O/alpha] = o_m - alpha_m``).
     """
+    for lbl, val in (("m_h", m_h), ("alpha_m", alpha_m), ("c_m", c_m)):
+        if not math.isfinite(float(val)):
+            raise ValueError(f"{lbl} must be finite, got {val!r}.")
+    if o_m is not None and not math.isfinite(float(o_m)):
+        raise ValueError(f"o_m must be finite, got {o_m!r}.")
     log_eps = SOLAR_LOG_EPS.copy()
     for z in range(3, 100):
         if log_eps[z] <= -90.0:
@@ -126,6 +149,12 @@ def build_abundances(
     z_mass = max(0.0, 1.0 - x_mass - y_mass)
     c_to_o = float(ratio_to_h[6] / ratio_to_h[8]) if ratio_to_h[8] > 0.0 else 0.0
 
+    c13_ratio = float(c12_c13)
+    o18_ratio = float(o16_o18)
+    if not (math.isfinite(c13_ratio) and c13_ratio > 0.0) or not (math.isfinite(o18_ratio) and o18_ratio > 0.0):
+        raise ValueError("Isotopic ratios c12_c13 and o16_o18 must be finite and strictly positive.")
+    ti_iso_norm = _normalize_ti_isotopes(ti_isotopes)
+
     return AbundanceTable(
         m_h=float(m_h),
         alpha_m=float(alpha_m),
@@ -143,4 +172,7 @@ def build_abundances(
         y_mass=y_mass,
         z_mass=z_mass,
         c_to_o=c_to_o,
+        c12_c13=c13_ratio,
+        o16_o18=o18_ratio,
+        ti_isotopes=ti_iso_norm,
     )
