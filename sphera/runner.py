@@ -8,6 +8,7 @@ automatically downloaded from the ExoMol database if not present locally.
 import hashlib
 import io
 import os
+import platform
 import sys
 import time
 from typing import Dict, List, Optional, Union
@@ -23,7 +24,7 @@ from sphera.atlas9_io import parse_and_validate_atlas9, write_atlas9_model
 from sphera.convection_hse import ALPHA_MLT, geometry_label, resolve_geometry
 from sphera.eos_chemistry import EOSSolver
 from sphera.exomol_opacity import load_molecular_opacities
-from sphera.gpu_kernels import gpu_available, stage_molecular_table_on_gpu
+from sphera.gpu_kernels import get_gpu_info, gpu_available, stage_molecular_table_on_gpu
 from sphera.marcs_io import parse_and_validate_marcs, write_marcs_model
 from sphera.radiative_transfer import build_wavelength_grid
 from sphera.solver import AtmosphereModel, solve_model_atmosphere
@@ -86,6 +87,45 @@ def _park_reused_tables() -> None:
 
 # SPHERA folder (where sphera.py, gfall08oct17.dat, exomol_data/ and the caches live)
 SPHERA_HOME = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def describe_environment(use_gpu: bool = True) -> List[str]:
+    """Lines describing the compute environment: Python, NumPy/SciPy, Numba (threads) and GPU/CPU mode.
+
+    Printed at the start of every run so the log shows which Python ran the model and whether the fast compiled
+    (Numba) kernels and the GPU were used. Without Numba a prominent warning is added.
+    """
+    import numpy
+    try:
+        import scipy
+        scipy_ver = scipy.__version__
+    except ImportError:  # pragma: no cover - scipy is a hard dependency
+        scipy_ver = "missing"
+    lines = [f"[Setup] Python {platform.python_version()} ({sys.executable})"]
+    try:
+        import numba
+        numba_txt = f"Numba {numba.__version__}: compiled CPU kernels on {numba.get_num_threads()} thread(s)"
+        has_numba = True
+    except ImportError:
+        numba_txt = "Numba NOT installed: pure-Python kernels (very slow)"
+        has_numba = False
+    lines.append(f"[Setup] NumPy {numpy.__version__} | SciPy {scipy_ver} | {numba_txt}")
+    if not use_gpu:
+        lines.append("[Setup] Compute: CPU (use_gpu=False)")
+    elif gpu_available():
+        lines.append(f"[Setup] Compute: GPU {get_gpu_info()} via CuPy")
+    else:
+        lines.append(f"[Setup] Compute: CPU (GPU not available: {get_gpu_info()})")
+    if not has_numba:
+        bar = "!" * 72
+        lines += [
+            bar,
+            "[Setup] WARNING: Numba is not installed in this Python environment. Every kernel will run as",
+            "        single-threaded pure Python and a model can take hours instead of minutes.",
+            "        Install it (pip install numba) or run SPHERA with a Python that has Numba.",
+            bar,
+        ]
+    return lines
 
 
 def resolve_output_dir(output_dir: Optional[str] = None, work_dir: Optional[str] = None) -> str:
@@ -258,6 +298,8 @@ def calculate_model_atmosphere(
         )
         print(f"  Molecules ({len(molecules)}): {', '.join(molecules)}")
         print("=" * 72)
+        for line in describe_environment(use_gpu):
+            print(line)
         print(
             f"[Abund] X={abund.x_mass:.4f}, Y={abund.y_mass:.4f}, Z={abund.z_mass:.5f}, "
             f"C/O={abund.c_to_o:.3f}, 12C/13C={abund.c12_c13:g}, 16O/18O={abund.o16_o18:g}"

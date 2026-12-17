@@ -79,7 +79,7 @@ from sphera.eos_chemistry import EOSSolver  # noqa: E402
 from sphera.exomol_opacity import EXOMOL_REGISTRY, load_molecular_opacities  # noqa: E402
 from sphera.marcs_io import parse_and_validate_marcs, write_marcs_model  # noqa: E402
 from sphera.radiative_transfer import build_wavelength_grid  # noqa: E402
-from sphera.runner import _TeeStream  # noqa: E402
+from sphera.runner import _TeeStream, describe_environment  # noqa: E402
 from sphera.solver import solve_model_atmosphere  # noqa: E402
 from sphera_plots import save_detailed_model_pdf  # noqa: E402
 
@@ -980,6 +980,9 @@ def run_batch(args: argparse.Namespace) -> int:
         f"(skipped: {stats['atlas_ap']} ap_* ATLAS9, {mp_note}, {stats['empty']} empty, "
         f"{stats['unmatched']} unmatched, {stats['filtered']} filtered)"
     )
+    if not args.plots_only:
+        for line in describe_environment(not args.cpu):
+            print(line)
     print("=" * 72)
     if not jobs:
         return 0
@@ -1145,6 +1148,8 @@ def run_batch(args: argparse.Namespace) -> int:
                 with open(stage_log, "w", encoding="utf-8") as log_fh:
                     sys.stdout = _TeeStream(orig_stdout, log_fh)
                     try:
+                        for line in describe_environment(use_gpu):
+                            print(line)
                         wl_min_nm = 91.0 if job.teff > 3500.0 else 130.0
                         mol_key = (wl_min_nm, job.vmicro, job.c12_c13, o16_o18, include_isotopologues, pressure_broadening)
                         if mol_key != cur_mol_key:

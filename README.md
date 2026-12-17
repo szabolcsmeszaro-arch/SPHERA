@@ -149,7 +149,8 @@ Temperature limits: all CIA is switched off above `11,500 K` ($\text{H}_2$–$\t
 - **Multi-Core CPU Mode (`use_gpu=False`, `sphera/cpu_kernels.py`, `sphera/radiative_transfer.py`)**:
   - All heavy kernels (opacities, Rosseland means, Planck functions, Feautrier RT, VEF Jacobian, EOS batching, atomic/H-line/ExoMol table builders) are parallelized across CPU cores via Numba `@njit(parallel=True)` + `prange`.
   - Set `cpu_cores` at the top of `example.py` / `example_grid.py` (or `NUMBA_NUM_THREADS` / `OMP_NUM_THREADS` / `MKL_NUM_THREADS` before importing `sphera`) to control thread count.
-  - Without Numba every kernel falls back to single-threaded pure Python (SPHERA prints `numba not installed`); this is orders of magnitude slower, so run SPHERA with a Python environment that has `numba` (and `cupy` for the GPU). Numba compiles the kernels once per source version (cached in `.numba_cache/`), so the first run after a code change takes a few extra minutes (`SPHERA_NUMBA_CACHE_DIR` sets a different base folder for this cache).
+  - Every run starts with `[Setup]` lines naming the Python interpreter, the NumPy/SciPy/Numba versions, the number of Numba threads, and whether the GPU or the CPU is used (with the reason when the GPU is not available); the batch runner repeats them in each model's log.
+  - Without Numba every kernel falls back to single-threaded pure Python (the `[Setup]` lines then end with a framed warning); this is orders of magnitude slower, so run SPHERA with a Python environment that has `numba` (and `cupy` for the GPU). Numba compiles the kernels once per source version (cached in `.numba_cache/`), so the first run after a code change takes a few extra minutes (`SPHERA_NUMBA_CACHE_DIR` sets a different base folder for this cache).
 
 ---
 
