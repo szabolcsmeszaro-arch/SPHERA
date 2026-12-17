@@ -45,6 +45,9 @@ from scipy.interpolate import CubicSpline
 
 from .constants import C2_CM_K, C_LIGHT, EV_TO_ERG, H_PLANCK, K_BOLTZ, M_U, PI, RYD_EV
 
+# np.trapezoid is NumPy >= 2.0; NumPy 1.x only has np.trapz (deprecated in 2.x), so pick whichever exists
+_trapezoid = getattr(np, "trapezoid", None) or np.trapz
+
 try:
     import h5py
     HAS_H5PY = True
@@ -1095,7 +1098,7 @@ def _sh99_cell_integral(ln_prof_col: np.ndarray, dnu_scaled: np.ndarray, ne: flo
     x = dnu_scaled * F0
     x[0] = 0.0
     y = np.exp(np.minimum(ln_prof_col, 700.0))
-    return 2.0 * (float(np.trapezoid(y, x)) + float(y[-1] * x[-1] / 1.5))
+    return 2.0 * (float(_trapezoid(y, x)) + float(y[-1] * x[-1] / 1.5))
 
 
 def _fill_sh99_missing_cells(data: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
