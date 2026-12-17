@@ -1,247 +1,240 @@
 # SPHERA Overview: What the Program Does, Step by Step
 
-This page explains, in plain language, how SPHERA builds a model atmosphere. For the full physics, data sources
-and literature references, see [README.md](README.md).
+A guide for astronomers to what SPHERA computes, the physics it includes, and how a model is built. Data sources,
+numerical details and full references are in [README.md](README.md).
 
 ---
 
-## In one paragraph
+## In brief
 
-SPHERA computes a **model of a star's outer layers** (its atmosphere): how temperature, pressure and density change
-from the transparent top of the atmosphere down to the layers just below the visible surface. You give it a few
-numbers that describe the star (temperature, surface gravity, chemical composition), and it finds the one structure
-in which **the gas neither falls nor expands** (hydrostatic equilibrium) and **the energy flowing out from the star's
-interior passes through every layer without piling up or disappearing** (energy balance). It does this by guessing
-a structure and correcting it again and again until both conditions hold. The result is written as standard
-**ATLAS9 (`.atm`)** and **MARCS (`.mod`)** model files that spectrum-synthesis codes can read.
+SPHERA computes **1D, static, LTE model atmospheres** of late-type stars with **opacity sampling (OS)**, in the
+tradition of MARCS (Gustafsson et al. 2008) and ATLAS9 (Kurucz). For a given $T_{\rm eff}$, $\log g$ and
+composition it finds the $T(\tau)$, $P(\tau)$ structure that satisfies
+
+- **hydrostatic equilibrium**, including radiative acceleration:
+  $\dfrac{dP_{\rm gas}}{d\tau_{\rm Ross}} = \dfrac{g - g_{\rm rad}}{\chi_{\rm Ross}}$, and
+- **radiative–convective equilibrium**: energy balance $\int \kappa_\lambda (J_\lambda - B_\lambda)\,d\lambda$ +
+  convective-flux divergence $= 0$ in the optically thin layers, and conservation of the total (radiative +
+  convective) flux $\sigma T_{\rm eff}^4$ in the deeper layers.
+
+Giants are computed in **spherical geometry** and dwarfs ($\log g \ge 4.0$) in **plane-parallel geometry**,
+automatically. The output is a standard **MARCS `.mod`** and **ATLAS9 `.atm`** model, ready for spectrum synthesis
+(e.g. Turbospectrum, SYNTHE, MOOG, Korg).
+
+Intended range: $T_{\rm eff} \approx 2500$–$8000$ K, from M supergiants ($\log g < 0$) to M dwarfs
+($\log g \ge 5$).
 
 ---
 
-## What you give it, and what you get back
+## Inputs and outputs
 
-**Inputs (the star):**
-
-| Setting | Meaning | Typical value |
+| Input | Meaning | Default / typical |
 |---|---|---|
-| `Teff` | Effective temperature: how hot the star looks from outside | 2500–8000 K |
-| `logg` | Surface gravity, log10 of g in cm/s² (low = giant, high = dwarf) | −0.5 (supergiant) … 5 (dwarf) |
-| `M_H` | Overall metallicity [M/H]: metals relative to the Sun, in dex | 0.0 = solar |
-| `alpha_M`, `C_M`, `O_M` | Extra changes for α-elements, carbon, and (optionally) oxygen | 0.0 |
-| `vmicro` | Microturbulence: small-scale gas motions that widen spectral lines | 1–2 km/s |
-| `C12_C13`, `O16_O18` | Isotope ratios, which matter for molecular bands | 89, 500 (solar) |
-| `mass_msun` | Stellar mass; only used for spherical (giant) models | 1.0 |
+| `Teff`, `logg` | Effective temperature [K], surface gravity [cgs] | — |
+| `M_H` | [M/H]: all metals ($Z \ge 3$) scaled together | — |
+| `alpha_M` | Extra [α/M] for O, Ne, Mg, Si, S, Ar, Ca, Ti | 0.0 |
+| `C_M`, `O_M` | Extra [C/M]; optional [O/M] (otherwise O follows [α/M]) | 0.0, `None` |
+| `vmicro` | Microturbulence $\xi_t$ in line profiles [km/s] | 1–2 |
+| `C12_C13`, `O16_O18`, `ti_isotopes` | Isotope ratios used for molecular bands | solar (89, 500) |
+| `mass_msun` | Stellar mass (spherical models only) | 1.0 |
+| `alpha_mlt` | Mixing-length parameter, or `"magic2015"` (3D-calibrated) | 1.5 |
+| `geometry` | `"auto"`, `"spherical"` or `"plane-parallel"` | `"auto"` |
+| `n_layers` | Depth points (72 or 144) | 72 |
+| `resolving_power` | OS wavelength sampling $R = \lambda/\Delta\lambda$ | 20,000 |
 
-**Run settings** (usually left at their defaults): `alpha_mlt` (convection strength, 1.5), `geometry` (`"auto"`),
-`n_layers` (72 depth points), `resolving_power` (20,000), `use_gpu`, and `output_dir` (where the files go).
+Outputs, named after the parameters:
 
-**Outputs** (named automatically from the settings, e.g. `example_t4000_g+1.00_m-0.50_..._R20000`):
+- **`.mod`** (MARCS format) on the 56 standard MARCS depths, $\log\tau_{\rm Ross} = -5$ to $+2$: $\log\tau_{\rm Ross}$,
+  $\log\tau_{500}$, depth, $T$, $P_e$, $P_{\rm gas}$, $P_{\rm rad}$, $P_{\rm turb}\,(=0)$, $\kappa_{\rm Ross}$, $\rho$, $\mu$,
+  $v_{\rm conv}$, $F_{\rm conv}/F$, column mass, the 92 abundances and partial pressures of the main species.
+- **`.atm`** (ATLAS9 `READ DECK6` format) on SPHERA's own depth points: RHOX, $T$, $P$, $n_e$, ABROSS, ACCRAD,
+  VTURB, FLXCNV, VCONV, VELSND.
+- **`.log`**: the full run log, including the convergence history.
+- **`_diagnostics.pdf`** (optional): 13 pages of structure, energy transport, chemistry, opacity contributions,
+  emergent flux and convergence plots.
 
-- `<name>.atm`: the model in ATLAS9 format, on the 72 (or 144) internal depth points.
-- `<name>.mod`: the model in MARCS format, on the 56 standard MARCS depth points (`log τ_Ross` from −5 to +2).
-- `<name>.log`: everything printed during the run, including the convergence history.
-- `<name>_diagnostics.pdf` (optional): 13 pages of plots of the structure, energy flow, chemistry, opacities,
-  emergent spectrum and convergence.
-
-Each file header says whether the model **CONVERGED** and how accurate it is (largest flux error and largest
-energy-balance error, in %).
-
----
-
-## A few words first
-
-- **Optical depth (τ)** measures how opaque the gas is, counted from the top down. Around τ ≈ 1 you are roughly at
-  the "visible surface". SPHERA uses the *Rosseland* optical depth `τ_Ross` (a particular average over all
-  wavelengths) as its depth scale: the model is described at fixed values of `log τ_Ross`, from −6.875 (very thin
-  top layers) to +2 (deep, opaque layers).
-- **Opacity** is how strongly the gas absorbs or scatters light at each wavelength. It depends on temperature,
-  pressure and composition, and it is what makes model atmospheres hard: millions of atomic and molecular lines
-  contribute.
-- **Opacity sampling (OS)**: instead of resolving every line, SPHERA evaluates the opacity on a dense but fixed
-  wavelength grid (about 120,000 wavelengths at the default resolving power R = 20,000), which represents all the
-  lines statistically.
-- **Spherical vs. plane-parallel**: in giants the atmosphere is thick compared with the star's radius, so its
-  curvature matters (spherical model). In dwarfs it is a thin skin, and treating it as flat layers is accurate
-  (plane-parallel model). SPHERA chooses automatically (see "Two geometries" below).
+Both model files carry the convergence status and accuracy (largest flux and energy-balance errors, in %) in their
+headers.
 
 ---
 
-## The big picture
+## Physical assumptions
+
+- **LTE** level populations and ionization; Saha–Boltzmann everywhere.
+- **Static, 1D** atmosphere: no winds, pulsation or magnetic fields.
+- **Scattering**: coherent and isotropic (Rayleigh + Thomson), solved exactly via accelerated lambda iteration;
+  absorption and scattering are kept separate, $S_\lambda = \epsilon_\lambda B_\lambda + (1-\epsilon_\lambda) J_\lambda$.
+- **Convection**: local mixing-length theory, no turbulent pressure ($\beta = 0$) and no overshoot.
+- **Microturbulence** enters only the line profiles (not the pressure balance).
+- **Line opacity** is represented statistically by opacity sampling on a fixed wavelength grid (no ODFs).
+
+---
+
+## How a model is built, step by step
 
 ```text
-  star parameters
-        │
-        ▼
-  1. composition ──► 2. wavelength grid ──► 3. opacity tables (atoms, molecules, continuum)
-        │
-        ▼
-  4. starting guess for the temperature T(τ)
-        │
-        ▼
-  ┌─────────────────────────────── repeat until converged ────────────────────────────────┐
-  │ 5. pressure & density from hydrostatic equilibrium (+ gas chemistry in every layer)   │
-  │ 6. opacity in every layer and at every wavelength                                     │
-  │ 7. radiative transfer: how much light flows through each layer                        │
-  │ 8. convection: how much energy rising and sinking gas carries                         │
-  │ 9. energy-balance check, then correct the temperature of every layer                  │
-  └───────────────────────────────────────────────────────────────────────────────────────┘
-        │
-        ▼
-  10. write .atm, .mod, .log (and the diagnostic PDF)
+  composition → wavelength grid → opacity tables → gray starting model
+        ↓
+  ┌──────────────── iterate (stage 1: every 4th λ; stage 2: all λ) ────────────────┐
+  │ HSE + chemical equilibrium → opacities → radiative transfer → MLT convection   │
+  │ → energy-balance residuals → Newton–Raphson temperature correction            │
+  └────────────────────────────────────────────────────────────────────────────────┘
+        ↓
+  .atm, .mod, .log (+ diagnostic PDF)
 ```
 
+### 1. Composition
+
+Solar abundances of Grevesse, Asplund & Sauval (2007), the same scale as the MARCS grid, scaled by [M/H], [α/M],
+[C/M] and optionally [O/M]. Isotope ratios (¹²C/¹³C, ¹⁶O/¹⁸O, ⁴⁶⁻⁵⁰Ti) are carried into the molecular opacities.
+
+### 2. Depth and wavelength grids
+
+The model is defined on a fixed **Rosseland optical-depth scale**, $\log\tau_{\rm Ross} = -6.875$ to $+2.0$ in equal
+steps (0.125 dex for 72 layers; $\tau_{\rm Ross} = 1$ at layer 55). Opacities are sampled on a **logarithmic
+wavelength grid** from 91 nm (130 nm for $T_{\rm eff} \le 3500$ K) to 50 µm, at $R = 20{,}000$ by default
+(≈120,000 points).
+
+### 3. Equation of state and chemical equilibrium
+
+At every $(T, P_{\rm gas})$ SPHERA solves the full chemical equilibrium by Newton–Raphson: neutral to triply
+ionized atoms of 92 elements (23 elements coupled in the network, the other 69 by analytical Saha ionization),
+6 negative ions (H⁻, C⁻, O⁻, F⁻, S⁻, Cl⁻) and **60 molecules**, including H₂, CO, H₂O, TiO, VO, FeH, CN, C₂, C₃,
+HCN and C₂H₂. Atomic partition functions come from NIST, diatomic equilibrium constants from Barklem & Collet (2016),
+polyatomic partition functions from ExoMol. The same solution provides $\rho$, $n_e$, $\mu$, $c_p$,
+$\nabla_{\rm ad}$, $\Gamma_1$ and the sound speed used by the convection and output steps.
+
+### 4. Opacities
+
+- **Continuum**: H⁻ bound–free (McLaughlin et al. 2017) and free–free (John 1988); H I bound–free (Nahar 2021 for
+  $n \le 6$, hydrogenic with Seaton Gaunt factors up to $n = 40$, with Hummer–Mihalas level dissolution); metal
+  bound–free from TOPbase, NORAD and Verner et al. (1996); free–free Gaunt factors of van Hoof et al. (2014);
+  He⁻ and H₂⁻ free–free (John 1994, 1975); H₂⁺ (Stancil 1994); collision-induced absorption H₂–H₂, H₂–He, H₂–H,
+  He–H (HITRAN, Borysow); UV photodissociation of OH, CH, NH, H₂O; Rayleigh scattering by H I, He I and H₂, and
+  Thomson scattering.
+- **Atomic lines**: the Kurucz `gfall08oct17` list (~1.2 million lines after selection), with Voigt profiles
+  including radiative, Stark and van der Waals damping. Van der Waals broadening uses ABO theory (Barklem et al.)
+  where available and the Unsöld approximation otherwise. Lines are tabulated on a $76 \times 51$ grid of
+  $(T, \log P_{\rm gas})$ (800–50,000 K, $\log P_{\rm gas} = -7$ to $+8$) and interpolated bilinearly in
+  $(1/T, \log P_{\rm gas})$; lines weaker than $10^{-5}$ of the local continuum are skipped.
+- **Hydrogen lines**: Stark profiles from Stehlé & Hutcheon (1999) for Lyman, Balmer and Paschen and from Tremblay
+  & Bergeron (2009) for Brackett, plus self- and resonance broadening and occupation probabilities.
+- **Na I D and K I resonance lines**: unified H₂/He far-wing profiles of Allard et al. (2016, 2019), which matter in
+  M and brown dwarfs.
+- **Molecular lines** (ExoMol): 18 molecules by default (H₂O, TiO, VO, ZrO, CO, OH, CN, CH, NH, SiO, SiH, MgH, CaH,
+  FeH, C₂, C₃, HCN, C₂H₂), with 13 more available. H₂O, TiO, VO, C₃, HCN and C₂H₂ use the precomputed ExoMolOP
+  cross-sections; the others are synthesized from their line lists with H₂/He pressure broadening and $\xi_t$.
+  The ExoMolOP tables end at 3400 K and are extrapolated above that (a warning is printed); this matters only for
+  hot layers, where molecules are rare. Isotopologues are blended according to the isotope ratios.
+
+### 5. Starting model
+
+A gray $T(\tau)$ with the Hopf function (plus the geometric dilution of a spherical atmosphere), integrated in HSE,
+then corrected in the convective layers so that radiative + convective flux matches $\sigma T_{\rm eff}^4$
+(two passes, as in MARCS).
+
+### 6. Hydrostatic equilibrium
+
+$P_{\rm gas}(\tau_{\rm Ross})$ is integrated downward from the top. The top boundary assumes a power-law opacity,
+$P_0 = (1+a)\,\tau_0\,g_{\rm eff}/\chi_0$ with $a = \partial\ln\chi_{\rm Ross}/\partial\ln P$. Radiative
+acceleration $g_{\rm rad}$ from the previous iteration is included, with $g - g_{\rm rad} \ge 0.05\,g$.
+
+- **Spherical**: $g = GM/r^2$ and $dr/d\tau_{\rm Ross} = -1/(\rho\,\chi_{\rm Ross})$, with
+  $r(\tau_{\rm Ross} = 1) = R_1 = \sqrt{GM/g}$; the outer radius is iterated until this holds.
+- **Plane-parallel**: constant $g = 10^{\log g}$; the geometric depth is only a height coordinate.
+
+### 7. Radiative transfer
+
+The transfer equation is solved at every wavelength with the second-order **Feautrier** method:
+
+- **Spherical**: 12 rays through the core plus one ray tangent to each shell (the standard $p$-ray scheme).
+- **Plane-parallel**: 12 Gauss–Legendre directions, the same at every depth.
+
+Scattering is handled by Ng-accelerated **ALI**. The lower boundary uses the diffusion approximation. At the upper
+boundary the layers above the top depth point (the column mass of the HSE solution) irradiate the model instead of
+vacuum, which avoids spuriously cool top layers in strong line cores. The results are $J_\lambda$, $K_\lambda$,
+$H_\lambda$, the radiative flux, $g_{\rm rad}$, $P_{\rm rad}$ and the emergent spectrum.
+
+### 8. Convection
+
+Mixing-length theory in the Henyey, Vardya & Bodenheimer (1965) formulation with the **MARCS parameters**
+$\alpha = 1.5$, $\nu = 8$, $y = 0.076$, including radiative losses of optically thin eddies. Alternatively
+`alpha_mlt="magic2015"` takes $\alpha$ from the 3D Stagger-grid calibration of Magic et al. (2015) for the given
+$T_{\rm eff}$, $\log g$, [M/H].
+
+### 9. Temperature correction and convergence
+
+Each layer has one equation:
+
+- **Optically thin layers** ($\tau_{\rm Ross} \le 0.025$): energy balance,
+  $\left[4\pi\!\int\!\kappa_\lambda(B_\lambda - J_\lambda)\,d\lambda + \nabla\!\cdot\!F_{\rm conv}\right]/
+  \left(4\pi\!\int\!\kappa_\lambda B_\lambda\,d\lambda\right) = 0$.
+- **Deeper layers**: flux conservation, $r^2(F_{\rm rad} + F_{\rm conv}) = R_1^2\,\sigma T_{\rm eff}^4$ (spherical) or
+  $F_{\rm rad} + F_{\rm conv} = \sigma T_{\rm eff}^4$ (plane-parallel).
+
+All layers are corrected simultaneously with a **Newton–Raphson step** using the full $N_d \times N_d$ Jacobian: the
+radiative part from a variable-Eddington-factor linearization (with the sphericity factor in spherical models), the
+convective part from analytical MLT derivatives. Steps are damped (Levenberg–Marquardt) and limited for stability.
+
+The iteration runs in two stages: first with every 4th wavelength, then with the full grid. A model is
+**converged** when the flux error is below 0.5 %, the energy-balance error below 1.5 %, and the next temperature
+correction below 0.5 K in every layer. Typical models need 20–40 iterations.
+
+### 10. Output
+
+The converged structure is written in ATLAS9 format on the internal depth points, and in MARCS format after
+monotonic (PCHIP) interpolation to the 56 MARCS depths, with the chemical equilibrium recomputed at those depths.
+Both files are read back and validated.
+
 ---
 
-## Step by step
+## Spherical vs. plane-parallel
 
-### 1. Chemical composition (`sphera/abundances.py`)
-
-SPHERA starts from the solar abundances of Grevesse, Asplund & Sauval (2007) and scales them: all metals by
-`[M/H]`, the α-elements (O, Ne, Mg, Si, S, Ar, Ca, Ti) by an extra `[α/M]`, carbon by `[C/M]`, and oxygen either
-together with the α-elements or by its own `[O/M]`. It also stores the isotope ratios (¹²C/¹³C, ¹⁶O/¹⁸O and the five
-Ti isotopes), which change the shape of molecular bands.
-
-### 2. Wavelength grid (`sphera/radiative_transfer.py`)
-
-The star's light is followed on a grid of wavelengths from the ultraviolet to the far infrared: from 91 nm
-(130 nm for stars cooler than 3500 K) to 50,000 nm, evenly spaced in log wavelength at resolving power
-R = 20,000 by default. A lower R (e.g. 10,000) runs faster.
-
-### 3. Opacity tables (`sphera/atomic_opacity.py`, `sphera/exomol_opacity.py`, `sphera/continuum.py`)
-
-Before solving anything, SPHERA prepares the absorption of the gas, because it is needed over and over again:
-
-- **Atomic lines**: about 1.2 million lines from Robert Kurucz's `gfall` list, each with a realistic line shape
-  (thermal motion plus pressure and collisional broadening). They are tabulated on a grid of temperatures and
-  pressures; only the grid cells a model actually needs are computed, and they are saved to disk for later runs.
-  Hydrogen lines and the strong Na and K resonance lines get special, more detailed treatments.
-- **Molecular lines**: 18 molecules by default (H₂O, TiO, VO, ZrO, CO, OH, CN, CH, NH, SiO, SiH, MgH, CaH, FeH,
-  C₂, C₃, HCN, C₂H₂; 13 more on request) from the ExoMol database, downloaded once and cached. They matter most in
-  cool stars.
-- **Continuum**: smooth absorption that does not come from individual lines, such as the H⁻ ion (the main source
-  in Sun-like stars), ionization of hydrogen and metals, collisions between H₂ molecules, and scattering of light by
-  atoms, molecules and free electrons: 41 tabulated processes plus a few analytical ones.
-
-The first run downloads the data (line lists, molecular data, physics tables); after that, SPHERA works offline.
-
-### 4. Starting guess (`sphera/solver.py`)
-
-SPHERA needs a first guess for temperature versus depth. It uses the classical "gray atmosphere" formula (as if the
-opacity were the same at all wavelengths), corrected for the curvature of the atmosphere in spherical models, and
-then adjusts the deeper layers where convection must carry part of the energy. This guess is rough; the next steps
-refine it.
-
-### 5. Pressure, density and gas chemistry (`sphera/convection_hse.py`, `sphera/eos_chemistry.py`)
-
-For the current temperatures, SPHERA works down from the top layer to find the pressure in each layer: every layer
-has to carry the weight of all the gas above it (minus the small push of the escaping light, the radiation
-pressure). Spherical models also find the radius of every layer, with gravity weakening outwards; the radius where
-`τ_Ross = 1` follows from the mass and the surface gravity.
-
-In every layer it also solves the **gas chemistry** (the equation of state): how the atoms are split between
-neutral atoms, ions, negative ions and 60 kinds of molecules, how many free electrons there are, and how dense the
-gas is. These numbers decide how much each species absorbs, so they feed straight into the opacities.
-
-### 6. Opacity in every layer (`sphera/solver.py`, CPU or GPU kernels)
-
-With temperature, pressure and chemistry known, SPHERA looks up and adds together the atomic, molecular and
-continuum absorption in every layer and at every wavelength. This is the heaviest number crunching of the whole
-program, so it runs in parallel on all CPU cores (with Numba) or on an NVIDIA GPU (with CuPy).
-
-### 7. Radiative transfer (`sphera/radiative_transfer.py`)
-
-Now SPHERA follows the light. For every wavelength it solves how radiation travels through the layers along a set
-of directions (rays), including light that is scattered rather than absorbed. The result is how much radiation each
-layer receives, how much energy the light carries outwards (the radiative flux), and the spectrum that leaves the
-star.
-
-### 8. Convection (`sphera/convection_hse.py`)
-
-In the deeper layers light alone cannot carry all the energy, and the gas starts to churn: hot bubbles rise and
-cool ones sink. SPHERA estimates this convective energy transport with mixing-length theory (the same version as the
-MARCS models; a mixing length of 1.5 pressure scale heights by default, or a value calibrated on 3D simulations with
-`alpha_mlt="magic2015"`).
-
-### 9. Check the energy balance and correct the temperatures (`sphera/solver.py`)
-
-This is the heart of the program. SPHERA checks every layer:
-
-- **Upper, transparent layers** (`τ_Ross ≤ 0.025`): does each layer absorb exactly as much energy from the light as
-  it emits? If it absorbs more it is too cold; if it emits more it is too hot.
-- **Deeper layers**: is the total energy flow (radiation + convection) exactly what the star must emit, σ·Teff⁴?
-  In spherical models the same luminosity must pass through every shell (so the flux falls off with radius); in
-  plane-parallel models the flux itself must be the same in every layer.
-
-From the mismatches it works out how much to raise or lower the temperature of every layer at once (a Newton-type
-correction that takes into account how each layer's temperature affects all the others), applies a carefully
-limited step, and goes back to step 5.
-
-To save time the loop runs in **two stages**: first with every 4th wavelength (a quick, rough structure), then with
-all wavelengths (the final, accurate structure). The model counts as **converged** when the energy-flow error is
-below 0.5 %, the energy-balance error of the upper layers is below 1.5 %, and the next temperature correction would
-be smaller than 0.5 K. A typical model needs 20–40 iterations.
-
-### 10. Write the results (`sphera/atlas9_io.py`, `sphera/marcs_io.py`, `sphera_plots.py`)
-
-The converged structure is written as an ATLAS9 `.atm` file (on SPHERA's own depth points) and a MARCS `.mod` file
-(interpolated to the 56 standard MARCS depths, with the gas chemistry recomputed there). Both files are read back and
-checked before the run ends. Optionally, a 13-page diagnostic PDF shows the structure, the energy flow, the
-chemistry, the opacities, the emergent spectrum and the convergence history.
-
----
-
-## Two geometries: spherical and plane-parallel
-
-SPHERA picks the geometry from the surface gravity (`geometry="auto"`):
-
-| | Spherical (`log g < 4.0`, giants) | Plane-parallel (`log g ≥ 4.0`, dwarfs) |
+| | Spherical ($\log g < 4.0$) | Plane-parallel ($\log g \ge 4.0$) |
 |---|---|---|
-| Shape | Concentric shells with real radii | Flat, stacked layers |
-| Gravity | Weakens outwards (GM/r²) | Constant (10^logg) |
-| Energy check | Same luminosity through every shell | Same flux through every layer |
-| Light rays | Rays through the deep layers plus rays that only graze the outer shells | 12 fixed directions, the same in every layer |
-| Stellar mass | Needed (`mass_msun`) | Not used |
-| MARCS header | Mass and radius of the star | "No mass for plane-parallel models", 1 cm radius |
+| Gravity | $GM/r^2$ (needs `mass_msun`) | constant $10^{\log g}$ |
+| Deep equations | luminosity: $r^2 F = R_1^2\sigma T_{\rm eff}^4$ | flux: $F = \sigma T_{\rm eff}^4$ |
+| Rays | core + tangent rays | 12 Gauss–Legendre $\mu$ |
+| Starting model | with geometric dilution | no dilution |
+| MARCS header | mass, radius $R_1$, luminosity | "No mass for plane-parallel models", 1 cm radius |
 
-You can force either one with `geometry="spherical"` or `geometry="plane-parallel"`. For a dwarf both give almost
-the same result (a few K difference for a 5000 K, log g 4.5 star); for a giant only the spherical model is
-realistic.
-
----
-
-## How long does it take?
-
-- **With a GPU and its caches in place**, one model takes about one to two minutes.
-- **The first model with new settings** (composition, resolving power, molecule list) can take several minutes
-  longer while its opacity tables are built or loaded; later models reuse them.
-- **The very first run** downloads the data, and **the first run after any change to the code** recompiles the fast
-  kernels (a few minutes, once).
-- **Without Numba** (for example in a Python environment that has only numpy and scipy) everything falls back to
-  slow, single-threaded Python and a model can take hours. SPHERA prints `numba not installed` at the start when this
-  happens.
-- For grids, `example_grid.py` keeps the opacity tables between models, so each additional model is fast.
+The switch can be overridden with `geometry=`. For dwarfs the two geometries agree closely: for $T_{\rm eff} = 5000$ K,
+$\log g = 4.5$ the temperatures differ by at most a few K. In that test the plane-parallel model also matched
+the corresponding MARCS model to within about 30 K in $T$ and 0.035 dex in $P_{\rm gas}$ between
+$\log\tau_{\rm Ross} = -5$ and $+2$.
 
 ---
 
-## Where things are stored
+## Comparison with MARCS and ATLAS9
 
-- **Input data and caches** always live in the SPHERA folder (the folder with `sphera.py`): the Kurucz line list
-  `gfall08oct17.dat`, `exomol_data/` (molecules), `physics_data/` (continuum, partition functions, line-shape
-  tables), `atomic_cache/` (computed atomic line cells) and `.numba_cache/` (compiled kernels). They are created and
-  filled automatically.
-- **Computed models** go to `output_dir`, set at the top of `example.py` and `example_grid.py`: `None` means the
-  SPHERA folder, a relative path such as `"output_models"` is a subfolder of it, and an absolute path is used as it
-  is. The folder is created if needed.
+| | SPHERA | MARCS (Gustafsson et al. 2008) | ATLAS9 (Kurucz; Castelli & Kurucz 2003 grid) |
+|---|---|---|---|
+| Geometry | spherical, or plane-parallel for $\log g \ge 4$ | spherical and plane-parallel grids | plane-parallel |
+| Line opacity | opacity sampling ($R = 20{,}000$ by default) | opacity sampling | opacity distribution functions |
+| Convection | MLT, $\alpha = 1.5$, $\nu = 8$, $y = 0.076$, no turbulent pressure | MLT with the same parameters | MLT, $\alpha = 1.25$, no overshooting |
+| Output | both `.mod` and `.atm` | `.mod` | `.atm` |
+
+SPHERA follows the MARCS conventions (abundance scale, α-element set, MLT parameters, depth grid of the `.mod`
+files) closely, which makes direct comparisons with MARCS models straightforward.
+
+`batch_compare_models.py` recomputes any set of MARCS models with SPHERA and produces comparison plots, for checking
+the agreement over a grid.
 
 ---
 
-## How to run it
+## Running models
 
-| Script | What it does |
+| | |
 |---|---|
-| `example.py` | Computes one model. Edit the parameters in the file and run `python example.py`. |
-| `example_grid.py` | Computes a grid: give (minimum, maximum, step) for each parameter. Models that already exist are skipped, so an interrupted grid can be resumed. |
-| `batch_compare_models.py` | Recomputes a set of MARCS models from `original/` and makes comparison PDFs. |
-| `python sphera.py` | Runs one fixed demonstration model (2500 K, log g −0.5). |
-| Your own script | `from sphera import calculate_model_atmosphere` (see the README for all options). |
+| `example.py` | one model: edit the parameters in the file and run `python example.py` |
+| `example_grid.py` | a grid: (minimum, maximum, step) for each parameter; opacity tables are reused between models and existing models are skipped |
+| `batch_compare_models.py` | recompute MARCS models from `original/` and plot the differences |
+| from Python | `from sphera import calculate_model_atmosphere` (all options in the README) |
 
-Set `use_gpu = True` to use an NVIDIA GPU (needs CuPy), and `cpu_cores` to limit the number of CPU threads.
+**Computing time**: with an NVIDIA GPU and its caches in place a model takes about one to two minutes. The first
+run downloads the line lists and physics data, and the first model with new settings builds its opacity tables.
+SPHERA needs **Numba** for its CPU kernels; without it everything runs as plain Python and becomes orders of
+magnitude slower.
+
+**Files**: input data and caches stay in the SPHERA folder; computed models go to `output_dir`, set at the top of
+the example scripts.
