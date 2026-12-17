@@ -43,3 +43,10 @@ verify_atmosphere.py
 .gitignore
 example_t4000_g+1.00_m+0.00_am+0.00_cm+0.00_vm2.00.log
 .licenses/literature_search_arxiv_LICENSE.txt
+
+# 3D code (sphera3d/): not published for now
+sphera3d/
+
+# Run logs and scratch work: not published for now
+*.log
+scratch/

@@ -351,6 +351,7 @@ Large external line lists, auto-generated caches and run outputs are not committ
 - `.cupy_cache/` and `**/__pycache__/`
 - `original/`, `output/`, `spectra/`, `_verify_*/`, `*.atm`, `*.mod`, `*.pdf`, `*.png`, `*.zip`, `*.docx` (including the MARCS reference models used by the verification suite)
 - `verify_atmosphere.py` (local verification suite)
+- `*.log` (run logs) and `scratch/` (local scratch work)
 
 ---
 
