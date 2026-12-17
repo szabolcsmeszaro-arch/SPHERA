@@ -156,7 +156,7 @@ Temperature limits: all CIA is switched off above `11,500 K` ($\text{H}_2$–$\t
 ## Installation & External Data Setup
 
 ### 1. Python Dependencies
-SPHERA requires Python 3.10+ and the following packages:
+SPHERA requires Python 3.9+ (NumPy 1.24 or newer, including NumPy 2.x) and the following packages:
 
 ```bash
 pip install numpy scipy numba h5py requests matplotlib

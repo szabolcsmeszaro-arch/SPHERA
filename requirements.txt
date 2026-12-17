@@ -1,4 +1,4 @@
-# Core SPHERA dependencies (Python 3.10+)
+# Core SPHERA dependencies (Python 3.9+; tested with Python 3.9 + NumPy 1.24 and Python 3.12 + NumPy 2.x)
 numpy>=1.24
 scipy>=1.10
 numba>=0.57
