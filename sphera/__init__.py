@@ -4,25 +4,50 @@ __version__ = "2.1.0"
 
 
 def _configure_numba_cache() -> None:
-    """Point Numba's on-disk JIT cache (``cache=True`` kernels) at a folder keyed by the package source.
+    """Point Numba's on-disk JIT cache (``cache=True`` kernels) at a folder keyed by the kernel source.
 
     Numba only invalidates a cached kernel when its own file changes, not when an imported constant or a
-    jitted callee in another module changes. Hashing every ``sphera/*.py`` file into the folder name makes
-    any source edit start from a fresh cache. Base folder: ``SPHERA_NUMBA_CACHE_DIR`` or ``<repo>/.numba_cache``.
+    jitted callee in another module changes. The folder name is therefore a hash of every module that can affect
+    compiled code: the modules that define Numba kernels (``@njit`` / ``@jit``) plus, transitively, every
+    ``sphera`` module they import from (module-level constants and arrays are frozen into the compiled code).
+    Edits to other modules (solver, runner, I/O, GPU kernels, ...) keep the compiled cache, so only a change to
+    kernel code or to what it depends on triggers a recompile. Base folder: ``SPHERA_NUMBA_CACHE_DIR`` or
+    ``<repo>/.numba_cache``.
     """
     import hashlib
     import os
+    import re
     import shutil
     import sys
 
     try:
         pkg_dir = os.path.dirname(os.path.abspath(__file__))
-        h = hashlib.sha256()
+        sources = {}
         for name in sorted(os.listdir(pkg_dir)):
-            if name.endswith(".py"):
-                h.update(name.encode("utf-8"))
+            if name.endswith(".py") and name != "__init__.py":
                 with open(os.path.join(pkg_dir, name), "rb") as fh:
-                    h.update(fh.read())
+                    sources[name[:-3]] = fh.read()
+        jit_re = re.compile(rb"^[ \t]*@(?:numba\.)?(?:njit|jit)\b", re.M)
+        imp_re = re.compile(rb"^[ \t]*from[ \t]+(?:\.|sphera\.)(\w+)[ \t]+import|^[ \t]*from[ \t]+(?:\.|sphera)[ \t]+import[ \t]+([\w, \t]+)", re.M)
+
+        def _deps(mod):
+            out = set()
+            for m in imp_re.finditer(sources[mod]):
+                names = [m.group(1)] if m.group(1) else [n.strip() for n in m.group(2).split(b",")]
+                out.update(n.decode() for n in names if n and n.decode() in sources)
+            return out
+
+        todo = [m for m, src in sources.items() if jit_re.search(src)]
+        needed = set()
+        while todo:
+            mod = todo.pop()
+            if mod not in needed:
+                needed.add(mod)
+                todo.extend(_deps(mod) - needed)
+        h = hashlib.sha256()
+        for mod in sorted(needed):
+            h.update(mod.encode("utf-8"))
+            h.update(sources[mod])
         key = h.hexdigest()[:16]
         base = os.environ.get("SPHERA_NUMBA_CACHE_DIR") or os.path.join(os.path.dirname(pkg_dir), ".numba_cache")
         cache_dir = os.path.join(base, key)

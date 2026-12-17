@@ -150,14 +150,14 @@ Temperature limits: all CIA is switched off above `11,500 K` ($\text{H}_2$–$\t
   - All heavy kernels (opacities, Rosseland means, Planck functions, Feautrier RT, VEF Jacobian, EOS batching, atomic/H-line/ExoMol table builders) are parallelized across CPU cores via Numba `@njit(parallel=True)` + `prange`.
   - Set `cpu_cores` at the top of `example.py` / `example_grid.py` (or `NUMBA_NUM_THREADS` / `OMP_NUM_THREADS` / `MKL_NUM_THREADS` before importing `sphera`) to control thread count.
   - Every run starts with `[Setup]` lines naming the Python interpreter, the NumPy/SciPy/Numba versions, the number of Numba threads, and whether the GPU or the CPU is used (with the reason when the GPU is not available); the batch runner repeats them in each model's log.
-  - Without Numba every kernel falls back to single-threaded pure Python (the `[Setup]` lines then end with a framed warning); this is orders of magnitude slower, so run SPHERA with a Python environment that has `numba` (and `cupy` for the GPU). Numba compiles the kernels once per source version (cached in `.numba_cache/`), so the first run after a code change takes a few extra minutes (`SPHERA_NUMBA_CACHE_DIR` sets a different base folder for this cache).
+  - Without Numba every kernel falls back to single-threaded pure Python (the `[Setup]` lines then end with a framed warning); this is orders of magnitude slower, so run SPHERA with a Python environment that has `numba` (and `cupy` for the GPU). Numba compiles the kernels once and caches them in `.numba_cache/`. The cache is keyed on the modules that contain Numba kernels (`atomic_opacity`, `cpu_kernels`, `eos_chemistry`, `exomol_opacity`, `radiative_transfer`) and the modules they import from (`abundances`, `constants`, `continuum`, `modern_physics_data`), found automatically at import; only a change to one of these triggers a recompile (single-threaded, several minutes), while edits elsewhere (e.g. `solver.py`, `runner.py`, the I/O modules) reuse the compiled kernels. The compiled cache is specific to the machine and the Python/Numba versions (`SPHERA_NUMBA_CACHE_DIR` sets a different base folder for it).
 
 ---
 
 ## Installation & External Data Setup
 
 ### 1. Python Dependencies
-SPHERA requires Python 3.9+ (NumPy 1.24 or newer, including NumPy 2.x) and the following packages:
+SPHERA requires Python 3.9+ (NumPy 1.22 or newer, including NumPy 2.x; Numba 0.55 or newer) and the following packages:
 
 ```bash
 pip install numpy scipy numba h5py requests matplotlib
@@ -348,7 +348,7 @@ Large external line lists, auto-generated caches and run outputs are not committ
 - `physics_data/` (auto-downloaded & compiled on first run)
 - `exomol_data/` (auto-downloaded & compiled on first run)
 - `atomic_cache/` (auto-generated per composition/resolution); `atomic_os_cells_<hash>/` holds on-demand per-cell tables (`SPHERA_ATOMIC_LAZY=0` builds the full grid instead); outdated folders are pruned automatically and all folders count toward `SPHERA_MAX_ATOMIC_CACHE_GB`
-- `.numba_cache/` (Numba JIT cache, one folder per source version)
+- `.numba_cache/` (Numba JIT cache, one folder per version of the kernel code)
 - `.cupy_cache/` and `**/__pycache__/`
 - `original/`, `output/`, `spectra/`, `_verify_*/`, `*.atm`, `*.mod`, `*.pdf`, `*.png`, `*.zip`, `*.docx` (including the MARCS reference models used by the verification suite)
 - `verify_atmosphere.py` (local verification suite)
