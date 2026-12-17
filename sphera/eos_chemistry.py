@@ -908,9 +908,13 @@ def _compute_energy_enthalpy_coupled_numba(
     sm_nt = sm_dlnu_dlnt.shape[0]
     u_pos = (math.log(T_safe) - sm_lnt0) * sm_inv_dlnt
     if u_pos <= 0.0:
-        it0, it1, wt = 0, 0, 0.0
+        it0 = 0
+        it1 = 0
+        wt = 0.0
     elif u_pos >= sm_nt - 1:
-        it0, it1, wt = sm_nt - 1, sm_nt - 1, 0.0
+        it0 = sm_nt - 1
+        it1 = sm_nt - 1
+        wt = 0.0
     else:
         it0 = int(u_pos)
         it1 = it0 + 1

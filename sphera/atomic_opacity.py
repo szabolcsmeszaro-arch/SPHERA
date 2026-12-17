@@ -1265,11 +1265,17 @@ def _bilinear_ln_xsec(
     nP = len(logP_grid)
     nT = len(T_grid)
     if nP == 1:
-        ip0, ip1, wp = 0, 0, 0.0
+        ip0 = 0
+        ip1 = 0
+        wp = 0.0
     elif logP_val <= logP_grid[0]:
-        ip0, ip1, wp = 0, 0, 0.0
+        ip0 = 0
+        ip1 = 0
+        wp = 0.0
     elif logP_val >= logP_grid[nP - 1]:
-        ip0, ip1, wp = nP - 1, nP - 1, 0.0
+        ip0 = nP - 1
+        ip1 = nP - 1
+        wp = 0.0
     else:
         lo_p = 0
         hi_p = nP - 1
@@ -1284,11 +1290,17 @@ def _bilinear_ln_xsec(
         wp = (logP_val - logP_grid[ip0]) / max(logP_grid[ip1] - logP_grid[ip0], 1.0e-12)
 
     if nT == 1:
-        it0, it1, wt = 0, 0, 0.0
+        it0 = 0
+        it1 = 0
+        wt = 0.0
     elif T_val <= T_grid[0]:
-        it0, it1, wt = 0, 0, 0.0
+        it0 = 0
+        it1 = 0
+        wt = 0.0
     elif T_val >= T_grid[nT - 1]:
-        it0, it1, wt = nT - 1, nT - 1, 0.0
+        it0 = nT - 1
+        it1 = nT - 1
+        wt = 0.0
     else:
         lo_t = 0
         hi_t = nT - 1
@@ -1414,18 +1426,26 @@ def _compute_alkali_resonance_grid_numba(
                 u_sp = max(u_part_grid[iT, z, 0], 1.0)
                 u_tmax = max(u_na_tmax, 1.0)
                 v_th_over_c = math.sqrt(2.0 * k_boltz * T / m_na + vm2) / c_light
-                wl_d2, gf_d2, grad_d2 = 589.1583, 1.2810, 6.15e7
-                wl_d1, gf_d1, grad_d1 = 589.7558, 0.6398, 6.14e7
+                wl_d2 = 589.1583
+                gf_d2 = 1.2810
+                grad_d2 = 6.15e7
+                wl_d1 = 589.7558
+                gf_d1 = 0.6398
+                grad_d1 = 6.14e7
                 gam_stark = 2.0e-6
                 gam_hi_d2 = _abo_gamma_hi(T, 407.0, 0.273, 22.98977, n_h1)
                 gam_hi_d1 = gam_hi_d2
                 t_2000 = (T / 2000.0) ** 0.30
                 gam_h2he = 1.19e-8 * t_2000 * n_pert_eff
                 gam_he_fallback = 1.19e-8 * t_2000 * n_pert_he_eq
-                dl1, dl2 = 0.30, 1.00
+                dl1 = 0.30
+                dl2 = 1.00
                 has_tbl = has_na_tbl
-                k_lo_t, k_hi_t = na_k_lo, na_k_hi
-                lp_min, p_min, t_max = na_lp_min, na_p_min, na_T_max
+                k_lo_t = na_k_lo
+                k_hi_t = na_k_hi
+                lp_min = na_lp_min
+                p_min = na_p_min
+                t_max = na_T_max
             else:
                 z = 19
                 n_sp = n_atom_grid[iT, iP, z, 0]
@@ -1434,18 +1454,26 @@ def _compute_alkali_resonance_grid_numba(
                 u_sp = max(u_part_grid[iT, z, 0], 1.0)
                 u_tmax = max(u_k_tmax, 1.0)
                 v_th_over_c = math.sqrt(2.0 * k_boltz * T / m_k + vm2) / c_light
-                wl_d2, gf_d2, grad_d2 = 766.7009, 1.3394, 3.80e7
-                wl_d1, gf_d1, grad_d1 = 770.1083, 0.6668, 3.75e7
+                wl_d2 = 766.7009
+                gf_d2 = 1.3394
+                grad_d2 = 3.80e7
+                wl_d1 = 770.1083
+                gf_d1 = 0.6668
+                grad_d1 = 3.75e7
                 gam_stark = 4.0e-6
                 gam_hi_d2 = _abo_gamma_hi(T, 487.0, 0.232, 38.96371, n_h1)
                 gam_hi_d1 = _abo_gamma_hi(T, 485.0, 0.232, 38.96371, n_h1)
                 t_2000 = (T / 2000.0) ** 0.30
                 gam_h2he = 1.84e-8 * t_2000 * n_pert_eff
                 gam_he_fallback = 1.84e-8 * t_2000 * n_pert_he_eq
-                dl1, dl2 = 0.40, 1.20
+                dl1 = 0.40
+                dl2 = 1.20
                 has_tbl = has_k_tbl
-                k_lo_t, k_hi_t = k_k_lo, k_k_hi
-                lp_min, p_min, t_max = k_lp_min, k_p_min, k_T_max
+                k_lo_t = k_k_lo
+                k_hi_t = k_k_hi
+                lp_min = k_lp_min
+                p_min = k_p_min
+                t_max = k_T_max
 
             nu_d2 = c_light / (wl_d2 * 1.0e-7)
             nu_d1 = c_light / (wl_d1 * 1.0e-7)
