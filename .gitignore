@@ -21,6 +21,7 @@ physics_data/
 exomol_data/
 atomic_cache/
 .cupy_cache/
+.numba_cache/
 *.npz
 *.h5
 
@@ -31,13 +32,14 @@ spectra/
 _verify_*/
 *.atm
 *.mod
-# Keep the tiny MARCS reference model required by verify_atmosphere.py
-!ms_t2800_g-0.5_m-0.50_a+0.00_c+0.00.mod
+
+# Local verification suite (not published)
+verify_atmosphere.py
 *.pdf
 *.png
 *.zip
-~$n check depth.docx
-~$n check depth.docx
+*.docx
+~$*.docx
 .gitignore
 example_t4000_g+1.00_m+0.00_am+0.00_cm+0.00_vm2.00.log
 .licenses/literature_search_arxiv_LICENSE.txt

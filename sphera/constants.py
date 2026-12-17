@@ -43,3 +43,7 @@ SIGMA_THOMSON = 6.6524587321e-25        # cm^2
 A0_BOHR = 5.29177210903e-9              # cm
 RYD_EV = 13.605693122994                # eV
 RYD_H_EV = RYD_EV / (1.0 + M_ELECTRON / (1.007276466621 * M_U))  # reduced-mass H I Rydberg [eV]
+
+# Geometry switch: models with log g >= this value are computed plane-parallel (constant gravity, no
+# sphericity), lower-gravity models in full spherical geometry (geometry="auto" in solve_model_atmosphere).
+PLANE_PARALLEL_LOGG_MIN = 4.0

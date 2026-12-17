@@ -80,7 +80,7 @@ def write_atlas9_model(model: AtmosphereModel, output_path: str) -> str:
     lines.append(f"PRADK {model.pradk:10.4E}")
     lines.append(f"BEGIN                    ITERATION {model.n_iterations:3d} COMPLETED")
 
-    with open(output_path, "w", encoding="ascii") as f:
+    with open(output_path, "w", encoding="ascii", newline="\n") as f:
         f.write("\n".join(lines) + "\n")
     return output_path
 

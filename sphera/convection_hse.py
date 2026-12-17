@@ -5,7 +5,7 @@ import math
 from typing import Callable, List, Optional, Tuple, Union
 import numpy as np
 
-from .constants import G_GRAV, M_SUN, SIGMA_SB
+from .constants import G_GRAV, M_SUN, PLANE_PARALLEL_LOGG_MIN, SIGMA_SB
 from .eos_chemistry import EOSState, EOSSolver
 
 # MARCS (2008) standard Henyey MLT parameters (Section 3.2, p. 954)
@@ -167,6 +167,27 @@ def resolve_alpha_mlt(
     return val_f, "fixed"
 
 
+def resolve_geometry(geometry: str, logg: float) -> bool:
+    """Return True for a plane-parallel model, False for a spherical one.
+
+    geometry: "auto" (plane-parallel when log g >= PLANE_PARALLEL_LOGG_MIN = 4.0, spherical below),
+    "plane-parallel" or "spherical".
+    """
+    g = str(geometry).strip().lower().replace("_", "-")
+    if g == "auto":
+        return float(logg) >= PLANE_PARALLEL_LOGG_MIN
+    if g in ("plane-parallel", "pp", "planeparallel"):
+        return True
+    if g in ("spherical", "sph", "sphere"):
+        return False
+    raise ValueError(f"geometry must be 'auto', 'plane-parallel' or 'spherical', got {geometry!r}")
+
+
+def geometry_label(plane_parallel: bool) -> str:
+    """Human-readable geometry name used in logs and output headers."""
+    return "Plane-parallel" if plane_parallel else "Spherical"
+
+
 def build_tau_ross_grid(n_depths: int = 72) -> Tuple[np.ndarray, np.ndarray]:
     """Uniform log10(tau_Ross) grid spanning [-6.875, +2.0] (72 layers: tau[55]=1.0; supports 144)."""
     n_d = int(n_depths)
@@ -264,8 +285,12 @@ def compute_convection_profile(
     alpha_mlt: float = ALPHA_MLT,
     k_min_conv: int = 0,
     g_rad: Optional[np.ndarray] = None,
+    g_const: Optional[float] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Evaluate convective flux and velocity at shell midpoints (Nd-1,) and layers (Nd,)."""
+    """Evaluate convective flux and velocity at shell midpoints (Nd-1,) and layers (Nd,).
+
+    g_const: constant gravity [cm/s^2] for plane-parallel models; None uses g(r) = GM/r^2.
+    """
     Nd = len(T)
     F_conv_mid = np.zeros(Nd - 1, dtype=np.float64)
     v_conv_mid = np.zeros(Nd - 1, dtype=np.float64)
@@ -282,8 +307,11 @@ def compute_convection_profile(
         Qm = 0.5 * (eos_states[k].Q_thermo + eos_states[k + 1].Q_thermo)
         nad_m = 0.5 * (eos_states[k].nabla_ad + eos_states[k + 1].nabla_ad)
         chim = math.sqrt(chi_ross[k] * chi_ross[k + 1])
-        rm = 0.5 * (r[k] + r[k + 1])
-        gm = G_GRAV * mass_g / (rm * rm)
+        if g_const is not None:
+            gm = float(g_const)
+        else:
+            rm = 0.5 * (r[k] + r[k + 1])
+            gm = G_GRAV * mass_g / (rm * rm)
         if g_rad is not None:
             gm = max(gm - 0.5 * (float(g_rad[k]) + float(g_rad[k + 1])), 0.05 * gm)
 
@@ -306,7 +334,11 @@ def compute_convection_profile(
 
 @dataclass
 class HSEStructure:
-    """Converged spherical hydrostatic structure on the Nd-layer tau_Ross grid."""
+    """Converged hydrostatic structure on the Nd-layer tau_Ross grid.
+
+    Spherical: r is the radius. Plane-parallel: r = R1 + z is the height z above tau_Ross = 1 offset by R1
+    (gravity is constant; only differences of r enter the physics).
+    """
 
     T: np.ndarray
     P_gas: np.ndarray
@@ -315,6 +347,20 @@ class HSEStructure:
     chi_ross: np.ndarray
     eos_states: List[EOSState]
     R1: float
+    r0_converged: bool = True
+    plane_parallel: bool = False
+
+
+def _log_mean_pos(a: float, b: float) -> float:
+    """Exact logarithmic mean of positive scalars (integrates exponential f(x) exactly)."""
+    if a <= 0.0 or b <= 0.0:
+        return 0.5 * (a + b)
+    s = a + b
+    diff = b - a
+    if abs(diff) <= 1.0e-4 * s:
+        u = diff / s
+        return 0.5 * s * (1.0 - (1.0 / 3.0) * u * u)
+    return diff / math.log(b / a)
 
 
 def integrate_spherical_hse(
@@ -329,10 +375,13 @@ def integrate_spherical_hse(
     with_thermo: bool = True,
     r_guess: Optional[np.ndarray] = None,
     eos_solver: Optional[EOSSolver] = None,
+    plane_parallel: bool = False,
 ) -> HSEStructure:
-    """Integrate 1D spherical HSE + radius ODEs so r(tau_Ross = 1.0) == R1.
+    """Integrate 1D HSE + radius ODEs so r(tau_Ross = 1.0) == R1.
 
     chi_ross_fn(layer_idx, T_k, P_k) -> (EOSState, chi_ross [cm^2/g])
+    plane_parallel: constant gravity g = 10^logg; r is then a height coordinate (r = R1 + z) and a single
+    downward pass plus a shift fixes r(tau_Ross = 1) = R1 (no outer r_0 iteration needed).
     """
     Nd = len(T)
     mass_g = mass_msun * M_SUN
@@ -341,6 +390,12 @@ def integrate_spherical_hse(
     log10_tau = np.log10(tau_ross)
     ln_tau = np.log(tau_ross)
     dln_tau = np.diff(ln_tau)
+    pp = bool(plane_parallel)
+    # Plane-parallel heights may go below 0.1 R1 only for absurdly extended forced-pp models; never clamp them
+    r_floor = -math.inf if pp else 0.1 * R1
+
+    def _g_of_r(rr: float) -> float:
+        return g1 if pp else G_GRAV * mass_g / (rr * rr)
 
     P_gas = P_guess.copy()
     r = np.full(Nd, R1, dtype=np.float64)
@@ -350,18 +405,32 @@ def integrate_spherical_hse(
 
     r0_prev: Optional[float] = None
     err_prev: Optional[float] = None
+    r0_converged = False
+    last_rel_err_r = 0.0
+    a_top = 0.0
 
     for _outer in range(16):
         r0_cur = float(r[0])
-        # Top boundary k=0: P_0 = tau_0 * g_eff(r_0) / chi_Ross(T_0, P_0)
-        g_grav_0 = G_GRAV * mass_g / (r[0] * r[0])
+        # Top boundary k=0 for power-law opacity chi ~ P^a: P_0 = (1 + a) * tau_0 * g_eff(r_0) / chi_Ross(T_0, P_0)
+        g_grav_0 = _g_of_r(float(r[0]))
         g_eff_0 = max(g_grav_0 - g_rad[0], 0.05 * g_grav_0)
         pk = max(P_gas[0], 1.0e-8)
-        for _top_it in range(6):
+        dlnP_top = 0.05
+        for _top_it in range(15):
             _, chi0 = chi_ross_fn(0, float(T[0]), pk)
-            pk_new = tau_ross[0] * g_eff_0 / max(chi0, 1.0e-12)
-            pk = math.exp(0.55 * math.log(max(pk_new, 1.0e-12)) + 0.45 * math.log(max(pk, 1.0e-12)))
-            if abs(pk_new - pk) / max(pk, 1.0e-30) < 1.0e-4:
+            if _top_it < 4:
+                _, chi_hi = chi_ross_fn(0, float(T[0]), pk * math.exp(dlnP_top))
+                _, chi_lo = chi_ross_fn(0, float(T[0]), max(pk * math.exp(-dlnP_top), 1.0e-12))
+                a_top = min(
+                    max(math.log(max(chi_hi, 1.0e-30) / max(chi_lo, 1.0e-30)) / (2.0 * dlnP_top), 0.0),
+                    1.5,
+                )
+            pk_new = (1.0 + a_top) * tau_ross[0] * g_eff_0 / max(chi0, 1.0e-12)
+            rel_pk = abs(pk_new - pk) / max(pk, 1.0e-30)
+            w_damp = 1.0 / (1.0 + a_top)
+            pk = max(min(math.exp(w_damp * math.log(max(pk_new, 1.0e-12)) + (1.0 - w_damp) * math.log(max(pk, 1.0e-12))), 1.0e12), 1.0e-8)
+            if rel_pk < 1.0e-6:
+                pk = max(min(pk_new, 1.0e12), 1.0e-8)
                 break
         P_gas[0] = pk
         eos_states[0], chi_ross[0] = chi_ross_fn(0, float(T[0]), pk)
@@ -371,24 +440,24 @@ def integrate_spherical_hse(
         for k in range(1, Nd):
             dl = dln_tau[k - 1]
             dl_scale = dl / ref_dl
-            g_prev = G_GRAV * mass_g / (r[k - 1] * r[k - 1])
+            g_prev = _g_of_r(float(r[k - 1]))
             ge_prev = max(g_prev - g_rad[k - 1], 0.05 * g_prev)
             rhs_p_prev = tau_ross[k - 1] * ge_prev / max(chi_ross[k - 1], 1.0e-12)
             rhs_r_prev = tau_ross[k - 1] / max(eos_states[k - 1].rho * chi_ross[k - 1], 1.0e-30)
 
             pk_pred = max(P_gas[k - 1] + dl * rhs_p_prev, P_gas[k - 1] * (1.0 + 0.02 * dl_scale))
-            rk_pred = max(r[k - 1] - dl * rhs_r_prev, 0.1 * R1)
+            rk_pred = max(r[k - 1] - dl * rhs_r_prev, r_floor)
 
             pk_cur = pk_pred
             rk_cur = rk_pred
-            for _corr in range(2):
+            for _corr in range(3):
                 stk, chik = chi_ross_fn(k, float(T[k]), pk_cur)
-                gk = G_GRAV * mass_g / (rk_cur * rk_cur)
+                gk = _g_of_r(rk_cur)
                 gek = max(gk - g_rad[k], 0.05 * gk)
                 rhs_p_cur = tau_ross[k] * gek / max(chik, 1.0e-12)
                 rhs_r_cur = tau_ross[k] / max(stk.rho * chik, 1.0e-30)
-                pk_cur = max(P_gas[k - 1] + 0.5 * dl * (rhs_p_prev + rhs_p_cur), P_gas[k - 1] * (1.0 + 0.005 * dl_scale))
-                rk_cur = max(r[k - 1] - 0.5 * dl * (rhs_r_prev + rhs_r_cur), 0.1 * R1)
+                pk_cur = max(P_gas[k - 1] + dl * _log_mean_pos(rhs_p_prev, rhs_p_cur), P_gas[k - 1] * (1.0 + 0.005 * dl_scale))
+                rk_cur = max(r[k - 1] - dl * _log_mean_pos(rhs_r_prev, rhs_r_cur), r_floor)
 
             P_gas[k] = pk_cur
             r[k] = rk_cur
@@ -397,8 +466,11 @@ def integrate_spherical_hse(
         # Damped / secant r_0 update so r(tau_Ross = 1.0) converges to R1 without oscillating
         r_ref = float(r[tau_ref_idx]) if tau_ref_idx is not None else float(np.interp(0.0, log10_tau, r))
         err_r = R1 - r_ref
-        if abs(err_r) / R1 < 1.0e-6:
+        last_rel_err_r = abs(err_r) / max(R1, 1.0)
+        if pp or last_rel_err_r < 1.0e-6:
+            # Plane-parallel: the structure does not depend on r_0, so one shift places tau_Ross = 1 at R1
             r += err_r
+            r0_converged = True
             break
 
         z0_rel = max((r0_cur - r_ref) / R1, 0.0)
@@ -421,6 +493,12 @@ def integrate_spherical_hse(
         if _outer < 15:
             r[0] = max(r0_cur + dr0, R1 * (1.0 + 1.0e-7))
 
+    if not r0_converged:
+        print(
+            f"[HSE] WARNING: Outer radius r0 iteration did not converge in 16 iterations "
+            f"(rel err = {last_rel_err_r:.3e})."
+        )
+
     if with_thermo and eos_solver is not None:
         if hasattr(eos_solver, "solve_batch"):
             x_inits = [getattr(st, "_x_vec", None) for st in eos_states]
@@ -430,14 +508,14 @@ def integrate_spherical_hse(
             for k in range(Nd):
                 eos_states[k] = eos_solver.solve(float(T[k]), float(P_gas[k]), with_thermo=True)
 
-    # Radial column mass RHOX [g / cm^2]
+    # Radial column mass RHOX [g / cm^2]: int_0^tau_0 dtau / chi = (1 + a_top) * tau_0 / chi_0
     rhox = np.empty(Nd, dtype=np.float64)
-    rhox[0] = tau_ross[0] / max(chi_ross[0], 1.0e-12)
+    rhox[0] = (1.0 + a_top) * tau_ross[0] / max(chi_ross[0], 1.0e-12)
     for k in range(1, Nd):
         dl = dln_tau[k - 1]
         f0 = tau_ross[k - 1] / max(chi_ross[k - 1], 1.0e-12)
         f1 = tau_ross[k] / max(chi_ross[k], 1.0e-12)
-        rhox[k] = rhox[k - 1] + 0.5 * dl * (f0 + f1)
+        rhox[k] = rhox[k - 1] + dl * _log_mean_pos(f0, f1)
 
     return HSEStructure(
         T=T.copy(),
@@ -447,4 +525,6 @@ def integrate_spherical_hse(
         chi_ross=chi_ross,
         eos_states=eos_states,
         R1=R1,
+        r0_converged=r0_converged,
+        plane_parallel=pp,
     )

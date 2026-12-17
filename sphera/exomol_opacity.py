@@ -8,13 +8,21 @@ import math
 import os
 import re
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
+import warnings
 import numpy as np
 import requests
 
 from .abundances import SOLAR_C12_C13, SOLAR_O16_O18, SOLAR_TI_ISOTOPES
 from .atomic_opacity import _voigt_humlicek
 from .constants import C2_CM_K, C_LIGHT, M_U, PI
+from .modern_physics_data import (
+    _env_max_cache_bytes,
+    is_stale_tmp_file,
+    prune_lru_by_budget,
+    read_npz_member_shape,
+    save_npz_atomic,
+)
 
 try:
     import h5py
@@ -37,7 +45,7 @@ except ImportError:
 # Curated ExoMol registry: mol -> (exomol_slug, iso_slug, dataset_candidates, prefer_xsec_h5, mass_amu)
 EXOMOL_REGISTRY: Dict[str, Tuple[str, str, Tuple[str, ...], bool, float]] = {
     "H2O": ("H2O", "1H2-16O", ("POKAZATEL", "BT2"), True, 18.01056),
-    "TiO": ("TiO", "48Ti-16O", ("Toto",), True, 63.866),
+    "TiO": ("TiO", "48Ti-16O", ("Toto",), True, 63.94286),
     "CO": ("CO", "12C-16O", ("Li2015",), False, 27.99491),
     "OH": ("OH", "16O-1H", ("MYTHOS", "MoLLIST-OH"), False, 17.00274),
     "CN": ("CN", "12C-14N", ("KTPSYT", "Trihybrid", "MoLLIST"), False, 26.00307),
@@ -132,8 +140,12 @@ _HEADERS = {
     "User-Agent": "Mozilla/5.0 (compatible; SPHERA/2.0; +https://www.exomol.com)"
 }
 
-# Pressure grid [dyn/cm^2] for pressure-broadened ExoMol line-list synthesis (10^-6 to 10^2 bar)
-LINELIST_P_GRID = 10.0 ** np.array([0.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], dtype=np.float64)
+# Pressure grid [dyn/cm^2] for pressure-broadened ExoMol line-list synthesis (10^-6 to 10^2 bar):
+# 1/3-dex spacing over log10(P) in [3, 8] (matching ExoMolOP) prevents Voigt core/wing interpolation loss.
+LINELIST_P_GRID = 10.0 ** np.concatenate([
+    np.array([0.0, 2.0], dtype=np.float64),
+    np.linspace(3.0, 8.0, 16, dtype=np.float64),
+])
 
 # Solar H2 / He perturber number fractions matching ExoMolOP standard tables
 _BROAD_X_H2 = 0.85
@@ -202,43 +214,136 @@ def _parse_exomol_broad_file(path: str) -> Tuple[np.ndarray, np.ndarray]:
     return g_arr, n_arr
 
 
+def _find_broad_files(mol_name: str, data_dir: str) -> Tuple[Optional[str], Optional[str]]:
+    """Return local non-empty ``(__h2.broad, __he.broad)`` paths in ``exomol_data/<mol_name>``."""
+    mol_dir = os.path.join(data_dir, "exomol_data", mol_name) if data_dir else ""
+    if not mol_dir or not os.path.isdir(mol_dir):
+        return None, None
+    h2_path, he_path = None, None
+    for fn in sorted(os.listdir(mol_dir)):
+        full = os.path.join(mol_dir, fn)
+        if not os.path.isfile(full) or os.path.getsize(full) <= 0:
+            continue
+        low = fn.lower()
+        if low.endswith(".part"):
+            continue
+        if low.endswith("__h2.broad"):
+            h2_path = full
+        elif low.endswith("__he.broad"):
+            he_path = full
+    return h2_path, he_path
+
+
+_BROAD_CHECKED_SESSION: set = set()
+_BROAD_ERROR_RETRY_SECS = 86400.0
+
+
+def _probe_url_status(session: requests.Session, url: str, timeout: float = 15.0) -> str:
+    """Probe URL availability returning ``'ok'``, ``'missing'`` (HTTP 404/410), or ``'error'``."""
+    try:
+        r = session.head(url, headers=_HEADERS, allow_redirects=True, timeout=timeout)
+        if r.status_code < 400:
+            return "ok"
+        if r.status_code in (404, 410):
+            return "missing"
+        if r.status_code == 405:
+            r2 = session.get(url, headers=_HEADERS, stream=True, timeout=timeout)
+            sc2 = r2.status_code
+            r2.close()
+            if sc2 < 400:
+                return "ok"
+            if sc2 in (404, 410):
+                return "missing"
+    except requests.RequestException:
+        pass
+    return "error"
+
+
+def _ensure_broad_files(mol_name: str, data_dir: str) -> Tuple[Optional[str], Optional[str]]:
+    """Locate local H2/He ExoMol .broad files, downloading missing partners without re-probing missing URLs."""
+    h2_path, he_path = _find_broad_files(mol_name, data_dir)
+    if (h2_path is None or he_path is None) and data_dir and mol_name in _EXOMOL_HAS_BROAD_FILES:
+        reg = EXOMOL_REGISTRY.get(mol_name)
+        mol_slug = reg[0] if reg is not None else mol_name
+        iso_slug = reg[1] if reg is not None else None
+        if iso_slug:
+            mol_dir = os.path.join(data_dir, "exomol_data", mol_name)
+            os.makedirs(mol_dir, exist_ok=True)
+            status_path = os.path.join(mol_dir, ".broad_status.json")
+            status_map: Dict[str, dict] = {}
+            if os.path.isfile(status_path):
+                try:
+                    with open(status_path, "r", encoding="utf-8") as sf:
+                        loaded = json.load(sf)
+                    if isinstance(loaded, dict):
+                        status_map = loaded
+                except Exception:
+                    status_map = {}
+
+            retry_forced = os.environ.get("SPHERA_RETRY_BROAD", "").strip() == "1"
+            now = time.time()
+            session: Optional[requests.Session] = None
+            dirty_status = False
+
+            for partner, cur_path in (("H2", h2_path), ("He", he_path)):
+                if cur_path is not None:
+                    if partner in status_map:
+                        status_map.pop(partner, None)
+                        dirty_status = True
+                    continue
+                sess_key = (os.path.abspath(data_dir), mol_name, partner)
+                if (not retry_forced) and sess_key in _BROAD_CHECKED_SESSION:
+                    continue
+                prev = status_map.get(partner)
+                if (not retry_forced) and isinstance(prev, dict):
+                    p_st = prev.get("status")
+                    p_ts = float(prev.get("checked_at", 0.0) or 0.0)
+                    if p_st == "missing":
+                        _BROAD_CHECKED_SESSION.add(sess_key)
+                        continue
+                    if p_st == "error" and (now - p_ts) < _BROAD_ERROR_RETRY_SECS:
+                        _BROAD_CHECKED_SESSION.add(sess_key)
+                        continue
+
+                if session is None:
+                    session = requests.Session()
+                fname = f"{iso_slug}__{partner}.broad"
+                url = f"https://www.exomol.com/db/{mol_slug}/{iso_slug}/{fname}"
+                _BROAD_CHECKED_SESSION.add(sess_key)
+                probe = _probe_url_status(session, url, timeout=5.0)
+                if probe == "ok":
+                    try:
+                        _download_file(session, url, os.path.join(mol_dir, fname))
+                        status_map.pop(partner, None)
+                        dirty_status = True
+                    except Exception:
+                        status_map[partner] = {"status": "error", "checked_at": now}
+                        dirty_status = True
+                elif probe == "missing":
+                    status_map[partner] = {"status": "missing", "checked_at": now}
+                    dirty_status = True
+                else:
+                    status_map[partner] = {"status": "error", "checked_at": now}
+                    dirty_status = True
+
+            if dirty_status:
+                try:
+                    tmp_st = status_path + ".tmp"
+                    with open(tmp_st, "w", encoding="utf-8") as sf:
+                        json.dump(status_map, sf, indent=2, sort_keys=True)
+                    os.replace(tmp_st, status_path)
+                except OSError:
+                    pass
+            h2_path, he_path = _find_broad_files(mol_name, data_dir)
+    return h2_path, he_path
+
+
 def _load_exomol_broadening(
     mol_name: str,
     data_dir: str,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, str]:
     """Load (or download) H2/He ExoMol .broad parameters for base molecule ``mol_name``."""
-    reg = EXOMOL_REGISTRY.get(mol_name)
-    mol_slug = reg[0] if reg is not None else mol_name
-    iso_slug = reg[1] if reg is not None else None
-    mol_dir = os.path.join(data_dir, "exomol_data", mol_name) if data_dir else ""
-
-    def _find_broad_pair() -> Tuple[Optional[str], Optional[str]]:
-        if not mol_dir or not os.path.isdir(mol_dir):
-            return None, None
-        h2_path, he_path = None, None
-        for fn in sorted(os.listdir(mol_dir)):
-            low = fn.lower()
-            if low.endswith("__h2.broad"):
-                h2_path = os.path.join(mol_dir, fn)
-            elif low.endswith("__he.broad"):
-                he_path = os.path.join(mol_dir, fn)
-        return h2_path, he_path
-
-    h2_path, he_path = _find_broad_pair()
-    if (h2_path is None or he_path is None) and mol_dir and iso_slug and mol_name in _EXOMOL_HAS_BROAD_FILES:
-        os.makedirs(mol_dir, exist_ok=True)
-        session = requests.Session()
-        for partner, cur_path in (("H2", h2_path), ("He", he_path)):
-            if cur_path is not None:
-                continue
-            fname = f"{iso_slug}__{partner}.broad"
-            url = f"https://www.exomol.com/db/{mol_slug}/{iso_slug}/{fname}"
-            try:
-                if _url_exists(session, url, timeout=10.0):
-                    _download_file(session, url, os.path.join(mol_dir, fname))
-            except Exception:
-                pass
-        h2_path, he_path = _find_broad_pair()
+    h2_path, he_path = _ensure_broad_files(mol_name, data_dir)
 
     gh2_def, nh2_def, ghe_def, nhe_def = EXOMOL_BROAD_DEFAULTS.get(mol_name, _EXOMOLOP_FALLBACK_BROAD)
     used_file_h2 = False
@@ -291,17 +396,7 @@ def _load_exomol_broadening(
 
 
 def _url_exists(session: requests.Session, url: str, timeout: float = 15.0) -> bool:
-    try:
-        r = session.head(url, headers=_HEADERS, allow_redirects=True, timeout=timeout)
-        if r.status_code == 200:
-            return True
-        if r.status_code == 405:
-            r2 = session.get(url, headers=_HEADERS, stream=True, timeout=timeout)
-            r2.close()
-            return r2.status_code == 200
-    except requests.RequestException:
-        pass
-    return False
+    return _probe_url_status(session, url, timeout=timeout) == "ok"
 
 
 def _download_file(session: requests.Session, url: str, dest_path: str) -> str:
@@ -310,25 +405,65 @@ def _download_file(session: requests.Session, url: str, dest_path: str) -> str:
         return dest_path
 
     part_path = dest_path + ".part"
+    fname = os.path.basename(dest_path)
+    low_name = fname.lower()
     print(f"[ExoMol] Downloading {url} -> {dest_path}")
-    with session.get(url, headers=_HEADERS, stream=True, timeout=120) as r:
-        r.raise_for_status()
-        total = int(r.headers.get("content-length", 0))
-        downloaded = 0
-        last_pct = -10
-        with open(part_path, "wb") as f:
-            for chunk in r.iter_content(chunk_size=1024 * 1024):
-                if not chunk:
-                    continue
-                f.write(chunk)
-                downloaded += len(chunk)
-                if total > 0:
-                    pct = int(100 * downloaded / total)
-                    if pct >= last_pct + 20:
-                        last_pct = pct
-                        print(f"[ExoMol]   {os.path.basename(dest_path)}: {pct}% ({downloaded/1e6:.1f}/{total/1e6:.1f} MB)")
-    os.replace(part_path, dest_path)
+    try:
+        with session.get(url, headers=_HEADERS, stream=True, timeout=120) as r:
+            r.raise_for_status()
+            ctype = r.headers.get("content-type", "")
+            if "text/html" in ctype.lower():
+                raise IOError(f"Refusing HTML response (Content-Type: {ctype}) while downloading {fname}")
+            total = int(r.headers.get("content-length", 0))
+            downloaded = 0
+            last_pct = -10
+            with open(part_path, "wb") as f:
+                for chunk in r.iter_content(chunk_size=1024 * 1024):
+                    if not chunk:
+                        continue
+                    f.write(chunk)
+                    downloaded += len(chunk)
+                    if total > 0:
+                        pct = int(100 * downloaded / total)
+                        if pct >= last_pct + 20:
+                            last_pct = pct
+                            print(f"[ExoMol]   {fname}: {pct}% ({downloaded/1e6:.1f}/{total/1e6:.1f} MB)")
+            if downloaded <= 0:
+                raise IOError(f"Empty download for {fname}")
+            if total > 0 and not r.headers.get("content-encoding") and downloaded != total:
+                raise IOError(
+                    f"Incomplete download for {fname}: got {downloaded} of {total} bytes"
+                )
+        with open(part_path, "rb") as chk:
+            head = chk.read(512)
+        head_l = head.lstrip().lower()
+        if head_l.startswith((b"<!doctype html", b"<html", b"<head", b"<title")):
+            raise IOError(f"Refusing HTML error page saved as {fname}")
+        if low_name.endswith(".h5") and not head.startswith(b"\x89HDF\r\n\x1a\n"):
+            raise IOError(f"Invalid HDF5 header in downloaded file {fname}")
+        if low_name.endswith(".gz") and not head.startswith(b"\x1f\x8b"):
+            raise IOError(f"Invalid gzip header in downloaded file {fname}")
+        if low_name.endswith(".bz2") and not head.startswith(b"BZh"):
+            raise IOError(f"Invalid bzip2 header in downloaded file {fname}")
+        os.replace(part_path, dest_path)
+    except Exception:
+        if os.path.exists(part_path):
+            try:
+                os.remove(part_path)
+            except OSError:
+                pass
+        raise
     return dest_path
+
+
+def _format_byte_size(n_bytes: int) -> str:
+    if n_bytes >= 1_000_000_000:
+        return f"{n_bytes / 1.0e9:.2f} GB"
+    if n_bytes >= 1_000_000:
+        return f"{n_bytes / 1.0e6:.1f} MB"
+    if n_bytes >= 1_000:
+        return f"{n_bytes / 1.0e3:.0f} KB"
+    return f"{n_bytes} B"
 
 
 def _query_exomol_api(
@@ -337,6 +472,7 @@ def _query_exomol_api(
     iso_slug: Optional[str] = None,
     ds_candidates: Tuple[str, ...] = (),
     iso_formula: Optional[str] = None,
+    file_sizes: Optional[Dict[str, int]] = None,
 ) -> Dict[str, List[str]]:
     """Query ExoMol JSON API for exact live opacity (.h5) and linelist (.pf/.states/.trans) URLs."""
     result: Dict[str, List[str]] = {"h5": [], "pf": [], "states": [], "trans": []}
@@ -408,6 +544,19 @@ def _query_exomol_api(
         ]
         return exact
 
+    def _record_size(fobj: dict, url: str) -> None:
+        if file_sizes is None or not url:
+            return
+        raw_sz = fobj.get("size")
+        if raw_sz is None:
+            return
+        try:
+            sz_int = int(raw_sz)
+            if sz_int > 0:
+                file_sizes[url] = sz_int
+        except (TypeError, ValueError):
+            pass
+
     opacity_sec = chosen_iso_dict.get("opacity", {})
     if isinstance(opacity_sec, dict):
         ds_obj = _pick_dataset(opacity_sec, ds_candidates)
@@ -416,6 +565,7 @@ def _query_exomol_api(
                 u = _norm_url(fobj.get("url", ""))
                 if u.endswith(".xsec.TauREx.h5"):
                     result["h5"].append(u)
+                    _record_size(fobj, u)
             result["h5"] = _filter_iso_urls(result["h5"])
 
     pf_sec = chosen_iso_dict.get("partitionfunction", {})
@@ -439,6 +589,7 @@ def _query_exomol_api(
                 u = _norm_url(fobj.get("url", ""))
                 if u.endswith(".pf"):
                     result["pf"].append(u)
+                    _record_size(fobj, u)
             result["pf"] = _filter_iso_urls(result["pf"])
 
     if isinstance(ll_sec, dict):
@@ -448,8 +599,10 @@ def _query_exomol_api(
                 u = _norm_url(fobj.get("url", ""))
                 if ".states" in u:
                     result["states"].append(u)
+                    _record_size(fobj, u)
                 elif ".trans" in u:
                     result["trans"].append(u)
+                    _record_size(fobj, u)
             result["states"] = _filter_iso_urls(result["states"])
             result["trans"] = _filter_iso_urls(result["trans"])
 
@@ -467,13 +620,15 @@ def _find_local_mol_files(mol_name: str, data_dir: str, sub_rel_dir: Optional[st
             os.path.join(data_dir, "exomol_data", mol_name),
         ]
     root_pat = re.compile(rf"(?:^|[_\-.]){re.escape(mol_name.lower())}(?:__|_|\.|-)")
-    found = {"h5": [], "pf": [], "states": [], "trans": []}
+    found = {"h5": [], "pf": [], "states": [], "trans": [], "broad": []}
     for d in search_dirs:
         if not os.path.isdir(d):
             continue
         for fn in sorted(os.listdir(d)):
             full = os.path.join(d, fn)
             if not os.path.isfile(full):
+                continue
+            if os.path.getsize(full) <= 0:
                 continue
             low = fn.lower()
             if d == data_dir and not root_pat.search(low):
@@ -487,17 +642,40 @@ def _find_local_mol_files(mol_name: str, data_dir: str, sub_rel_dir: Optional[st
             elif ".trans" in low and not low.endswith(".part") and not low.endswith(".trans_manifest.json"):
                 found["trans"].append(full)
     if found["trans"]:
-        manifest_dir = os.path.dirname(found["trans"][0])
-        manifest_path = os.path.join(manifest_dir, ".trans_manifest.json")
-        if os.path.isfile(manifest_path):
-            try:
-                with open(manifest_path, "r", encoding="utf-8") as mf:
-                    expected = json.load(mf)
-                have_names = {os.path.basename(p) for p in found["trans"]}
-                if isinstance(expected, list) and any(str(name) not in have_names for name in expected):
-                    found["trans"] = []
-            except Exception:
-                pass
+        trans_dirs = list(dict.fromkeys(os.path.dirname(p) for p in found["trans"]))
+        filtered_trans: List[str] = []
+        complete = True
+        for manifest_dir in trans_dirs:
+            dir_trans = [p for p in found["trans"] if os.path.dirname(p) == manifest_dir]
+            manifest_path = os.path.join(manifest_dir, ".trans_manifest.json")
+            if os.path.isfile(manifest_path):
+                try:
+                    with open(manifest_path, "r", encoding="utf-8") as mf:
+                        expected = json.load(mf)
+                    if not isinstance(expected, list) or len(expected) == 0:
+                        complete = False
+                        break
+                    expected_names = list(dict.fromkeys(str(name) for name in expected))
+                    have_by_name = {os.path.basename(p): p for p in dir_trans}
+                    if any(name not in have_by_name for name in expected_names):
+                        complete = False
+                        break
+                    filtered_trans.extend(sorted(have_by_name[name] for name in expected_names))
+                except Exception:
+                    complete = False
+                    break
+            else:
+                has_part = any(
+                    ".trans" in fn.lower() and fn.lower().endswith(".part")
+                    for fn in os.listdir(manifest_dir)
+                )
+                if has_part:
+                    complete = False
+                    break
+                filtered_trans.extend(dir_trans)
+        found["trans"] = sorted(filtered_trans) if complete else []
+    h2_b, he_b = _find_broad_files(mol_name, data_dir)
+    found["broad"] = [p for p in (h2_b, he_b) if p is not None]
     return found
 
 
@@ -506,6 +684,7 @@ def ensure_exomol_files(
     data_dir: str,
     iso_override: Optional[Tuple[str, str, str, Tuple[str, ...], bool, float]] = None,
     sub_rel_dir: Optional[str] = None,
+    allow_linelist_fallback: bool = False,
 ) -> Dict[str, List[str]]:
     """Locate local ExoMol files for mol_name (or an isotopologue), or download from exomol.com."""
     found = _find_local_mol_files(mol_name, data_dir, sub_rel_dir=sub_rel_dir)
@@ -516,63 +695,130 @@ def ensure_exomol_files(
         mol_dir = os.path.join(data_dir, "exomol_data", sub_rel_dir)
     else:
         mol_dir = os.path.join(data_dir, "exomol_data", mol_name)
-    os.makedirs(mol_dir, exist_ok=True)
-    session = requests.Session()
 
     iso_formula: Optional[str] = None
     if iso_override is not None:
         mol_slug, iso_formula, iso_slug, ds_candidates, prefer_h5, _ = iso_override
+        in_registry = True
     elif mol_name in EXOMOL_REGISTRY:
         mol_slug, iso_slug, ds_candidates, prefer_h5, _ = EXOMOL_REGISTRY[mol_name]
+        in_registry = True
     else:
         mol_slug, iso_slug, ds_candidates, prefer_h5 = mol_name, None, (), True
+        in_registry = False
+
+    if prefer_h5 and in_registry and (not HAS_H5PY) and (not allow_linelist_fallback):
+        raise ImportError(
+            f"[ExoMol] '{mol_name}' uses ExoMolOP .xsec.TauREx.h5 cross-section tables "
+            f"(~365 MB) instead of downloading potentially multi-GB full line lists (e.g. H2O/CH4/NH3/TiO), "
+            f"but 'h5py' is not installed. Install h5py (`pip install h5py`) or pass "
+            f"allow_linelist_fallback=True to explicitly force a full line-list download."
+        )
+
+    session = requests.Session()
 
     # Query official ExoMol JSON API first to get exact live URLs (handles .R15000 vs __R15000, chunked .trans, etc.)
-    api_urls = _query_exomol_api(session, mol_slug, iso_slug, ds_candidates, iso_formula=iso_formula)
+    file_sizes: Dict[str, int] = {}
+    api_urls = _query_exomol_api(
+        session, mol_slug, iso_slug, ds_candidates, iso_formula=iso_formula, file_sizes=file_sizes
+    )
+
+    def _summarize_urls(urls: List[str]) -> str:
+        known = [file_sizes[u] for u in urls if u in file_sizes]
+        if not known:
+            return ""
+        prefix_sym = "~" if len(known) == len(urls) else ">="
+        return f", {prefix_sym}{_format_byte_size(sum(known))}"
+
+    if prefer_h5 and (not HAS_H5PY) and (not allow_linelist_fallback):
+        ll_urls_chk = api_urls["pf"] + api_urls["states"] + api_urls["trans"]
+        known_ll_bytes = sum(file_sizes.get(u, 0) for u in ll_urls_chk)
+        if api_urls["h5"] or len(api_urls["trans"]) > 1 or known_ll_bytes >= 500_000_000:
+            raise ImportError(
+                f"[ExoMol] '{mol_name}' requires 'h5py' to download/read ExoMolOP .h5 cross-section tables "
+                f"instead of falling back to a large full line-list download "
+                f"({len(api_urls['trans'])} .trans file(s){_summarize_urls(ll_urls_chk)}). "
+                f"Install h5py (`pip install h5py`) or pass allow_linelist_fallback=True."
+            )
+
     if prefer_h5 and HAS_H5PY and api_urls["h5"]:
-        _download_file(session, api_urls["h5"][0], os.path.join(mol_dir, os.path.basename(api_urls["h5"][0])))
+        os.makedirs(mol_dir, exist_ok=True)
+        h5_url = api_urls["h5"][0]
+        print(f"[ExoMol] {mol_name}: downloading ExoMolOP cross-section file ({os.path.basename(h5_url)}{_summarize_urls([h5_url])}).")
+        _download_file(session, h5_url, os.path.join(mol_dir, os.path.basename(h5_url)))
         if api_urls["pf"]:
             _download_file(session, api_urls["pf"][0], os.path.join(mol_dir, os.path.basename(api_urls["pf"][0])))
         return _find_local_mol_files(mol_name, data_dir, sub_rel_dir=sub_rel_dir)
 
     def _write_trans_manifest(urls: List[str]) -> None:
+        expected = list(dict.fromkeys(os.path.basename(u) for u in urls))
+        if not expected:
+            raise RuntimeError(f"Empty transition file list for '{mol_name}'.")
         mpath = os.path.join(mol_dir, ".trans_manifest.json")
         tmp_m = mpath + ".tmp"
         with open(tmp_m, "w", encoding="utf-8") as mf:
-            json.dump([os.path.basename(u) for u in urls], mf)
+            json.dump(expected, mf)
         os.replace(tmp_m, mpath)
 
-    if not prefer_h5 and api_urls["pf"] and api_urls["states"] and api_urls["trans"]:
+    def _download_linelist() -> Dict[str, List[str]]:
+        n_trans = len(api_urls["trans"])
+        ll_urls = api_urls["pf"][:1] + api_urls["states"][:1] + api_urls["trans"]
+        size_note = _summarize_urls(ll_urls)
+        known_ll_bytes = sum(file_sizes.get(u, 0) for u in ll_urls)
+        if prefer_h5 and (not allow_linelist_fallback) and (n_trans > 3 or known_ll_bytes >= 1_000_000_000):
+            raise RuntimeError(
+                f"[ExoMol] Refusing unannounced large line-list fallback for '{mol_name}' "
+                f"({n_trans} .trans file(s){size_note}) because no .xsec.TauREx.h5 file was found. "
+                f"Pass allow_linelist_fallback=True to explicitly allow this download."
+            )
+        if prefer_h5 and not HAS_H5PY:
+            print(
+                f"[ExoMol] WARNING: {mol_name}: 'h5py' is not installed and allow_linelist_fallback=True; "
+                f"downloading full line list ({n_trans} .trans file(s){size_note})..."
+            )
+        elif prefer_h5:
+            print(
+                f"[ExoMol] WARNING: {mol_name}: no .xsec.TauREx.h5 cross-section file found; "
+                f"downloading full line list ({n_trans} .trans file(s){size_note})..."
+            )
+        else:
+            print(
+                f"[ExoMol] {mol_name}: preparing line-list download "
+                f"({n_trans} .trans file(s){size_note}) -> {mol_dir}"
+            )
+        os.makedirs(mol_dir, exist_ok=True)
+        _write_trans_manifest(api_urls["trans"])
         _download_file(session, api_urls["pf"][0], os.path.join(mol_dir, os.path.basename(api_urls["pf"][0])))
         _download_file(session, api_urls["states"][0], os.path.join(mol_dir, os.path.basename(api_urls["states"][0])))
         for t_url in api_urls["trans"]:
             _download_file(session, t_url, os.path.join(mol_dir, os.path.basename(t_url)))
-        _write_trans_manifest(api_urls["trans"])
-        return _find_local_mol_files(mol_name, data_dir, sub_rel_dir=sub_rel_dir)
+        out = _find_local_mol_files(mol_name, data_dir, sub_rel_dir=sub_rel_dir)
+        if not (out["pf"] and out["states"] and out["trans"]):
+            raise RuntimeError(f"Incomplete ExoMol line-list download for '{mol_name}' in {mol_dir}.")
+        return out
+
+    if not prefer_h5 and api_urls["pf"] and api_urls["states"] and api_urls["trans"]:
+        return _download_linelist()
 
     # Fallback direct URL probing if API didn't return matching mode
-    if iso_slug is not None:
-        if prefer_h5 and HAS_H5PY:
-            for ds_name in ds_candidates:
-                base_url = f"https://www.exomol.com/db/{mol_slug}/{iso_slug}/{ds_name}"
-                prefix = f"{iso_slug}__{ds_name}"
-                for sep in (".", "__"):
-                    h5_name = f"{prefix}{sep}R15000_0.3-50mu.xsec.TauREx.h5"
-                    h5_url = f"{base_url}/{h5_name}"
-                    if _url_exists(session, h5_url):
-                        _download_file(session, h5_url, os.path.join(mol_dir, h5_name))
-                        pf_url = f"{base_url}/{prefix}.pf"
-                        if _url_exists(session, pf_url):
-                            _download_file(session, pf_url, os.path.join(mol_dir, f"{prefix}.pf"))
-                        return _find_local_mol_files(mol_name, data_dir, sub_rel_dir=sub_rel_dir)
+    if prefer_h5 and HAS_H5PY and iso_slug is not None:
+        for ds_name in ds_candidates:
+            base_url = f"https://www.exomol.com/db/{mol_slug}/{iso_slug}/{ds_name}"
+            prefix = f"{iso_slug}__{ds_name}"
+            for sep in (".", "__"):
+                h5_name = f"{prefix}{sep}R15000_0.3-50mu.xsec.TauREx.h5"
+                h5_url = f"{base_url}/{h5_name}"
+                if _url_exists(session, h5_url):
+                    os.makedirs(mol_dir, exist_ok=True)
+                    print(f"[ExoMol] {mol_name}: downloading ExoMolOP cross-section file ({h5_name}).")
+                    _download_file(session, h5_url, os.path.join(mol_dir, h5_name))
+                    pf_url = f"{base_url}/{prefix}.pf"
+                    if _url_exists(session, pf_url):
+                        _download_file(session, pf_url, os.path.join(mol_dir, f"{prefix}.pf"))
+                    return _find_local_mol_files(mol_name, data_dir, sub_rel_dir=sub_rel_dir)
 
-        if api_urls["pf"] and api_urls["states"] and api_urls["trans"]:
-            _download_file(session, api_urls["pf"][0], os.path.join(mol_dir, os.path.basename(api_urls["pf"][0])))
-            _download_file(session, api_urls["states"][0], os.path.join(mol_dir, os.path.basename(api_urls["states"][0])))
-            for t_url in api_urls["trans"]:
-                _download_file(session, t_url, os.path.join(mol_dir, os.path.basename(t_url)))
-            _write_trans_manifest(api_urls["trans"])
-            return _find_local_mol_files(mol_name, data_dir, sub_rel_dir=sub_rel_dir)
+    if api_urls["pf"] and api_urls["states"] and api_urls["trans"]:
+        return _download_linelist()
 
     raise RuntimeError(
         f"Could not locate or download ExoMol opacity files for '{mol_name}' "
@@ -603,10 +849,15 @@ def _read_exomol_pf(pf_path: str) -> Tuple[np.ndarray, np.ndarray]:
             parts = line.split()
             if len(parts) >= 2:
                 try:
-                    temps.append(float(parts[0]))
-                    qs.append(float(parts[1]))
+                    t_v = float(parts[0])
+                    q_v = float(parts[1])
+                    if math.isfinite(t_v) and t_v > 0.0 and math.isfinite(q_v) and q_v > 0.0:
+                        temps.append(t_v)
+                        qs.append(q_v)
                 except ValueError:
                     continue
+    if not temps:
+        raise ValueError(f"No valid partition-function records found in '{pf_path}'")
     return np.array(temps, dtype=np.float64), np.array(qs, dtype=np.float64)
 
 
@@ -621,6 +872,8 @@ def _read_exomol_states(states_path: str) -> Tuple[np.ndarray, np.ndarray, np.nd
                     sid = int(parts[0])
                     en = float(parts[1])
                     g = float(parts[2])
+                    if sid < 0 or not (math.isfinite(en) and math.isfinite(g)):
+                        continue
                     j_val = 0
                     if len(parts) >= 4:
                         try:
@@ -635,6 +888,8 @@ def _read_exomol_states(states_path: str) -> Tuple[np.ndarray, np.ndarray, np.nd
                     js.append(j_val)
                 except ValueError:
                     continue
+    if not ids:
+        raise ValueError(f"No valid state records found in '{states_path}'")
     max_id = max(ids)
     e_arr = np.zeros(max_id + 1, dtype=np.float64)
     g_arr = np.zeros(max_id + 1, dtype=np.float64)
@@ -646,7 +901,7 @@ def _read_exomol_states(states_path: str) -> Tuple[np.ndarray, np.ndarray, np.nd
     return e_arr, g_arr, j_arr
 
 
-@njit(inline="always")
+@njit(inline="always", cache=True)
 def _voigt_fast(a: float, v: float) -> float:
     """Fast Voigt profile H(a, v) combining Gaussian core, Region I rational tail, and Humlicek w4."""
     av = abs(v)
@@ -661,7 +916,7 @@ def _voigt_fast(a: float, v: float) -> float:
     return _voigt_humlicek(a, v)
 
 
-@njit(parallel=True)
+@njit(parallel=True, cache=True)
 def _compute_exomol_linelist_xsec_voigt(
     wl_grid_nm: np.ndarray,
     nu_line_cm1: np.ndarray,
@@ -832,7 +1087,7 @@ def _compute_exomol_linelist_xsec_voigt(
     return xsec
 
 
-@njit(parallel=True)
+@njit(parallel=True, cache=True)
 def _compute_exomol_linelist_xsec(
     wl_grid_nm: np.ndarray,
     nu_line_cm1: np.ndarray,
@@ -911,7 +1166,7 @@ def _compute_exomol_linelist_xsec(
     return xsec
 
 
-@njit
+@njit(cache=True)
 def _parse_trans_chunk_numba(
     buf: np.ndarray,
     e_state: np.ndarray,
@@ -934,85 +1189,123 @@ def _parse_trans_chunk_numba(
 
     i = 0
     while i < n_bytes:
-        while i < n_bytes and (buf[i] == 32 or buf[i] == 9 or buf[i] == 13 or buf[i] == 10):
-            i += 1
+        while i < n_bytes:
+            b = int(buf[i])
+            if b == 32 or b == 9 or b == 13 or b == 10:
+                i += 1
+            else:
+                break
         if i >= n_bytes:
             break
 
         up = 0
         has_up = False
-        while i < n_bytes and 48 <= buf[i] <= 57:
-            up = up * 10 + (buf[i] - 48)
-            has_up = True
-            i += 1
+        while i < n_bytes:
+            b = int(buf[i])
+            if 48 <= b <= 57:
+                up = up * 10 + (b - 48)
+                has_up = True
+                i += 1
+            else:
+                break
         if not has_up:
-            while i < n_bytes and buf[i] != 10:
+            while i < n_bytes and int(buf[i]) != 10:
                 i += 1
             continue
 
-        while i < n_bytes and (buf[i] == 32 or buf[i] == 9):
-            i += 1
+        while i < n_bytes:
+            b = int(buf[i])
+            if b == 32 or b == 9:
+                i += 1
+            else:
+                break
 
         lo = 0
         has_lo = False
-        while i < n_bytes and 48 <= buf[i] <= 57:
-            lo = lo * 10 + (buf[i] - 48)
-            has_lo = True
-            i += 1
+        while i < n_bytes:
+            b = int(buf[i])
+            if 48 <= b <= 57:
+                lo = lo * 10 + (b - 48)
+                has_lo = True
+                i += 1
+            else:
+                break
         if not has_lo:
-            while i < n_bytes and buf[i] != 10:
+            while i < n_bytes and int(buf[i]) != 10:
                 i += 1
             continue
 
-        while i < n_bytes and (buf[i] == 32 or buf[i] == 9):
-            i += 1
+        while i < n_bytes:
+            b = int(buf[i])
+            if b == 32 or b == 9:
+                i += 1
+            else:
+                break
 
         neg = False
-        if i < n_bytes and (buf[i] == 45 or buf[i] == 43):
-            neg = (buf[i] == 45)
-            i += 1
+        if i < n_bytes:
+            b_sgn = int(buf[i])
+            if b_sgn == 45 or b_sgn == 43:
+                neg = (b_sgn == 45)
+                i += 1
 
         sig = 0
         n_sig = 0
         dec_exp = 0
         has_dig = False
-        while i < n_bytes and 48 <= buf[i] <= 57:
-            d = buf[i] - 48
-            has_dig = True
-            if n_sig < 17:
-                if sig > 0 or d > 0:
-                    sig = sig * 10 + d
-                    n_sig += 1
-            else:
-                dec_exp += 1
-            i += 1
-
-        if i < n_bytes and buf[i] == 46:
-            i += 1
-            while i < n_bytes and 48 <= buf[i] <= 57:
-                d = buf[i] - 48
+        while i < n_bytes:
+            b = int(buf[i])
+            if 48 <= b <= 57:
+                d = b - 48
                 has_dig = True
                 if n_sig < 17:
                     if sig > 0 or d > 0:
                         sig = sig * 10 + d
                         n_sig += 1
-                    dec_exp -= 1
+                else:
+                    dec_exp += 1
                 i += 1
+            else:
+                break
+
+        if i < n_bytes and int(buf[i]) == 46:
+            i += 1
+            while i < n_bytes:
+                b = int(buf[i])
+                if 48 <= b <= 57:
+                    d = b - 48
+                    has_dig = True
+                    if n_sig < 17:
+                        if sig > 0 or d > 0:
+                            sig = sig * 10 + d
+                            n_sig += 1
+                        dec_exp -= 1
+                    i += 1
+                else:
+                    break
 
         exp_val = 0
         exp_neg = False
-        if i < n_bytes and (buf[i] == 69 or buf[i] == 101 or buf[i] == 68 or buf[i] == 100):
-            i += 1
-            if i < n_bytes and (buf[i] == 45 or buf[i] == 43):
-                exp_neg = (buf[i] == 45)
+        if i < n_bytes:
+            b_exp = int(buf[i])
+            if b_exp == 69 or b_exp == 101 or b_exp == 68 or b_exp == 100:
                 i += 1
-            while i < n_bytes and 48 <= buf[i] <= 57:
-                exp_val = exp_val * 10 + (buf[i] - 48)
-                i += 1
+                if i < n_bytes:
+                    b_esgn = int(buf[i])
+                    if b_esgn == 45 or b_esgn == 43:
+                        exp_neg = (b_esgn == 45)
+                        i += 1
+                while i < n_bytes:
+                    b = int(buf[i])
+                    if 48 <= b <= 57:
+                        exp_val = exp_val * 10 + (b - 48)
+                        i += 1
+                    else:
+                        break
 
-        while i < n_bytes and buf[i] != 10:
+        while i < n_bytes and int(buf[i]) != 10:
             i += 1
-        if i < n_bytes and buf[i] == 10:
+        if i < n_bytes and int(buf[i]) == 10:
             i += 1
 
         if not has_dig or neg or sig == 0:
@@ -1197,6 +1490,28 @@ def _build_from_linelist(
         jlow_arr = np.concatenate(jlow_chunks)
         aul_arr = np.concatenate(aul_chunks)
     else:
+        # Confirm that the .trans files contain at least some valid records before accepting 0 in-band lines
+        n_states_1 = len(e_state)
+        any_valid_trans = False
+        for tpath in files["trans"]:
+            with _open_binary_maybe_compressed(tpath) as tf_chk:
+                sample_b = tf_chk.read(1024 * 1024)
+            for raw_ln in sample_b.splitlines()[:1000]:
+                parts = raw_ln.split()
+                if len(parts) >= 3:
+                    try:
+                        iu = int(parts[0])
+                        il = int(parts[1])
+                        av = float(parts[2])
+                        if 0 <= iu < n_states_1 and 0 <= il < n_states_1 and math.isfinite(av) and av >= 0.0:
+                            any_valid_trans = True
+                            break
+                    except ValueError:
+                        continue
+            if any_valid_trans:
+                break
+        if files["trans"] and not any_valid_trans:
+            raise ValueError(f"No valid transition records found in {files['trans']}")
         nu_arr = np.zeros(0, dtype=np.float64)
         elow_arr = np.zeros(0, dtype=np.float64)
         ga_arr = np.zeros(0, dtype=np.float64)
@@ -1276,15 +1591,213 @@ def _build_from_linelist(
     return T_grid, P_grid, ln_xsec
 
 
+_H5_HIGH_T_KNOTS: Tuple[float, ...] = (3700.0, 4200.0, 4800.0, 5600.0, 6600.0, 8000.0)
+
+
+def _eval_h5_partition_function(
+    T_eval: np.ndarray,
+    pf_path: Optional[str],
+    mol_base: str,
+) -> np.ndarray:
+    """Evaluate Q(T) on ``T_eval`` from a local ExoMol ``.pf`` file with power-law high-T tail."""
+    T_arr = np.maximum(np.asarray(T_eval, dtype=np.float64), 1.0)
+    if pf_path and os.path.isfile(pf_path):
+        try:
+            pf_T, pf_Q = _read_exomol_pf(pf_path)
+            ok = np.isfinite(pf_T) & np.isfinite(pf_Q) & (pf_T > 0.0) & (pf_Q > 0.0)
+            if np.sum(ok) >= 2:
+                t_v = pf_T[ok]
+                q_v = pf_Q[ok]
+                ord_i = np.argsort(t_v)
+                t_v = t_v[ord_i]
+                q_v = q_v[ord_i]
+                ln_t = np.log(t_v)
+                ln_q = np.log(q_v)
+                q_out = np.exp(np.interp(np.log(T_arr), ln_t, ln_q))
+                t_top = float(t_v[-1])
+                hi = T_arr > t_top
+                if np.any(hi):
+                    tail = t_v >= 0.8 * t_top
+                    if np.sum(tail) >= 2:
+                        slope = float(np.polyfit(ln_t[tail], ln_q[tail], 1)[0])
+                    else:
+                        slope = float((ln_q[-1] - ln_q[0]) / max(ln_t[-1] - ln_t[0], 1.0e-12))
+                    slope = max(1.0, min(slope, 12.0))
+                    q_out[hi] = float(q_v[-1]) * ((T_arr[hi] / t_top) ** slope)
+                return q_out
+        except Exception:
+            pass
+    # Fixed reference temperature keeps fallback ratios consistent across independent calls
+    return (T_arr / 1000.0) ** 3.0
+
+
+def _extend_h5_table_high_T(
+    T_grid: np.ndarray,
+    ln_interp: np.ndarray,
+    wl_q_nm: np.ndarray,
+    pf_path: Optional[str],
+    mol_base: str,
+    target_T_knots: Tuple[float, ...] = _H5_HIGH_T_KNOTS,
+    P_grid: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Extend a bounded ExoMolOP cross-section table above T_grid[-1] using 1/T Boltzmann + Q(T) + stim scaling."""
+    T_ext = np.array([float(t) for t in target_T_knots if float(t) > float(T_grid[-1]) + 1.0], dtype=np.float64)
+    nP, nT, nValid = ln_interp.shape
+    if nT < 2 or len(T_ext) == 0 or nValid == 0:
+        return T_grid, ln_interp
+
+    idx_hi = nT - 1
+    idx_lo = idx_hi - 1
+    while idx_lo > 0 and (float(T_grid[idx_hi]) - float(T_grid[idx_lo])) < 100.0:
+        idx_lo -= 1
+    T_lo = float(T_grid[idx_lo])
+    T_hi = float(T_grid[idx_hi])
+    if T_hi <= T_lo + 1.0:
+        return T_grid, ln_interp
+
+    if idx_lo > 0:
+        idx_0 = idx_lo - 1
+        while idx_0 > 0 and (float(T_grid[idx_lo]) - float(T_grid[idx_0])) < 100.0:
+            idx_0 -= 1
+    else:
+        idx_0 = -1
+
+    use_3knot = idx_0 >= 0 and (float(T_grid[idx_lo]) - float(T_grid[idx_0])) >= 100.0
+    if use_3knot:
+        T_0 = float(T_grid[idx_0])
+        Q_all = _eval_h5_partition_function(np.concatenate([[T_0, T_lo, T_hi], T_ext]), pf_path, mol_base)
+        ln_Q_0 = math.log(max(float(Q_all[0]), 1.0e-30))
+        ln_Q_lo = math.log(max(float(Q_all[1]), 1.0e-30))
+        ln_Q_hi = math.log(max(float(Q_all[2]), 1.0e-30))
+        ln_Q_ext = np.log(np.maximum(Q_all[3:], 1.0e-30))
+    else:
+        Q_all = _eval_h5_partition_function(np.concatenate([[T_lo, T_hi], T_ext]), pf_path, mol_base)
+        ln_Q_lo = math.log(max(float(Q_all[0]), 1.0e-30))
+        ln_Q_hi = math.log(max(float(Q_all[1]), 1.0e-30))
+        ln_Q_ext = np.log(np.maximum(Q_all[2:], 1.0e-30))
+
+    nu_q = 1.0e7 / np.maximum(np.asarray(wl_q_nm, dtype=np.float64), 1.0e-6)
+    ln_stim_lo = np.log(np.maximum(1.0 - np.exp(-np.minimum(C2_CM_K * nu_q / T_lo, 500.0)), 1.0e-30))
+    ln_stim_hi = np.log(np.maximum(1.0 - np.exp(-np.minimum(C2_CM_K * nu_q / T_hi, 500.0)), 1.0e-30))
+    ln_stim_ext = [
+        np.log(np.maximum(1.0 - np.exp(-np.minimum(C2_CM_K * nu_q / float(T_k), 500.0)), 1.0e-30))
+        for T_k in T_ext
+    ]
+
+    dbeta_lo = (1.0 / T_lo) - (1.0 / T_hi)
+    max_c2_e = C2_CM_K * 35000.0
+    ln_floor = math.log(1.0e-38)
+
+    ln_out = np.empty((nP, nT + len(T_ext), nValid), dtype=np.float32)
+    ln_out[:, :nT, :] = ln_interp.astype(np.float32)
+
+    if use_3knot:
+        ln_stim_0 = np.log(np.maximum(1.0 - np.exp(-np.minimum(C2_CM_K * nu_q / T_0, 500.0)), 1.0e-30))
+        b0 = 1.0 / T_0
+        b1 = 1.0 / T_lo
+        b2 = 1.0 / T_hi
+        db01 = b0 - b1
+        db12 = b1 - b2
+        db02 = b0 - b2
+    else:
+        b1 = 1.0 / T_lo
+        b2 = 1.0 / T_hi
+        db12 = b1 - b2
+
+    p_arr = (
+        np.asarray(P_grid, dtype=np.float64)
+        if (P_grid is not None and len(P_grid) == nP)
+        else None
+    )
+    if nP <= 1:
+        ip_ref = 0
+    elif p_arr is not None:
+        hi_mask = p_arr >= 1.0e6  # >= 1 bar (cgs dyn/cm^2)
+        if np.any(hi_mask):
+            hi_idx = np.where(hi_mask)[0]
+            ip_ref = int(hi_idx[np.argmin(np.abs(np.log10(p_arr[hi_idx]) - 7.0))])  # nearest 10 bar
+        else:
+            ip_ref = int(np.argmax(p_arr))
+    else:
+        ip_ref = nP - 1
+
+    def _row_slope_curv(ip: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        s_hi = ln_interp[ip, idx_hi].astype(np.float64)
+        s_lo = ln_interp[ip, idx_lo].astype(np.float64)
+        r_hi = s_hi + ln_Q_hi - ln_stim_hi
+        r_lo = s_lo + ln_Q_lo - ln_stim_lo
+        floor_mask = s_hi <= ln_floor + 0.5
+        if use_3knot:
+            s_0 = ln_interp[ip, idx_0].astype(np.float64)
+            r_0 = s_0 + ln_Q_0 - ln_stim_0
+            act0 = s_0 > ln_floor + 2.0
+            act1 = s_lo > ln_floor + 2.0
+            act2 = s_hi > ln_floor + 2.0
+            s01 = np.where(act0 & act1, (r_lo - r_0) / db01, 0.0)
+            s12 = np.where(act1 & act2, (r_hi - r_lo) / db12, 0.0)
+            stable = act0 & act1 & act2 & (np.abs(s12 - s01) < 12000.0)
+            curv = np.where(stable, np.clip((s12 - s01) / (0.5 * db02), 0.0, 4.0e8), 0.0)
+            s_edge = np.where(
+                stable,
+                np.clip(s12 + 0.5 * curv * db12, -0.5 * T_hi, max_c2_e),
+                np.where(act1 & act2, np.clip(np.minimum(s01, s12), 0.0, max_c2_e), 0.0),
+            )
+        else:
+            active = (s_lo > ln_floor + 2.0) & (s_hi > ln_floor + 2.0)
+            curv = np.zeros_like(r_hi)
+            s_edge = np.where(active, np.clip((r_hi - r_lo) / dbeta_lo, 0.0, max_c2_e), 0.0)
+        return r_hi, s_edge, curv, floor_mask
+
+    r_hi_ref, s_edge_ref, curv_ref, floor_ref = _row_slope_curv(ip_ref)
+
+    for ip in range(nP):
+        use_ref = (p_arr[ip] < p_arr[ip_ref]) if (p_arr is not None) else (ip < ip_ref)
+        if use_ref:
+            # At low pressure, R = 15,000 ExoMolOP point samples suffer Doppler-wing / sub-grid
+            # jitter across T; use the pressure-broadened reference slope/curvature so band
+            # strengths scale accurately without Doppler-wing blowups.
+            s_hi = ln_interp[ip, idx_hi].astype(np.float64)
+            r_hi = s_hi + ln_Q_hi - ln_stim_hi
+            floor_mask = s_hi <= ln_floor + 0.5
+            s_edge = s_edge_ref
+            curv = curv_ref
+        elif ip == ip_ref:
+            r_hi, s_edge, curv, floor_mask = r_hi_ref, s_edge_ref, curv_ref, floor_ref
+        else:
+            r_hi, s_edge, curv, floor_mask = _row_slope_curv(ip)
+
+        for j_ext, T_k in enumerate(T_ext):
+            db = (1.0 / T_hi) - (1.0 / float(T_k))
+            if use_3knot:
+                dr = s_edge * db + 0.5 * curv * (db * db) / (1.0 + db / db02)
+            else:
+                dr = s_edge * db
+            s_k = (r_hi + dr) - float(ln_Q_ext[j_ext]) + ln_stim_ext[j_ext]
+            s_k = np.where(floor_mask, ln_floor, np.clip(s_k, ln_floor, 0.0))
+            ln_out[ip, nT + j_ext, :] = s_k.astype(np.float32)
+
+    return np.concatenate([T_grid, T_ext]), ln_out
+
+
 def _build_from_taurex_h5(
     mol_name: str,
     h5_path: str,
     wl_grid_nm: np.ndarray,
     vmicro_kms: float,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Load ExoMolOP .xsec.TauREx.h5 and resample onto the model's OS wavelength grid."""
+    pf_path: Optional[str] = None,
+    mol_base: Optional[str] = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Optional[float]]:
+    """Load ExoMolOP .xsec.TauREx.h5 and resample onto the model's OS wavelength grid.
+
+    Note: ``vmicro_kms`` is accepted for API compatibility and intentionally not applied here:
+    ExoMolOP HDF5 cross-sections are point-sampled rather than bin-averaged, so smoothing them
+    with a Gaussian kernel would mix line peaks into continuum windows and bias the ODF.
+    """
     if not HAS_H5PY:
-        raise ImportError("h5py is required to read ExoMolOP .h5 cross-section files.")
+        raise ImportError(
+            f"h5py is required to read ExoMolOP .h5 cross-section file '{os.path.basename(h5_path)}' "
+            f"for '{mol_name}'. Install h5py (`pip install h5py`)."
+        )
 
     t0 = time.time()
     with h5py.File(h5_path, "r") as f:
@@ -1337,57 +1850,87 @@ def _build_from_taurex_h5(
     T_grid = t_arr[t_ord]
     data = data[p_ord][:, t_ord, :]
 
-    # Interpolate in wavelength onto wl_grid_nm (set out-of-range wavelengths to 1e-38)
-    nLam = len(wl_grid_nm)
-    ln_xsec = np.full((nP, nT, nLam), math.log(1.0e-38), dtype=np.float32)
-
     valid = (wl_grid_nm >= wl_h5_sorted[0]) & (wl_grid_nm <= wl_h5_sorted[-1])
     wl_q = wl_grid_nm[valid]
-    idx_hi = np.searchsorted(wl_h5_sorted, wl_q)
-    idx_hi = np.clip(idx_hi, 1, len(wl_h5_sorted) - 1)
-    idx_lo = idx_hi - 1
-    w = ((wl_q - wl_h5_sorted[idx_lo]) / (wl_h5_sorted[idx_hi] - wl_h5_sorted[idx_lo])).astype(np.float32)
+    if len(wl_h5_sorted) == 1:
+        idx_near = np.zeros(len(wl_q), dtype=np.intp)
+    else:
+        idx_hi = np.searchsorted(wl_h5_sorted, wl_q)
+        idx_hi = np.clip(idx_hi, 1, len(wl_h5_sorted) - 1)
+        idx_lo = idx_hi - 1
+        # Nearest-neighbor opacity sampling preserves both sharp line peaks (upper ODF tail)
+        # and inter-line continuum windows without geometric-mean peak shaving.
+        idx_near = np.where((wl_q - wl_h5_sorted[idx_lo]) <= (wl_h5_sorted[idx_hi] - wl_q), idx_lo, idx_hi)
 
-    # Interpolate in log(xsec) space so continuum windows between lines are preserved
-    ln_data = np.log(np.maximum(data.astype(np.float64), 1.0e-38))
-    ln_interp = (1.0 - w)[None, None, :] * ln_data[:, :, idx_lo] + w[None, None, :] * ln_data[:, :, idx_hi]
+    ln_interp = np.log(np.maximum(data[:, :, idx_near].astype(np.float64), 1.0e-38)).astype(np.float32)
 
-    # Apply mild Gaussian smoothing in log-lambda for microturbulence if vmicro > 0
-    if vmicro_kms > 0.2:
-        dln_lam = float(np.median(np.diff(np.log(wl_grid_nm))))
-        sigma_pix = (vmicro_kms * 1.0e5 / (math.sqrt(2.0) * C_LIGHT)) / dln_lam
-        if sigma_pix > 0.35:
-            interp_vals = np.exp(ln_interp).astype(np.float32)
-            half_w = int(math.ceil(3.0 * sigma_pix))
-            kx = np.arange(-half_w, half_w + 1, dtype=np.float32)
-            ker = np.exp(-0.5 * (kx / sigma_pix) ** 2)
-            ker /= np.sum(ker)
-            # Convolve along last axis
-            pad = half_w
-            padded = np.pad(interp_vals, ((0, 0), (0, 0), (pad, pad)), mode="edge")
-            smoothed = np.zeros_like(interp_vals)
-            for j, wt in enumerate(ker):
-                smoothed += wt * padded[:, :, j : j + interp_vals.shape[2]]
-            ln_interp = np.log(np.maximum(smoothed.astype(np.float64), 1.0e-38))
+    t_native_max: Optional[float] = float(T_grid[-1]) if len(T_grid) > 0 else None
+    base_key = mol_base if mol_base is not None else mol_name.split("/")[0]
+    T_grid, ln_interp = _extend_h5_table_high_T(T_grid, ln_interp, wl_q, pf_path, base_key, P_grid=P_grid)
+    nT = len(T_grid)
 
+    # Set out-of-range wavelengths to 1e-38 floor
+    nLam = len(wl_grid_nm)
+    ln_xsec = np.full((nP, nT, nLam), math.log(1.0e-38), dtype=np.float32)
     ln_xsec[:, :, valid] = ln_interp.astype(np.float32)
-    print(f"[ExoMol] {mol_name}: loaded ExoMolOP HDF5 ({nP}x{nT}x{nNu}) -> OS grid in {time.time() - t0:.2f}s.")
-    return T_grid, P_grid, ln_xsec
+    print(
+        f"[ExoMol] {mol_name}: loaded ExoMolOP HDF5 ({nP}x{nT}x{nNu}, T=[{T_grid[0]:.0f}..{T_grid[-1]:.0f} K]) "
+        f"-> OS grid in {time.time() - t0:.2f}s."
+    )
+    return T_grid, P_grid, ln_xsec, t_native_max
 
 
 class MolecularOpacityTable:
     """Stores OS molecular cross-sections ln(sigma [cm^2/mol]) on (P, T, lambda)."""
 
-    def __init__(self, mol_name: str, T_grid: np.ndarray, P_grid: np.ndarray, ln_xsec: np.ndarray):
+    def __init__(
+        self,
+        mol_name: str,
+        T_grid: np.ndarray,
+        P_grid: np.ndarray,
+        ln_xsec: np.ndarray,
+        t_native_max: Optional[float] = None,
+    ):
         self.mol_name = mol_name
         self.T_grid = T_grid
         self.P_grid = P_grid
         self.logP_grid = np.log10(np.maximum(P_grid, 1.0e-30))
-        self.ln_xsec = ln_xsec  # (nP, nT, nLam), float32
+        self.ln_xsec = ln_xsec  # (nP, nT, nLam), float32; None once released after GPU staging
+        self.ln_xsec_s4 = None  # contiguous ln_xsec[:, :, ::4] kept when the full host array is released
+        self.t_native_max = (
+            float(t_native_max) if (t_native_max is not None and float(t_native_max) > 0.0) else None
+        )
+
+    def release_full_host_table(self, ln_xsec_s4: np.ndarray) -> None:
+        """Keep only the stride-4 host copy (the table lives in VRAM); cross_section then serves lam_slice=::4."""
+        self.ln_xsec_s4 = ln_xsec_s4
+        self.ln_xsec = None
+
+    def park_host_copy(self) -> bool:
+        """Free the host stride-4 copy when an identical copy is staged in VRAM (between grid models).
+
+        ``restore_host_copy`` downloads it again (bit-identical) before the table is used."""
+        if self.ln_xsec is None and self.ln_xsec_s4 is not None and getattr(self, "_gpu_s4", None) is not None:
+            self.ln_xsec_s4 = None
+            self._host_parked = True
+            return True
+        return False
+
+    def restore_host_copy(self) -> None:
+        """Undo ``park_host_copy``."""
+        if getattr(self, "_host_parked", False):
+            self.ln_xsec_s4 = np.ascontiguousarray(self._gpu_s4.get(), dtype=np.float32)
+            self._host_parked = False
 
     def cross_section(self, T: float, P_gas: float, lam_slice: Optional[slice] = None) -> np.ndarray:
         """Return molecular cross-section [cm^2/molecule] at (T, P_gas)."""
         sl = slice(None) if lam_slice is None else lam_slice
+        tbl = self.ln_xsec
+        if tbl is None:
+            if (sl.start in (None, 0)) and sl.stop is None and sl.step == 4 and self.ln_xsec_s4 is not None:
+                tbl, sl = self.ln_xsec_s4, slice(None)  # same elements as ln_xsec[:, :, ::4]
+            else:
+                raise RuntimeError(f"{self.mol_name}: full host table was released after GPU staging; only lam_slice=::4 is available")
         if len(self.P_grid) == 1:
             ip0, ip1, wp = 0, 0, 0.0
         else:
@@ -1397,7 +1940,7 @@ class MolecularOpacityTable:
             ip1 = ip0 + 1
             wp = max(0.0, min(1.0, (lp - self.logP_grid[ip0]) / (self.logP_grid[ip1] - self.logP_grid[ip0])))
 
-        # Temperature interpolation with single-point safety & bounded clamping
+        # Temperature interpolation in 1/T (Arrhenius) with single-point safety & bounded clamping
         if len(self.T_grid) <= 1 or T <= self.T_grid[0]:
             it0, it1, wt = 0, 0, 0.0
         elif T >= self.T_grid[-1]:
@@ -1408,16 +1951,19 @@ class MolecularOpacityTable:
             it0 = int(np.searchsorted(self.T_grid, T)) - 1
             it0 = max(0, min(it0, len(self.T_grid) - 2))
             it1 = it0 + 1
-            wt = (T - self.T_grid[it0]) / (self.T_grid[it1] - self.T_grid[it0])
+            T0 = float(self.T_grid[it0])
+            T1 = float(self.T_grid[it1])
+            denom = T * (T1 - T0)
+            wt = max(0.0, min(1.0, (T1 * (T - T0)) / denom)) if denom > 1.0e-12 else 0.0
 
         if ip0 == ip1:
-            row0 = self.ln_xsec[ip0, it0, sl]
-            row1 = self.ln_xsec[ip0, it1, sl]
+            row0 = tbl[ip0, it0, sl]
+            row1 = tbl[ip0, it1, sl]
             ln_s = (1.0 - wt) * row0 + wt * row1
         else:
             ln_s = (
-                (1.0 - wp) * ((1.0 - wt) * self.ln_xsec[ip0, it0, sl] + wt * self.ln_xsec[ip0, it1, sl])
-                + wp * ((1.0 - wt) * self.ln_xsec[ip1, it0, sl] + wt * self.ln_xsec[ip1, it1, sl])
+                (1.0 - wp) * ((1.0 - wt) * tbl[ip0, it0, sl] + wt * tbl[ip0, it1, sl])
+                + wp * ((1.0 - wt) * tbl[ip1, it0, sl] + wt * tbl[ip1, it1, sl])
             )
         return np.exp(np.minimum(ln_s, 0.0))
 
@@ -1484,8 +2030,12 @@ def compute_isotopologue_weights(
     return tuple(kept_specs), norm_w
 
 
-def _local_source_sig(files_dict: Dict[str, List[str]]) -> str:
-    """Return a deterministic signature of local ExoMol source files (name, size, mtime)."""
+def _local_source_sig(
+    files_dict: Dict[str, List[str]],
+    include_broad: bool = True,
+    mol_name: Optional[str] = None,
+) -> str:
+    """Return a deterministic signature of local ExoMol source files, .broad data, and fallback defaults."""
     h = hashlib.sha1()
     for kind in ("h5", "pf", "states", "trans"):
         for fp in sorted(files_dict.get(kind, [])):
@@ -1494,7 +2044,101 @@ def _local_source_sig(files_dict: Dict[str, List[str]]) -> str:
                 h.update(f"{kind}:{os.path.basename(fp)}:{int(st.st_size)}:{int(st.st_mtime)};".encode("utf-8"))
             except OSError:
                 h.update(f"{kind}:{os.path.basename(fp)}:missing;".encode("utf-8"))
+    if include_broad and not files_dict.get("h5"):
+        gh2_def, nh2_def, ghe_def, nhe_def = EXOMOL_BROAD_DEFAULTS.get(
+            mol_name or "", _EXOMOLOP_FALLBACK_BROAD
+        )
+        h.update(f"bdef:{gh2_def:.6g}:{nh2_def:.6g}:{ghe_def:.6g}:{nhe_def:.6g};".encode("utf-8"))
+        for fp in sorted(files_dict.get("broad", [])):
+            try:
+                with open(fp, "rb") as bf:
+                    digest = hashlib.sha1(bf.read()).hexdigest()[:16]
+                h.update(f"broad:{os.path.basename(fp)}:{digest};".encode("utf-8"))
+            except OSError:
+                h.update(f"broad:{os.path.basename(fp)}:missing;".encode("utf-8"))
     return h.hexdigest()[:16]
+
+
+_OBSOLETE_H5_RE = re.compile(r"^os_cache_h5_v[1-8]_.*\.npz$")
+_OBSOLETE_PB_RE = re.compile(r"^os_cache_pb[1-5]_.*\.npz$")
+_LEGACY_V13_RE = re.compile(r"^os_cache_v[1-3]_.*\.npz$")
+_LEGACY_V4_RE = re.compile(r"^os_cache_v4_([0-9a-fA-F]+)\.npz$")
+_ACTIVE_H5_RE = re.compile(r"^os_cache_h5_v9_.*\.npz$")
+_ACTIVE_NOBROAD_RE = re.compile(r"^os_cache_nobroad_v4_([0-9a-fA-F]+)\.npz$")
+_ACTIVE_MODERN_RE = re.compile(r"^(?:os_cache_h5_v9_|os_cache_pb6_).*\.npz$")
+_OBSOLETE_ISO_RE = re.compile(r"^os_iso_v(?:(?:[1-9]|1[01])_(?!nobroad_)|[1-8]_nobroad_).*\.npz$")
+
+
+def prune_stale_exomol_caches(
+    exomol_root_or_dir: str,
+    stale_tmp_age_s: float = 3600.0,
+    max_bytes: Optional[int] = None,
+    keep_paths: Optional[set] = None,
+) -> Tuple[int, int]:
+    """Remove superseded ExoMol OS/isotopologue caches, stale temp files, and optional LRU excess."""
+    if not exomol_root_or_dir or not os.path.isdir(exomol_root_or_dir):
+        return 0, 0
+    keep = {os.path.abspath(p) for p in keep_paths} if keep_paths else set()
+    removed = 0
+    freed = 0
+    valid_cache_paths: List[str] = []
+    for dp, _, fns in os.walk(exomol_root_or_dir):
+        has_h5_modern = any(_ACTIVE_H5_RE.match(fn) for fn in fns)
+        has_modern = any(_ACTIVE_MODERN_RE.match(fn) for fn in fns)
+        nobroad_hashes = set()
+        for fn in fns:
+            m_nb = _ACTIVE_NOBROAD_RE.match(fn)
+            if m_nb:
+                nobroad_hashes.add(m_nb.group(1))
+        for fn in fns:
+            if not fn.endswith(".npz"):
+                continue
+            fp = os.path.join(dp, fn)
+            if not os.path.isfile(fp):
+                continue
+            ap = os.path.abspath(fp)
+            if fn.endswith(".tmp.npz"):
+                if is_stale_tmp_file(fp, stale_tmp_age_s):
+                    try:
+                        sz = int(os.path.getsize(fp))
+                        os.remove(fp)
+                        removed += 1
+                        freed += sz
+                    except OSError:
+                        pass
+                continue
+            if ap in keep:
+                if fn.startswith("os_"):
+                    valid_cache_paths.append(ap)
+                continue
+            remove = (
+                bool(_OBSOLETE_H5_RE.match(fn))
+                or bool(_OBSOLETE_PB_RE.match(fn))
+                or bool(_LEGACY_V13_RE.match(fn))
+                or bool(_OBSOLETE_ISO_RE.match(fn))
+            )
+            if not remove:
+                m_v4 = _LEGACY_V4_RE.match(fn)
+                if m_v4:
+                    if has_h5_modern or (m_v4.group(1) in nobroad_hashes):
+                        remove = True
+                    elif has_modern:
+                        sh_p = read_npz_member_shape(fp, "P_grid.npy")
+                        if sh_p is not None and len(sh_p) == 1 and sh_p[0] != 1:
+                            remove = True
+            if remove:
+                try:
+                    sz = int(os.path.getsize(fp))
+                    os.remove(fp)
+                    removed += 1
+                    freed += sz
+                except OSError:
+                    pass
+            elif fn.startswith("os_"):
+                valid_cache_paths.append(ap)
+    budget = _env_max_cache_bytes("SPHERA_MAX_EXOMOL_CACHE_GB") if max_bytes is None else max_bytes
+    lru_rem, lru_freed = prune_lru_by_budget(valid_cache_paths, budget, keep_paths=keep)
+    return removed + lru_rem, freed + lru_freed
 
 
 def _load_or_build_single_iso_arrays(
@@ -1510,52 +2154,135 @@ def _load_or_build_single_iso_arrays(
     pressure_broadening: bool = True,
     x_h2: float = _BROAD_X_H2,
     x_he: float = _BROAD_X_HE,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Load or compute (T_grid, P_grid, ln_xsec) for a single molecule or isotopologue."""
+    allow_linelist_fallback: bool = False,
+    save_h5_cache: bool = True,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Optional[float]]:
+    """Load or compute (T_grid, P_grid, ln_xsec, t_native_max) for a single molecule or isotopologue."""
     cache_dir = os.path.join(data_dir, "exomol_data", sub_rel_dir if sub_rel_dir is not None else mol_name)
-    pb_cache_file = os.path.join(cache_dir, f"os_cache_pb5_{grid_hash}.npz")
+    wl_only_hash = hashlib.sha1(np.asarray(wl_grid_nm, dtype=np.float64).tobytes()).hexdigest()[:12]
+    h5_cache_file = os.path.join(cache_dir, f"os_cache_h5_v9_{wl_only_hash}.npz")
+    pb_cache_file = os.path.join(cache_dir, f"os_cache_pb6_{grid_hash}.npz")
+    nobroad_cache_file = os.path.join(cache_dir, f"os_cache_nobroad_v4_{grid_hash}.npz")
     legacy_cache_file = os.path.join(cache_dir, f"os_cache_v4_{grid_hash}.npz")
 
     local_files = _find_local_mol_files(mol_name, data_dir, sub_rel_dir=sub_rel_dir)
     has_local = bool(local_files["h5"] or (local_files["pf"] and local_files["states"] and local_files["trans"]))
-    local_sig = _local_source_sig(local_files) if has_local else ""
+    if has_local and pressure_broadening and (not local_files["h5"]) and (mol_name in _EXOMOL_HAS_BROAD_FILES):
+        h2_b, he_b = _find_broad_files(mol_name, data_dir)
+        if h2_b is None or he_b is None:
+            _ensure_broad_files(mol_name, data_dir)
+            local_files = _find_local_mol_files(mol_name, data_dir, sub_rel_dir=sub_rel_dir)
+    local_sig = (
+        _local_source_sig(local_files, include_broad=pressure_broadening, mol_name=mol_name)
+        if has_local
+        else ""
+    )
 
-    if pressure_broadening and os.path.exists(pb_cache_file):
+    if os.path.exists(h5_cache_file):
+        try:
+            with np.load(h5_cache_file) as npz:
+                sig_ok = (not has_local) or ("source_sig" in npz and str(npz["source_sig"].item()) == local_sig)
+                if sig_ok:
+                    T_g = np.ascontiguousarray(npz["T_grid"], dtype=np.float64)
+                    P_g = np.ascontiguousarray(npz["P_grid"], dtype=np.float64)
+                    ln_x = np.ascontiguousarray(npz["ln_xsec"], dtype=np.float32)
+                    t_nv = float(npz["t_native_max"].item()) if "t_native_max" in npz else 0.0
+                    t_nat = t_nv if t_nv > 0.0 else None
+                    try:
+                        os.utime(h5_cache_file, None)
+                    except OSError:
+                        pass
+                    if not quiet:
+                        print(f"[ExoMol] {iso_label}: loaded cached OS table ({os.path.basename(h5_cache_file)}).")
+                    return T_g, P_g, ln_x, t_nat
+        except Exception:
+            pass
+
+    if (not local_files["h5"]) and pressure_broadening and os.path.exists(pb_cache_file):
         try:
             with np.load(pb_cache_file) as npz:
                 sig_ok = (not has_local) or ("source_sig" in npz and str(npz["source_sig"].item()) == local_sig)
                 if sig_ok:
                     T_g = np.ascontiguousarray(npz["T_grid"], dtype=np.float64)
                     P_g = np.ascontiguousarray(npz["P_grid"], dtype=np.float64)
-                    ln_x = np.ascontiguousarray(npz["ln_xsec"], dtype=np.float32)
-                    if not quiet:
-                        print(f"[ExoMol] {iso_label}: loaded cached OS table ({os.path.basename(pb_cache_file)}).")
-                    return T_g, P_g, ln_x
+                    p_ok = (len(P_g) == len(LINELIST_P_GRID)) and np.allclose(P_g, LINELIST_P_GRID, rtol=1.0e-6, atol=0.0)
+                    if p_ok:
+                        ln_x = np.ascontiguousarray(npz["ln_xsec"], dtype=np.float32)
+                        try:
+                            os.utime(pb_cache_file, None)
+                        except OSError:
+                            pass
+                        if not quiet:
+                            print(f"[ExoMol] {iso_label}: loaded cached OS table ({os.path.basename(pb_cache_file)}).")
+                        return T_g, P_g, ln_x, None
         except Exception:
             pass
 
-    if os.path.exists(legacy_cache_file):
+    if ((not local_files["h5"]) or (not HAS_H5PY)) and (not pressure_broadening) and os.path.exists(nobroad_cache_file):
+        try:
+            with np.load(nobroad_cache_file) as npz:
+                sig_ok = (not has_local) or ("source_sig" in npz and str(npz["source_sig"].item()) == local_sig)
+                if sig_ok:
+                    T_g = np.ascontiguousarray(npz["T_grid"], dtype=np.float64)
+                    P_g = np.ascontiguousarray(npz["P_grid"], dtype=np.float64)
+                    ln_x = np.ascontiguousarray(npz["ln_xsec"], dtype=np.float32)
+                    try:
+                        os.utime(nobroad_cache_file, None)
+                    except OSError:
+                        pass
+                    if not quiet:
+                        print(f"[ExoMol] {iso_label}: loaded cached OS table ({os.path.basename(nobroad_cache_file)}).")
+                    return T_g, P_g, ln_x, None
+        except Exception:
+            pass
+
+    if ((not local_files["h5"]) or (not HAS_H5PY)) and os.path.exists(legacy_cache_file):
         try:
             with np.load(legacy_cache_file) as npz:
                 sig_ok = (not has_local) or ("source_sig" in npz and str(npz["source_sig"].item()) == local_sig)
                 if sig_ok:
                     T_g = np.ascontiguousarray(npz["T_grid"], dtype=np.float64)
                     P_g = np.ascontiguousarray(npz["P_grid"], dtype=np.float64)
-                    # Accept os_cache_v3_* if it already carries a P grid (ExoMolOP .h5) or if PB is disabled
-                    if (not pressure_broadening) or (len(P_g) > 1):
+                    # Accept os_cache_v4_* only if it matches current LINELIST_P_GRID or if PB is disabled
+                    if (not pressure_broadening) or (
+                        len(P_g) == len(LINELIST_P_GRID) and np.allclose(P_g, LINELIST_P_GRID, rtol=1.0e-6, atol=0.0)
+                    ):
                         ln_x = np.ascontiguousarray(npz["ln_xsec"], dtype=np.float32)
+                        try:
+                            os.utime(legacy_cache_file, None)
+                        except OSError:
+                            pass
                         if not quiet:
                             print(f"[ExoMol] {iso_label}: loaded cached OS table ({os.path.basename(legacy_cache_file)}).")
-                        return T_g, P_g, ln_x
+                        return T_g, P_g, ln_x, None
         except Exception:
             pass
 
-    files = ensure_exomol_files(mol_name, data_dir, iso_override=iso_override, sub_rel_dir=sub_rel_dir)
-    src_sig = _local_source_sig(files)
+    files = ensure_exomol_files(
+        mol_name,
+        data_dir,
+        iso_override=iso_override,
+        sub_rel_dir=sub_rel_dir,
+        allow_linelist_fallback=allow_linelist_fallback,
+    )
+    if (not files["h5"]) and pressure_broadening and (mol_name in _EXOMOL_HAS_BROAD_FILES):
+        _ensure_broad_files(mol_name, data_dir)
+        files = _find_local_mol_files(mol_name, data_dir, sub_rel_dir=sub_rel_dir)
+    src_sig = _local_source_sig(files, include_broad=pressure_broadening, mol_name=mol_name)
     mass_ov = iso_override[5] if iso_override is not None else None
     if files["h5"]:
-        T_g, P_g, ln_x = _build_from_taurex_h5(iso_label, files["h5"][0], wl_grid_nm, vmicro_kms)
-        save_file = legacy_cache_file
+        pf_local = files["pf"][0] if files["pf"] else None
+        T_g, P_g, ln_x, t_native_max = _build_from_taurex_h5(
+            iso_label,
+            files["h5"][0],
+            wl_grid_nm,
+            vmicro_kms,
+            pf_path=pf_local,
+            mol_base=mol_name,
+        )
+        if not save_h5_cache:
+            return T_g, P_g, ln_x, t_native_max
+        save_file = h5_cache_file
     else:
         T_g, P_g, ln_x = _build_from_linelist(
             iso_label,
@@ -1569,13 +2296,21 @@ def _load_or_build_single_iso_arrays(
             x_h2=x_h2,
             x_he=x_he,
         )
-        save_file = pb_cache_file if (pressure_broadening and len(P_g) > 1) else legacy_cache_file
+        t_native_max = None
+        save_file = pb_cache_file if (pressure_broadening and len(P_g) > 1) else nobroad_cache_file
 
-    os.makedirs(cache_dir, exist_ok=True)
-    tmp_cache = save_file + ".tmp.npz"
-    np.savez(tmp_cache, T_grid=T_g, P_grid=P_g, ln_xsec=ln_x, source_sig=np.array(src_sig))
-    os.replace(tmp_cache, save_file)
-    return T_g, P_g, ln_x
+    save_npz_atomic(
+        save_file,
+        compressed=True,
+        compresslevel=1,
+        T_grid=T_g,
+        P_grid=P_g,
+        ln_xsec=ln_x,
+        source_sig=np.array(src_sig),
+        t_native_max=np.array(0.0 if t_native_max is None else float(t_native_max), dtype=np.float64),
+    )
+    prune_stale_exomol_caches(cache_dir, keep_paths={os.path.abspath(save_file)})
+    return T_g, P_g, ln_x, t_native_max
 
 
 def _blend_isotopologue_tables(
@@ -1622,7 +2357,10 @@ def _blend_isotopologue_tables(
                 j0 = int(np.searchsorted(Ti, tv)) - 1
                 j0 = max(0, min(j0, len(Ti) - 2))
                 j1 = j0 + 1
-                wt = (tv - float(Ti[j0])) / max(float(Ti[j1] - Ti[j0]), 1.0e-30)
+                T0_i = float(Ti[j0])
+                T1_i = float(Ti[j1])
+                denom = tv * (T1_i - T0_i)
+                wt = max(0.0, min(1.0, (T1_i * (tv - T0_i)) / denom)) if denom > 1.0e-12 else 0.0
                 t_map.append((j0, j1, wt))
         interp_meta.append((ws, False, p_map, t_map, lni))
 
@@ -1651,6 +2389,39 @@ def _blend_isotopologue_tables(
     return T0, P0, ln_out
 
 
+def _iso_blend_cache_path(
+    mol: str,
+    data_dir: str,
+    grid_hash: str,
+    iso_prefix: str,
+    specs: Tuple,
+    weights: List[float],
+    pressure_broadening: bool,
+) -> str:
+    """Compute cache file path for a multi-isotopologue blended opacity table."""
+    hi = hashlib.sha1()
+    ensured_broad_for_mol = False
+    for idx_sp, (sp, wt) in enumerate(zip(specs, weights)):
+        sub_dir = None if idx_sp == 0 else os.path.join(mol, sp[2])
+        loc_f = _find_local_mol_files(mol, data_dir, sub_rel_dir=sub_dir)
+        has_sp_local = bool(loc_f["h5"] or (loc_f["pf"] and loc_f["states"] and loc_f["trans"]))
+        if (
+            has_sp_local
+            and pressure_broadening
+            and (not loc_f["h5"])
+            and (mol in _EXOMOL_HAS_BROAD_FILES)
+            and not ensured_broad_for_mol
+        ):
+            _ensure_broad_files(mol, data_dir)
+            ensured_broad_for_mol = True
+            loc_f = _find_local_mol_files(mol, data_dir, sub_rel_dir=sub_dir)
+        sig = _local_source_sig(loc_f, include_broad=pressure_broadening, mol_name=mol) if has_sp_local else ""
+        hi.update(f"{sp[2]}:{wt:.10g}:{sig};".encode("ascii"))
+    iso_hash = hi.hexdigest()[:10]
+    mol_root_dir = os.path.join(data_dir, "exomol_data", mol)
+    return os.path.join(mol_root_dir, f"{iso_prefix}{grid_hash}_{iso_hash}.npz")
+
+
 def load_molecular_opacities(
     molecules: List[str],
     data_dir: str,
@@ -1663,17 +2434,34 @@ def load_molecular_opacities(
     pressure_broadening: bool = True,
     x_h2: float = _BROAD_X_H2,
     x_he: float = _BROAD_X_HE,
+    allow_linelist_fallback: bool = False,
+    on_table: Optional[Callable[[str, "MolecularOpacityTable"], None]] = None,
 ) -> Dict[str, MolecularOpacityTable]:
-    """Ensure ExoMol data exists locally (downloading if needed) and return OS opacity tables."""
+    """Ensure ExoMol data exists locally (downloading if needed) and return OS opacity tables.
+
+    ``on_table(name, table)`` is called once per finished table, as soon as the next molecule starts loading
+    (and after the last one), e.g. to move it to VRAM so only one or two full tables sit in RAM at a time.
+    """
     # Hash the exact wavelength grid + vmicro for fast OS cross-section caching
     h = hashlib.sha1()
     h.update(np.asarray(wl_grid_nm, dtype=np.float64).tobytes())
     h.update(f"{vmicro_kms:.3f}:{x_h2:.4f}:{x_he:.4f}".encode("ascii"))
     grid_hash = h.hexdigest()[:12]
-    iso_prefix = "os_iso_v6_" if pressure_broadening else "os_iso_v5_nobroad_"
+    iso_prefix = "os_iso_v12_" if pressure_broadening else "os_iso_v9_nobroad_"
 
     tables: Dict[str, MolecularOpacityTable] = {}
+    emitted: set = set()
+
+    def _emit_finished() -> None:
+        if on_table is None:
+            return
+        for name in list(tables):
+            if name not in emitted:
+                emitted.add(name)
+                on_table(name, tables[name])
+
     for mol in molecules:
+        _emit_finished()
         has_h2o_18_local = False
         if mol == "H2O" and include_isotopologues:
             h2o18_files = _find_local_mol_files(mol, data_dir, sub_rel_dir=os.path.join("H2O", "1H2-18O"))
@@ -1692,7 +2480,7 @@ def load_molecular_opacities(
         )
 
         if len(iso_specs) <= 1:
-            T_grid, P_grid, ln_xsec = _load_or_build_single_iso_arrays(
+            T_grid, P_grid, ln_xsec, t_nat = _load_or_build_single_iso_arrays(
                 mol,
                 mol,
                 data_dir,
@@ -1702,59 +2490,130 @@ def load_molecular_opacities(
                 pressure_broadening=pressure_broadening,
                 x_h2=x_h2,
                 x_he=x_he,
+                allow_linelist_fallback=allow_linelist_fallback,
             )
-            tables[mol] = MolecularOpacityTable(mol, T_grid, P_grid, ln_xsec)
+            tables[mol] = MolecularOpacityTable(mol, T_grid, P_grid, ln_xsec, t_native_max=t_nat)
             continue
 
         # Multi-isotopologue blended cache keyed on grid + exact isotopologue weights + local source files
-        hi = hashlib.sha1()
-        for idx_sp, (sp, wt) in enumerate(zip(iso_specs, iso_weights)):
-            sub_dir = None if idx_sp == 0 else os.path.join(mol, sp[2])
-            loc_f = _find_local_mol_files(mol, data_dir, sub_rel_dir=sub_dir)
-            sig = _local_source_sig(loc_f) if (loc_f["h5"] or (loc_f["pf"] and loc_f["states"] and loc_f["trans"])) else ""
-            hi.update(f"{sp[2]}:{wt:.10g}:{sig};".encode("ascii"))
-        iso_hash = hi.hexdigest()[:10]
-        mol_root_dir = os.path.join(data_dir, "exomol_data", mol)
-        iso_cache_file = os.path.join(mol_root_dir, f"{iso_prefix}{grid_hash}_{iso_hash}.npz")
+        iso_cache_file = _iso_blend_cache_path(
+            mol, data_dir, grid_hash, iso_prefix, iso_specs, iso_weights, pressure_broadening
+        )
         if os.path.exists(iso_cache_file):
             try:
                 with np.load(iso_cache_file) as npz:
+                    t_nv = float(npz["t_native_max"].item()) if "t_native_max" in npz else 0.0
                     tables[mol] = MolecularOpacityTable(
-                        mol, npz["T_grid"], npz["P_grid"], npz["ln_xsec"]
+                        mol, npz["T_grid"], npz["P_grid"], npz["ln_xsec"],
+                        t_native_max=(t_nv if t_nv > 0.0 else None),
                     )
+                try:
+                    os.utime(iso_cache_file, None)
+                except OSError:
+                    pass
                 w_desc = ", ".join(f"{sp[2]}:{wt*100:.2f}%" for sp, wt in zip(iso_specs, iso_weights))
                 print(f"[ExoMol] {mol}: loaded isotopologue blend ({os.path.basename(iso_cache_file)} | {w_desc}).")
                 continue
             except Exception:
                 pass
 
+        kept_specs = []
+        kept_raw_weights: List[float] = []
         iso_arrays: List[Tuple[np.ndarray, np.ndarray, np.ndarray]] = []
-        for idx_sp, sp in enumerate(iso_specs):
+        dropped_slugs: List[str] = []
+        for idx_sp, (sp, wt) in enumerate(zip(iso_specs, iso_weights)):
             iso_slug = sp[2]
             sub_dir = None if idx_sp == 0 else os.path.join(mol, iso_slug)
             iso_lbl = mol if idx_sp == 0 else f"{mol}/{iso_slug}"
-            arrs = _load_or_build_single_iso_arrays(
-                mol,
-                iso_lbl,
-                data_dir,
-                wl_grid_nm,
-                vmicro_kms,
-                grid_hash,
-                iso_override=sp,
-                sub_rel_dir=sub_dir,
-                pressure_broadening=pressure_broadening,
-                x_h2=x_h2,
-                x_he=x_he,
-            )
+            if idx_sp == 0:
+                arrs = _load_or_build_single_iso_arrays(
+                    mol,
+                    iso_lbl,
+                    data_dir,
+                    wl_grid_nm,
+                    vmicro_kms,
+                    grid_hash,
+                    iso_override=sp,
+                    sub_rel_dir=sub_dir,
+                    pressure_broadening=pressure_broadening,
+                    x_h2=x_h2,
+                    x_he=x_he,
+                    allow_linelist_fallback=allow_linelist_fallback,
+                    save_h5_cache=False,
+                )
+            else:
+                try:
+                    arrs = _load_or_build_single_iso_arrays(
+                        mol,
+                        iso_lbl,
+                        data_dir,
+                        wl_grid_nm,
+                        vmicro_kms,
+                        grid_hash,
+                        iso_override=sp,
+                        sub_rel_dir=sub_dir,
+                        pressure_broadening=pressure_broadening,
+                        x_h2=x_h2,
+                        x_he=x_he,
+                        allow_linelist_fallback=allow_linelist_fallback,
+                        save_h5_cache=False,
+                    )
+                except ImportError:
+                    raise
+                except Exception as exc:
+                    warn_msg = (
+                        f"[ExoMol] WARNING: {mol}: dropping unavailable minor isotopologue "
+                        f"{iso_slug} (weight {wt * 100:.3f}%): {exc}"
+                    )
+                    print(warn_msg)
+                    warnings.warn(warn_msg, RuntimeWarning, stacklevel=2)
+                    dropped_slugs.append(iso_slug)
+                    continue
+            kept_specs.append(sp)
+            kept_raw_weights.append(float(wt))
             iso_arrays.append(arrs)
 
-        T_grid, P_grid, ln_xsec = _blend_isotopologue_tables(iso_arrays, iso_weights)
-        os.makedirs(mol_root_dir, exist_ok=True)
-        tmp_iso = iso_cache_file + ".tmp.npz"
-        np.savez(tmp_iso, T_grid=T_grid, P_grid=P_grid, ln_xsec=ln_xsec)
-        os.replace(tmp_iso, iso_cache_file)
-        w_desc = ", ".join(f"{sp[2]}:{wt*100:.2f}%" for sp, wt in zip(iso_specs, iso_weights))
-        print(f"[ExoMol] {mol}: blended {len(iso_specs)} isotopologues ({w_desc}) -> {os.path.basename(iso_cache_file)}.")
-        tables[mol] = MolecularOpacityTable(mol, T_grid, P_grid, ln_xsec)
+        tot_kept = max(sum(kept_raw_weights), 1.0e-30)
+        kept_weights = [w / tot_kept for w in kept_raw_weights]
+        t_nat_vals = [arr[3] for arr in iso_arrays if arr[3] is not None]
+        t_nat_blend = min(t_nat_vals) if t_nat_vals else None
+        iso_arrays_3 = [(a[0], a[1], a[2]) for a in iso_arrays]
 
+        if len(iso_arrays) == 1:
+            T_grid, P_grid, ln_xsec = iso_arrays_3[0]
+            print(
+                f"[ExoMol] {mol}: using primary isotopologue {kept_specs[0][2]} only "
+                f"(dropped unavailable: {', '.join(dropped_slugs)})."
+            )
+        elif dropped_slugs:
+            T_grid, P_grid, ln_xsec = _blend_isotopologue_tables(iso_arrays_3, kept_weights)
+            w_desc = ", ".join(f"{sp[2]}:{wt*100:.2f}%" for sp, wt in zip(kept_specs, kept_weights))
+            print(
+                f"[ExoMol] {mol}: blended {len(kept_specs)}/{len(iso_specs)} isotopologues "
+                f"({w_desc}; dropped unavailable: {', '.join(dropped_slugs)})."
+            )
+        else:
+            T_grid, P_grid, ln_xsec = _blend_isotopologue_tables(iso_arrays_3, kept_weights)
+            iso_cache_file_final = _iso_blend_cache_path(
+                mol, data_dir, grid_hash, iso_prefix, tuple(kept_specs), kept_weights, pressure_broadening
+            )
+            mol_root_dir = os.path.dirname(iso_cache_file_final)
+            save_npz_atomic(
+                iso_cache_file_final,
+                compressed=True,
+                compresslevel=1,
+                T_grid=T_grid,
+                P_grid=P_grid,
+                ln_xsec=ln_xsec,
+                t_native_max=np.array(0.0 if t_nat_blend is None else float(t_nat_blend), dtype=np.float64),
+            )
+            prune_stale_exomol_caches(mol_root_dir, keep_paths={os.path.abspath(iso_cache_file_final)})
+            w_desc = ", ".join(f"{sp[2]}:{wt*100:.2f}%" for sp, wt in zip(kept_specs, kept_weights))
+            print(
+                f"[ExoMol] {mol}: blended {len(kept_specs)} isotopologues ({w_desc}) -> "
+                f"{os.path.basename(iso_cache_file_final)}."
+            )
+        tables[mol] = MolecularOpacityTable(mol, T_grid, P_grid, ln_xsec, t_native_max=t_nat_blend)
+
+    _emit_finished()
     return tables

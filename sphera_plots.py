@@ -28,7 +28,7 @@ _ITER_RE = re.compile(
 )
 _REJECT_RE = re.compile(r"step rejected.*LM damp=(?P<damp>[0-9.eE+-]+)")
 
-TOTAL_PAGES = 12
+TOTAL_PAGES = 13
 
 _LINE_STYLES: Tuple[str, ...] = ("-", "--", "-.", ":")
 
@@ -55,13 +55,21 @@ def _safe_log10_masked(arr: np.ndarray, min_positive: float = 0.0) -> np.ndarray
     return out
 
 
+def _is_pp(model: AtmosphereModel) -> bool:
+    return bool(getattr(model, "plane_parallel", False))
+
+
 def _model_header(model: AtmosphereModel, title: str) -> str:
     ab = model.abund
     conv = "CONVERGED" if model.converged else "NOT CONVERGED"
+    geom = (
+        "plane-parallel"
+        if _is_pp(model)
+        else f"M={model.mass_msun:.2f} Msun, R1={model.R1 / R_SUN:.2f} Rsun"
+    )
     return (
         f"{title}\n"
-        f"Teff={model.teff:.0f} K, logg={model.logg:+.2f}, M={model.mass_msun:.2f} Msun, "
-        f"R1={model.R1 / R_SUN:.2f} Rsun | [M/H]={ab.m_h:+.2f}, [a/M]={ab.alpha_m:+.2f}, "
+        f"Teff={model.teff:.0f} K, logg={model.logg:+.2f}, {geom} | [M/H]={ab.m_h:+.2f}, [a/M]={ab.alpha_m:+.2f}, "
         f"[C/M]={ab.c_m:+.2f}, [O/M]={ab.o_m:+.2f}, 12C/13C={ab.c12_c13:g}, 16O/18O={ab.o16_o18:g}, vmicro={model.vmicro_kms:.1f} km/s\n"
         f"{conv} (flux={model.max_flux_err_pct:.2f}%, div={model.max_div_err_pct:.2f}%, iters={model.n_iterations})"
     )
@@ -72,15 +80,18 @@ def _brightness_temp_k(
     h_surf_lam: np.ndarray,
     r_surf_over_r1: float = 1.0,
 ) -> np.ndarray:
-    """Invert Planck intensity B_lambda(T_b) = 4 * (r_0 / R_1)^2 * H_surf_lambda to get T_b [K]."""
+    """Invert Planck intensity B_lambda(T_b) = 4 * (r_0 / R_1)^2 * H_surf_lambda to get T_b [K].
+
+    T_b is undefined (NaN, drawn as a gap) where the emergent flux is not positive, e.g. the
+    ~1e-20 (inward-signed) flux in the Lyman-alpha core of cool stars.
+    """
     wl_cm = np.maximum(np.asarray(wl_nm, dtype=np.float64) * 1.0e-7, 1.0e-12)
-    b_equiv = np.maximum(
-        4.0 * (float(r_surf_over_r1) ** 2) * np.asarray(h_surf_lam, dtype=np.float64),
-        1.0e-300,
-    )
+    h_equiv = 4.0 * (float(r_surf_over_r1) ** 2) * np.asarray(h_surf_lam, dtype=np.float64)
+    b_equiv = np.where(h_equiv > 0.0, np.maximum(h_equiv, 1.0e-300), np.nan)
     two_hc2 = 2.0 * H_PLANCK * (C_LIGHT ** 2)
     # B_lambda = 2hc^2 / (lambda^5 * (exp(x) - 1))  =>  x = log(1 + (2hc^2 / lambda^5) / B_equiv)
-    x = np.log1p((two_hc2 / (wl_cm ** 5)) / b_equiv)
+    with np.errstate(over="ignore"):  # B_equiv below ~1e-290: ratio -> inf, x -> inf, T_b -> 0 K (as before)
+        x = np.log1p((two_hc2 / (wl_cm ** 5)) / b_equiv)
     return C2_CM_K / np.maximum(wl_cm * x, 1.0e-30)
 
 
@@ -115,17 +126,31 @@ def _page_structure(model: AtmosphereModel) -> plt.Figure:
     ax[4].set_title("Column Mass RHOX")
     ax[4].set_ylabel("log10 RHOX [g/cm^2]")
 
-    ext_pct = (model.r - model.R1) / max(model.R1, 1.0) * 100.0
-    ax[5].plot(x, ext_pct, color="C7", lw=1.8)
-    ax[5].axhline(0.0, color="0.4", lw=0.8, ls="--")
-    ax[5].set_title("Spherical Extension (r - R1)/R1")
-    ax[5].set_ylabel("Extension [%]")
+    if _is_pp(model):
+        z_km = (model.r - model.R1) / 1.0e5
+        ax[5].plot(x, z_km, color="C7", lw=1.8)
+        ax[5].axhline(0.0, color="0.4", lw=0.8, ls="--")
+        ax[5].set_title("Height z above tau_Ross = 1 (plane-parallel)")
+        ax[5].set_ylabel("z [km]")
 
-    ax[6].plot(x, model.r / R_SUN, color="C8", lw=1.8)
-    ax[6].axhline(model.R1 / R_SUN, color="0.4", lw=0.8, ls="--", label="R1 (tau=1)")
-    ax[6].set_title("Radius r(tau_Ross)")
-    ax[6].set_ylabel("r [Rsun]")
-    ax[6].legend(fontsize=8, loc="best")
+        g_eff = np.maximum(10.0 ** float(model.logg) - model.g_rad, 0.0)
+        ax[6].plot(x, _safe_log10(g_eff, 1e-30), color="C8", lw=1.8, label="g - g_rad")
+        ax[6].axhline(float(model.logg), color="0.4", lw=0.8, ls="--", label="log g")
+        ax[6].set_title("Effective Gravity (constant g, plane-parallel)")
+        ax[6].set_ylabel("log10 g_eff [cm/s^2]")
+        ax[6].legend(fontsize=8, loc="best")
+    else:
+        ext_pct = (model.r - model.R1) / max(model.R1, 1.0) * 100.0
+        ax[5].plot(x, ext_pct, color="C7", lw=1.8)
+        ax[5].axhline(0.0, color="0.4", lw=0.8, ls="--")
+        ax[5].set_title("Spherical Extension (r - R1)/R1")
+        ax[5].set_ylabel("Extension [%]")
+
+        ax[6].plot(x, model.r / R_SUN, color="C8", lw=1.8)
+        ax[6].axhline(model.R1 / R_SUN, color="0.4", lw=0.8, ls="--", label="R1 (tau=1)")
+        ax[6].set_title("Radius r(tau_Ross)")
+        ax[6].set_ylabel("r [Rsun]")
+        ax[6].legend(fontsize=8, loc="best")
 
     ax[7].plot(x, _safe_log10_masked(model.n_e, 0.0), color="C9", lw=1.8)
     ax[7].set_title("Electron Number Density")
@@ -138,7 +163,7 @@ def _page_structure(model: AtmosphereModel) -> plt.Figure:
         a.set_xlabel("log10(tau_Ross)")
 
     fig.suptitle(
-        _model_header(model, f"Page 1/{TOTAL_PAGES} — Atmospheric Structure & Spherical Geometry"),
+        _model_header(model, f"Page 1/{TOTAL_PAGES} — Atmospheric Structure & {'Plane-Parallel' if _is_pp(model) else 'Spherical'} Geometry"),
         fontsize=11,
         fontweight="bold",
     )
@@ -149,14 +174,20 @@ def _page_structure(model: AtmosphereModel) -> plt.Figure:
 def _page_energy_transport(model: AtmosphereModel) -> plt.Figure:
     x = model.log_tau_ross
     x_mid = 0.5 * (x[:-1] + x[1:])
-    r_mid = 0.5 * (model.r[:-1] + model.r[1:])
+    pp = _is_pp(model)
+    nd = len(model.T)
+    # Geometric radii: shell radii (spherical) or constant R1 (plane-parallel: no area factors)
+    r_geo = np.full(nd, model.R1) if pp else model.r
+    r_mid = 0.5 * (r_geo[:-1] + r_geo[1:])
     flux_bol = SIGMA_SB * (model.teff ** 4)
     lum_rad = ((r_mid / model.R1) ** 2) * model.F_rad_mid / max(flux_bol, 1e-30)
     lum_conv = ((r_mid / model.R1) ** 2) * model.F_conv_mid / max(flux_bol, 1e-30)
     lum_tot = lum_rad + lum_conv
 
     mass_g = model.mass_msun * M_SUN
-    g_grav = G_GRAV * mass_g / np.maximum(model.r * model.r, 1.0)
+    g_grav = (
+        np.full(nd, 10.0 ** float(model.logg)) if pp else G_GRAV * mass_g / np.maximum(model.r * model.r, 1.0)
+    )
     grad_rad = np.diff(np.log(np.maximum(model.T, 100.0))) / np.maximum(
         np.diff(np.log(np.maximum(model.P_gas, 1e-30))), 1e-8
     )
@@ -165,7 +196,6 @@ def _page_energy_transport(model: AtmosphereModel) -> plt.Figure:
         + np.array([st.nabla_ad for st in model.eos_states[1:]], dtype=np.float64)
     )
 
-    nd = len(model.T)
     k_switch = max(10, min(int(np.searchsorted(model.tau_ross, 0.025)), nd - 10))
     dr_mid = np.maximum(model.r[:-1] - model.r[1:], 1.0)
     dr_cell = np.empty(nd, dtype=np.float64)
@@ -184,7 +214,7 @@ def _page_energy_transport(model: AtmosphereModel) -> plt.Figure:
         for k in range(k_switch + 1):
             fc_out = (r_mid[k - 1] ** 2) * model.F_conv_mid[k - 1] if k > 0 else 0.0
             fc_in = (r_mid[k] ** 2) * model.F_conv_mid[k] if k < nd - 1 else 0.0
-            div_f_conv = (fc_out - fc_in) / max(model.r[k] * model.r[k] * dr_cell[k], 1.0)
+            div_f_conv = (fc_out - fc_in) / max(r_geo[k] * r_geo[k] * dr_cell[k], 1.0)
             q_norm = max(float(model.q_thermal[k]), 1.0e-30)
             div_res_pct[k] = (
                 (float(model.q_thermal[k]) - float(model.q_rad[k]) + div_f_conv) / q_norm
@@ -199,7 +229,7 @@ def _page_energy_transport(model: AtmosphereModel) -> plt.Figure:
     ax[0].plot(x_mid, lum_conv, color="C1", lw=1.8, label="Convective L_conv/L")
     ax[0].plot(x_mid, lum_tot, color="k", lw=1.5, ls="--", label="Total (L_rad+L_conv)/L")
     ax[0].axhline(1.0, color="0.5", lw=0.8, ls=":")
-    ax[0].set_title("Normalized Spherical Luminosity")
+    ax[0].set_title("Normalized Flux (plane-parallel)" if pp else "Normalized Spherical Luminosity")
     ax[0].set_ylabel("L(r) / L_target")
     ax[0].set_ylim(-0.15, max(1.35, float(np.nanmax(lum_tot)) * 1.1))
     ax[0].legend(fontsize=8, loc="best")
@@ -225,7 +255,7 @@ def _page_energy_transport(model: AtmosphereModel) -> plt.Figure:
     ax[2].legend(fontsize=8, loc="best")
 
     ax[3].plot(x, np.where(model.g_rad > 0.0, model.g_rad, np.nan), color="C4", lw=1.8, label="g_rad")
-    ax[3].plot(x, g_grav, color="0.3", lw=1.3, ls="--", label="g_grav = GM/r^2")
+    ax[3].plot(x, g_grav, color="0.3", lw=1.3, ls="--", label=("g = 10^logg (plane-parallel)" if pp else "g_grav = GM/r^2"))
     ax[3].set_yscale("log")
     ax[3].set_title("Radiative vs. Gravitational Acceleration")
     ax[3].set_ylabel("Acceleration [cm/s^2]")
@@ -527,16 +557,22 @@ def _page_abundances(model: AtmosphereModel) -> plt.Figure:
     solar_eps = SOLAR_LOG_EPS[1:93]
     delta_met = np.where((zs >= 3) & valid & (solar_eps > -90.0), eps - solar_eps, 0.0)
 
+    # Key elements, highlighted identically (same Z, same colour) in both panels
+    key_symbols = {6: "C", 8: "O", 12: "Mg", 14: "Si", 20: "Ca", 22: "Ti", 26: "Fe"}
+    key_z = np.array(sorted(key_symbols), dtype=int)
+    key_label = "Key elements (" + ", ".join(key_symbols[int(z)] for z in key_z) + ")"
+    is_key = np.isin(zs, key_z)
+
     fig, axes = plt.subplots(2, 1, figsize=(14.5, 8.2), sharex=True)
 
     axes[0].plot(zs[valid], eps[valid], color="C0", lw=1.4, marker="o", ms=3.5, label="log10(N_Z / N_H) + 12")
     axes[0].scatter(
-        [6, 8, 12, 14, 20, 22, 26],
-        eps[[5, 7, 11, 13, 19, 21, 25]],
+        key_z,
+        eps[key_z - 1],
         color="C3",
         zorder=4,
         s=28,
-        label="Key C, O, alpha, Fe",
+        label=key_label,
     )
     axes[0].set_title(f"Elemental Abundance Pattern (Z = 1..92, atlas_scale={ab.atlas_scale:.4g})")
     axes[0].set_ylabel("log10(eps_Z)")
@@ -544,13 +580,23 @@ def _page_abundances(model: AtmosphereModel) -> plt.Figure:
     axes[0].legend(fontsize=8.5, loc="best")
 
     metals_valid = valid & (zs >= 3)
+    other_metals = metals_valid & ~is_key
+    key_metals = metals_valid & is_key
     axes[1].bar(
-        zs[metals_valid],
-        delta_met[metals_valid],
+        zs[other_metals],
+        delta_met[other_metals],
         color="C2",
         width=0.75,
         alpha=0.85,
         label="eps_Z - eps_Z,solar ([Z/H])",
+    )
+    axes[1].bar(
+        zs[key_metals],
+        delta_met[key_metals],
+        color="C3",
+        width=0.75,
+        alpha=0.9,
+        label=f"{key_label}: [Z/H]",
     )
     axes[1].axhline(0.0, color="0.35", lw=0.9, ls="--")
     axes[1].set_title("Differential Abundance Offsets from Solar")
@@ -599,8 +645,13 @@ def _page_spectrum_and_summary(model: AtmosphereModel) -> plt.Figure:
     summary_lines = [
         "MODEL SUMMARY",
         "-" * 44,
-        f"Teff = {model.teff:.1f} K | logg = {model.logg:+.2f} | Mass = {model.mass_msun:.2f} Msun",
-        f"R1(tau=1) = {model.R1:.4e} cm ({model.R1 / R_SUN:.2f} Rsun)",
+        f"Teff = {model.teff:.1f} K | logg = {model.logg:+.2f} | "
+        + ("Geometry = plane-parallel" if _is_pp(model) else f"Mass = {model.mass_msun:.2f} Msun"),
+        (
+            f"Atmosphere height z0 = {(model.r[0] - model.R1) / 1.0e5:.1f} km above tau_Ross = 1"
+            if _is_pp(model)
+            else f"R1(tau=1) = {model.R1:.4e} cm ({model.R1 / R_SUN:.2f} Rsun)"
+        ),
         f"Abundances: [M/H]={ab.m_h:+.2f}, [a/M]={ab.alpha_m:+.2f}, [C/M]={ab.c_m:+.2f}, [O/M]={ab.o_m:+.2f}",
         f"Mass fracs: X={ab.x_mass:.4f}, Y={ab.y_mass:.4f}, Z={ab.z_mass:.5f} | C/O={ab.c_to_o:.3f}",
         f"T_top = {model.T[0]:.1f} K | T(tau=1) = {t_tau1:.1f} K | T_bot = {model.T[-1]:.1f} K",
@@ -639,7 +690,7 @@ def _page_spectrum_and_summary(model: AtmosphereModel) -> plt.Figure:
 def _page_brightness_temperature(model: AtmosphereModel) -> plt.Figure:
     """Plot emergent brightness temperature T_b(lambda) across full and optical-NIR bands."""
     wl = np.asarray(model.wl_nm, dtype=np.float64)
-    r_ratio = float(model.r[0] / model.R1) if (model.r is not None and len(model.r) > 0 and model.R1 > 0.0) else 1.0
+    r_ratio = 1.0 if _is_pp(model) else float(model.r[0] / model.R1) if (model.r is not None and len(model.r) > 0 and model.R1 > 0.0) else 1.0
     tb = _brightness_temp_k(wl, model.H_surf_lam, r_surf_over_r1=r_ratio)
 
     fig, axes = plt.subplots(1, 2, figsize=(15.0, 6.8))
@@ -825,7 +876,7 @@ def _page_opacity_breakdown(model: AtmosphereModel) -> plt.Figure:
         ax.loglog(wl, np.maximum(k_atom[idx], floor), lw=1.0, rasterized=True, label="Atomic kappa_atom")
         ax.loglog(wl, np.maximum(k_mol[idx], floor), lw=1.0, rasterized=True, label="Molecular kappa_mol")
         ax.loglog(wl, np.maximum(k_cont[idx], floor), lw=2.0, c='k', rasterized=True, label="Continuum kappa_cont")
-        ax.loglog(wl, np.maximum(s_scat[idx], floor), lw=2.0, ls="--", rasterized=True, label="Scattering sigma_scat")
+        ax.loglog(wl, np.maximum(s_scat[idx], floor), lw=2.0, c='r', ls="--", rasterized=True, label="Scattering sigma_scat")
         ax.set_title(f"log10(tau_Ross) = {lg_taus[idx]:+.2f}  (T = {temps[idx]:.0f} K)")
         ax.grid(True, which="both", alpha=0.25, lw=0.5)
         if idx == 0:
@@ -847,6 +898,84 @@ def _page_opacity_breakdown(model: AtmosphereModel) -> plt.Figure:
         fontweight="bold",
     )
     fig.tight_layout()
+    return fig
+
+def _page_top_molecular_opacities(model: AtmosphereModel) -> plt.Figure:
+    """Rank the 10 strongest molecular opacity sources at the opacity-breakdown depths."""
+    bd = model.opacity_breakdown
+    if not bd or "mol_top_names" not in bd:
+        fig, ax = plt.subplots(figsize=(12.0, 6.0))
+        ax.text(
+            0.5,
+            0.5,
+            "per-molecule opacity ranking not stored on model",
+            transform=ax.transAxes,
+            ha="center",
+            va="center",
+        )
+        ax.axis("off")
+        return fig
+
+    names = np.asarray(bd["mol_top_names"], dtype=object)
+    kmean = np.asarray(bd["mol_top_kmean"], dtype=np.float64)
+    share = np.asarray(bd["mol_top_share_pct"], dtype=np.float64)
+    dlog = np.asarray(bd["mol_top_dlog_ross"], dtype=np.float64)
+    lg_taus = np.asarray(bd["log_tau_ross"], dtype=np.float64)
+    temps = np.asarray(bd["T"], dtype=np.float64)
+    chi_r = np.asarray(bd.get("chi_ross", np.full(len(lg_taus), np.nan)), dtype=np.float64)
+
+    n_panels = len(lg_taus)
+    ncols = 2
+    nrows = max(1, (n_panels + 1) // 2)
+    fig, axes = plt.subplots(nrows, ncols, figsize=(15.5, 4.6 * nrows))
+    axes_arr = np.atleast_1d(axes).ravel()
+
+    finite_k = kmean[np.isfinite(kmean) & (kmean > 0.0)]
+    x_hi = float(finite_k.max()) * 300.0 if finite_k.size else 1.0
+    x_lo = max(float(finite_k.min()) * 0.3, x_hi * 1.0e-12) if finite_k.size else 1.0e-12
+
+    for idx in range(n_panels):
+        ax = axes_arr[idx]
+        valid = np.array([bool(n) and np.isfinite(k) and k > 0.0 for n, k in zip(names[idx], kmean[idx])])
+        title = f"log10(tau_Ross) = {lg_taus[idx]:+.2f}  (T = {temps[idx]:.0f} K"
+        if np.isfinite(chi_r[idx]):
+            title += f", chi_Ross = {chi_r[idx]:.2e} cm^2/g"
+        ax.set_title(title + ")", fontsize=10)
+        if not np.any(valid):
+            ax.text(0.5, 0.5, "no molecular opacity at this depth", transform=ax.transAxes, ha="center", va="center")
+            ax.set_yticks([])
+            continue
+        n_v = int(np.sum(valid))
+        y = np.arange(n_v)[::-1]
+        ax.barh(y, kmean[idx][valid], color="C0", alpha=0.85)
+        ax.set_yticks(y)
+        ax.set_yticklabels([str(n) for n in names[idx][valid]])
+        ax.set_xscale("log")
+        ax.set_xlim(x_lo, x_hi)
+        for yy, kv, sh, dl in zip(y, kmean[idx][valid], share[idx][valid], dlog[idx][valid]):
+            dl_txt = f"{dl:+.3f}" if np.isfinite(dl) else "n/a"
+            ax.text(kv * 1.15, yy, f"{sh:5.1f}% | dlog chi_R = {dl_txt}", va="center", fontsize=7.5)
+        ax.grid(True, axis="x", which="both", alpha=0.25, lw=0.5)
+        ax.set_xlabel("dB/dT-weighted mean opacity [cm^2/g]")
+
+    for idx in range(n_panels, len(axes_arr)):
+        axes_arr[idx].set_visible(False)
+
+    fig.text(
+        0.5,
+        0.005,
+        "Ranked by dB/dT (Rosseland)-weighted mean opacity per gram; % = share of total molecular opacity in that mean; "
+        "dlog chi_R = change in log10(chi_Ross) if only that molecule is removed (small when bands overlap other sources).",
+        ha="center",
+        va="bottom",
+        fontsize=8,
+    )
+    fig.suptitle(
+        _model_header(model, f"Page 12/{TOTAL_PAGES} — Top 10 Molecular Opacity Sources"),
+        fontsize=11,
+        fontweight="bold",
+    )
+    fig.tight_layout(rect=(0.0, 0.025, 1.0, 1.0))
     return fig
 
 def _page_convergence_history(model: AtmosphereModel, log_path: Optional[str]) -> plt.Figure:
@@ -923,7 +1052,7 @@ def _page_convergence_history(model: AtmosphereModel, log_path: Optional[str]) -
         a.set_xlabel("Iteration")
 
     fig.suptitle(
-        _model_header(model, f"Page 12/{TOTAL_PAGES} — Solver Convergence & Extension History"),
+        _model_header(model, f"Page 13/{TOTAL_PAGES} — Solver Convergence & Extension History"),
         fontsize=11,
         fontweight="bold",
     )
@@ -954,6 +1083,7 @@ def save_detailed_model_pdf(
             _page_brightness_temperature(model),
             _page_starting_and_tau500(model),
             _page_opacity_breakdown(model),
+            _page_top_molecular_opacities(model),
             _page_convergence_history(model, resolved_log),
         ):
             try:

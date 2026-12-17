@@ -61,11 +61,13 @@ def write_marcs_model(model: AtmosphereModel, output_path: str) -> str:
     ab = model.abund
     flux = SIGMA_SB * (model.teff ** 4)
     g_surf = 10.0 ** float(model.logg)
-    lum_lsun = 4.0 * PI * (model.R1 ** 2) * flux / L_SUN
+    pp = bool(getattr(model, "plane_parallel", False))
+    # Plane-parallel models follow the MARCS convention: no mass, 1 cm radius, luminosity for that radius
+    lum_lsun = 4.0 * PI * ((1.0 if pp else model.R1) ** 2) * flux / L_SUN
     yyyymmdd = datetime.now().strftime("%Y%m%d")
 
     model_id = (
-        f"s{model.teff:.0f}_g{model.logg:+.1f}_m{model.mass_msun:.1f}_"
+        f"{'p' if pp else 's'}{model.teff:.0f}_g{model.logg:+.1f}_m{0.0 if pp else model.mass_msun:.1f}_"
         f"t{int(round(model.vmicro_kms)):02d}_x3_"
         f"z{ab.m_h:+.2f}_a{ab.alpha_m:+.2f}_c{ab.c_m:+.2f}_n+0.00_o{ab.o_m:+.2f}_r+0.00_s+0.00"
     )
@@ -74,16 +76,17 @@ def write_marcs_model(model: AtmosphereModel, output_path: str) -> str:
     lines: List[str] = [
         model_id,
         (
-            f"{model.teff:6.0f}.      Teff [K]   SPHERA 1D Spherical OS {conv_str} "
+            f"{model.teff:6.0f}.      Teff [K]   SPHERA 1D {'Plane-parallel' if pp else 'Spherical'} OS {conv_str} "
             f"(flux={model.max_flux_err_pct:.2f}%, div={model.max_div_err_pct:.2f}%); yyyymmdd={yyyymmdd}"
         ),
         f"  {flux:10.4E} Flux [erg/cm2/s]",
         f"  {g_surf:10.4E} Surface gravity [cm/s2]",
         f"{model.vmicro_kms:5.1f}        Microturbulence parameter [km/s]",
-        f"{model.mass_msun:5.1f}        Mass [Msun]",
+        ("  0.0        No mass for plane-parallel models" if pp else f"{model.mass_msun:5.1f}        Mass [Msun]"),
         f"{ab.m_h:+6.2f}{ab.alpha_m:+6.2f} Metallicity [Fe/H] and [alpha/Fe]",
-        f"  {model.R1:10.4E} Radius [cm] at Tau(Rosseland)=1.0",
-        f"{f'{lum_lsun:12.5E}' if (lum_lsun >= 1.0e6 or (lum_lsun > 0.0 and lum_lsun < 1.0e-3)) else f'{lum_lsun:12.5f}'} Luminosity [Lsun]",
+        ("  1.0000E+00 1 cm radius for plane-parallel models" if pp else f"  {model.R1:10.4E} Radius [cm] at Tau(Rosseland)=1.0"),
+        f"{f'{lum_lsun:12.5E}' if (lum_lsun >= 1.0e6 or (lum_lsun > 0.0 and lum_lsun < 1.0e-3)) else f'{lum_lsun:12.5f}'} Luminosity [Lsun]"
+        + (" FOR A RADIUS OF 1 cm!" if pp else ""),
         f"  {model.alpha_mlt:4.2f} {NU_MLT:4.2f} {Y_MLT:5.3f} 0.00 are the convection parameters: alpha, nu, y and beta",
         (
             f"  {ab.x_mass:7.5f} {ab.y_mass:7.5f} {ab.z_mass:8.2E} are X, Y and Z, "
@@ -120,7 +123,8 @@ def write_marcs_model(model: AtmosphereModel, output_path: str) -> str:
             tau5_72[k] = tau5_72[k - 1] + 0.5 * (g5[k - 1] + g5[k]) * (model.tau_ross[k] - model.tau_ross[k - 1])
     lg_tau5_72 = np.log10(np.maximum(tau5_72, 1.0e-30))
 
-    fconv_frac_72 = np.clip(model.F_conv_layer / (flux * (model.R1 / model.r) ** 2), 0.0, 1.0)
+    area_72 = 1.0 if pp else (model.R1 / model.r) ** 2
+    fconv_frac_72 = np.clip(model.F_conv_layer / (flux * area_72), 0.0, 1.0)
 
     # Monotone PCHIP interpolation from Nd-layer log10(tau_Ross) onto standard 56-point MARCS grid
     x72 = model.log_tau_ross
@@ -133,7 +137,8 @@ def write_marcs_model(model: AtmosphereModel, output_path: str) -> str:
     depth_56[40] = 0.0
     Prad_56 = np.exp(PchipInterpolator(x72, np.log(np.maximum(model.P_rad, 1.0e-30)))(x56))
     chi_ross_56 = np.exp(PchipInterpolator(x72, np.log(np.maximum(model.chi_ross, 1.0e-30)))(x56))
-    rhox_56 = np.exp(PchipInterpolator(x72, np.log(np.maximum(model.rhox, 1.0e-30)))(x56))
+    # Official MARCS RHOX = P_tot / g_surf (includes P_rad / g_surf in uppermost layers)
+    rhox_56 = (Pg_56 + Prad_56) / g_surf
     vconv_56 = np.maximum(PchipInterpolator(x72, model.v_conv_layer)(x56), 0.0)
     fconv_frac_56 = np.clip(PchipInterpolator(x72, fconv_frac_72)(x56), 0.0, 1.0)
 
@@ -141,7 +146,16 @@ def write_marcs_model(model: AtmosphereModel, output_path: str) -> str:
     eos = EOSSolver(ab)
     eos_56: List[EOSState] = [None] * n56  # type: ignore
     for i in range(n56 - 1, -1, -1):
-        eos_56[i] = eos.solve(float(T_56[i]), float(Pg_56[i]), with_thermo=False)
+        st = eos.solve(float(T_56[i]), float(Pg_56[i]), with_thermo=False)
+        if not st.converged:
+            eos._warm_x = None
+            eos._warm_T = None
+            eos._warm_P = None
+            st = eos.solve(float(T_56[i]), float(Pg_56[i]), with_thermo=False, x_init=None)
+        eos_56[i] = st
+    still_bad = [i + 1 for i, st in enumerate(eos_56) if not st.converged]
+    if still_bad:
+        raise RuntimeError(f"[MARCS] EOS re-solve failed to converge at {len(still_bad)}/56 output depth(s): k={still_bad}")
 
     # Structure Table 1
     lines.append(" k lgTauR  lgTau5    Depth     T        Pe          Pg         Prad       Pturb")
@@ -199,7 +213,7 @@ def write_marcs_model(model: AtmosphereModel, output_path: str) -> str:
         cols.append(_fmt_log_p(p_other))
         lines.append(f"{i + 1:3d}" + "".join(cols))
 
-    with open(output_path, "w", encoding="ascii") as f:
+    with open(output_path, "w", encoding="ascii", newline="\n") as f:
         f.write("\n".join(lines) + "\n")
     return output_path
 

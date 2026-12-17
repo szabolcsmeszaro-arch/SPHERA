@@ -1,10 +1,11 @@
-"""SPHERA: 1D Spherical Opacity-Sampling Stellar Model Atmosphere Program.
+"""SPHERA: 1D Spherical / Plane-Parallel Opacity-Sampling Stellar Model Atmosphere Program.
 
 Provides ``calculate_model_atmosphere`` and the standalone ``main()`` runner.
 Atomic line opacities are read from gfall08oct17.dat; molecular opacities are
 automatically downloaded from the ExoMol database if not present locally.
 """
 
+import hashlib
 import io
 import os
 import sys
@@ -19,9 +20,10 @@ if __package__ in (None, ""):
 from sphera.abundances import SOLAR_C12_C13, SOLAR_O16_O18, build_abundances
 from sphera.atomic_opacity import AtomicOpacityTable, ensure_gfall_file, load_gfall_lines
 from sphera.atlas9_io import parse_and_validate_atlas9, write_atlas9_model
-from sphera.convection_hse import ALPHA_MLT
+from sphera.convection_hse import ALPHA_MLT, geometry_label, resolve_geometry
 from sphera.eos_chemistry import EOSSolver
 from sphera.exomol_opacity import load_molecular_opacities
+from sphera.gpu_kernels import gpu_available, stage_molecular_table_on_gpu
 from sphera.marcs_io import parse_and_validate_marcs, write_marcs_model
 from sphera.radiative_transfer import build_wavelength_grid
 from sphera.solver import AtmosphereModel, solve_model_atmosphere
@@ -48,6 +50,100 @@ class _TeeStream(io.TextIOBase):
         self._log_file.flush()
 
 
+# Tables kept between calculate_model_atmosphere(..., reuse_tables=True) calls: the most recent atomic table and
+# the most recent set of molecular tables, each with the key it was built for (see _reuse_key_* below).
+_REUSED_TABLES: Dict[str, tuple] = {}
+
+
+def clear_reused_tables() -> None:
+    """Drop the tables kept by ``reuse_tables=True`` (frees their RAM / VRAM)."""
+    _REUSED_TABLES.clear()
+
+
+def _park_reused_tables() -> None:
+    """Between grid models: keep the reused tables but free the RAM they would hold while idle.
+
+    Atomic table: filled cells that are in the on-disk cell cache are dropped from RAM (reloaded from disk when
+    needed). Molecular tables staged on the GPU: the host stride-4 copies are dropped (downloaded again from VRAM at
+    the start of the next model). The values the next model uses are bit-identical either way."""
+    import gc
+
+    atom = _REUSED_TABLES.get("atomic")
+    if atom is not None:
+        atom[1].release_cells()
+    mol = _REUSED_TABLES.get("molecular")
+    if mol is not None:
+        for tbl in mol[1].values():
+            tbl.park_host_copy()
+    gc.collect()
+    try:
+        from sphera import gpu_kernels as _gk
+        if _gk._cp is not None:
+            _gk._cp.get_default_pinned_memory_pool().free_all_blocks()   # page-locked host staging buffers
+    except Exception:
+        pass
+
+
+# SPHERA folder (where sphera.py, gfall08oct17.dat, exomol_data/ and the caches live)
+SPHERA_HOME = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def resolve_output_dir(output_dir: Optional[str] = None, work_dir: Optional[str] = None) -> str:
+    """Absolute folder for computed models: ``output_dir`` (relative -> under ``work_dir``), default ``work_dir``."""
+    base = os.path.abspath(work_dir) if work_dir is not None else SPHERA_HOME
+    if output_dir is None or str(output_dir).strip() == "":
+        return base
+    out = os.path.expanduser(str(output_dir))
+    return os.path.abspath(out if os.path.isabs(out) else os.path.join(base, out))
+
+
+def default_output_stem(
+    Teff: float,
+    logg: float,
+    M_H: float,
+    alpha_M: float,
+    C_M: float,
+    O_M: Optional[float],
+    vmicro: float,
+    C12_C13: float,
+    alpha_mlt: Union[float, str],
+    resolving_power: float,
+    n_layers: int,
+    prefix: str = "example",
+) -> str:
+    """Default output filename stem encoding all varying stellar & numerical settings.
+
+    E.g. ``example_t4286_g+1.66_m-0.52_am+0.00_cm+0.00_vm2.00_c13_7.4_mlt1.50_R20000``; ``_om`` is added only
+    when [O/M] is set and ``_n<layers>`` only for n_layers != 72.
+    """
+    om_tag = "" if O_M is None else f"_om{O_M:+.2f}"
+    c13_tag = f"_c13_{C12_C13:g}"
+    mlt_tag = (
+        f"_mlt{float(alpha_mlt):.2f}"
+        if isinstance(alpha_mlt, (int, float))
+        else f"_mlt_{str(alpha_mlt).strip()}"
+    )
+    r_tag = f"_R{int(round(resolving_power))}"
+    n_tag = "" if int(n_layers) == 72 else f"_n{int(n_layers)}"
+    return (
+        f"{prefix}_t{Teff:.0f}_g{logg:+.2f}_m{M_H:+.2f}_"
+        f"am{alpha_M:+.2f}_cm{C_M:+.2f}{om_tag}_vm{vmicro:.2f}"
+        f"{c13_tag}{mlt_tag}{r_tag}{n_tag}"
+    )
+
+
+def _save_diagnostics_pdf(model: AtmosphereModel, pdf_path: str) -> None:
+    """Write the multi-page diagnostic PDF (sphera_plots lives next to the sphera package)."""
+    try:
+        from sphera_plots import save_detailed_model_pdf
+    except ImportError:
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        from sphera_plots import save_detailed_model_pdf
+    save_detailed_model_pdf(model, pdf_path)
+
+
 def calculate_model_atmosphere(
     Teff: float,
     logg: float,
@@ -71,20 +167,56 @@ def calculate_model_atmosphere(
     alpha_mlt: Union[float, str] = ALPHA_MLT,
     pressure_broadening: bool = True,
     n_layers: int = 72,
+    write_files: bool = True,
+    diagnostics_pdf: bool = False,
+    reuse_tables: bool = False,
+    geometry: str = "auto",
+    output_dir: Optional[str] = None,
 ) -> AtmosphereModel:
-    """Compute a 1D spherical LTE opacity-sampling stellar model atmosphere."""
+    """Compute a 1D spherical or plane-parallel LTE opacity-sampling stellar model atmosphere.
+
+    ``geometry="auto"`` (default) computes models with log g >= 4.0 plane-parallel (constant gravity, flux
+    constancy, plane-parallel radiative transfer) and lower-gravity models spherical; ``"spherical"`` or
+    ``"plane-parallel"`` forces one geometry. ``mass_msun`` only matters for spherical models.
+
+    Directories: ``work_dir`` holds the input data and caches (``gfall08oct17.dat``, ExoMol tables, atomic and
+    continuum caches); it defaults to the SPHERA folder (where ``sphera.py`` is) and normally needs no setting.
+    ``output_dir`` is where the computed models are stored; it defaults to ``work_dir``, is created if missing, and
+    a relative ``output_dir`` is taken relative to ``work_dir``.
+
+    Output files: with no ``output_path`` / ``marcs_output_path`` given, ``<stem>.atm``, ``<stem>.mod`` and
+    ``<stem>.log`` are written to ``output_dir`` with ``<stem> = default_output_stem(...)``; relative paths are
+    taken relative to ``output_dir``. ``write_files=False`` writes nothing unless paths are given.
+    ``diagnostics_pdf=True`` also writes ``<stem>_diagnostics.pdf`` next to the model files.
+    ``reuse_tables=True`` keeps the atomic and molecular opacity tables and reuses them in the next call
+    whenever their inputs are unchanged (atomic: composition, vmicro, wavelength grid; molecular: molecule list,
+    vmicro, isotope ratios, wavelength grid, broadening, GPU staging). Results are identical to fresh tables; it
+    only skips reloading them. Use it for grids; ``clear_reused_tables()`` releases them. Between calls the kept
+    tables hold (almost) no RAM: atomic cells already in the on-disk cell cache are dropped from memory and reloaded
+    when needed, and the host copies of GPU-staged molecular tables are dropped and downloaded again from VRAM, so a
+    grid needs no more RAM per model than a single ``example.py`` run. (CPU-only runs keep the molecular tables on
+    the host, where they would be needed during a model anyway.)
+    """
     t_total_start = time.perf_counter()
     if work_dir is None:
-        work_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        work_dir = SPHERA_HOME
+    work_dir = os.path.abspath(work_dir)
+    out_dir = resolve_output_dir(output_dir, work_dir)
+
+    stem = default_output_stem(
+        Teff, logg, M_H, alpha_M, C_M, O_M, vmicro, C12_C13, alpha_mlt, resolving_power, n_layers
+    )
+    if write_files and output_path is None and marcs_output_path is None:
+        output_path = stem + ".atm"
 
     resolved_atm: Optional[str] = None
     if output_path is not None:
-        resolved_atm = output_path if os.path.isabs(output_path) else os.path.join(work_dir, output_path)
+        resolved_atm = output_path if os.path.isabs(output_path) else os.path.join(out_dir, output_path)
 
     resolved_mod: Optional[str] = None
     if marcs_output_path is not None:
         resolved_mod = (
-            marcs_output_path if os.path.isabs(marcs_output_path) else os.path.join(work_dir, marcs_output_path)
+            marcs_output_path if os.path.isabs(marcs_output_path) else os.path.join(out_dir, marcs_output_path)
         )
     elif resolved_atm is not None:
         resolved_mod = os.path.splitext(resolved_atm)[0] + ".mod"
@@ -96,7 +228,7 @@ def calculate_model_atmosphere(
 
     resolved_log: Optional[str] = None
     if log_path is not None:
-        resolved_log = log_path if os.path.isabs(log_path) else os.path.join(work_dir, log_path)
+        resolved_log = log_path if os.path.isabs(log_path) else os.path.join(out_dir, log_path)
         os.makedirs(os.path.dirname(os.path.abspath(resolved_log)), exist_ok=True)
 
     orig_stdout = sys.stdout
@@ -118,7 +250,8 @@ def calculate_model_atmosphere(
             ti_isotopes=ti_isotopes,
         )
         print("=" * 72)
-        print(f"SPHERA | 1D Spherical OS Stellar Atmosphere | Teff={Teff:.0f} K, logg={logg:.2f}, N_layers={int(n_layers)}")
+        geom_name = geometry_label(resolve_geometry(geometry, logg))
+        print(f"SPHERA | 1D {geom_name} OS Stellar Atmosphere | Teff={Teff:.0f} K, logg={logg:.2f}, N_layers={int(n_layers)}")
         print(
             f"  [M/H]={M_H:+.2f}, [alpha/M]={alpha_M:+.2f}, [C/M]={C_M:+.2f}, "
             f"[O/M]={abund.o_m:+.2f} ([O/alpha]={abund.o_alpha:+.2f}), vmicro={vmicro:.2f} km/s"
@@ -138,22 +271,50 @@ def calculate_model_atmosphere(
         # Load / pre-tabulate Kurucz atomic line opacities
         eos = EOSSolver(abund)
         gfall_data = load_gfall_lines(gfall_path)
-        atomic_table = AtomicOpacityTable.build(gfall_data, wl_nm, eos, abund, vmicro_kms=vmicro)
+        wl_hash = hashlib.sha1(wl_nm.tobytes()).hexdigest()
+        atom_key = (os.path.abspath(gfall_path), wl_hash, abund.ratio_to_h[1:93].tobytes(), float(vmicro))
+        cached_atom = _REUSED_TABLES.get("atomic") if reuse_tables else None
+        if cached_atom is not None and cached_atom[0] == atom_key:
+            atomic_table = cached_atom[1]
+            atomic_table.lazy_stats = {"computed": 0, "loaded": 0, "compute_s": 0.0, "rounds": 0}
+            print(f"[Atomic] Reusing the atomic OS table from the previous model ({len(atomic_table._filled)} cells already filled).")
+        else:
+            _REUSED_TABLES.pop("atomic", None)
+            atomic_table = AtomicOpacityTable.build(gfall_data, wl_nm, eos, abund, vmicro_kms=vmicro)
+            if reuse_tables:
+                _REUSED_TABLES["atomic"] = (atom_key, atomic_table)
 
         # Load / download ExoMol molecular opacities (including 13C, 18O, and Ti isotopologues)
-        mol_tables = load_molecular_opacities(
-            molecules,
-            work_dir,
-            wl_nm,
-            vmicro_kms=vmicro,
-            c12_c13=abund.c12_c13,
-            o16_o18=abund.o16_o18,
-            ti_isotopes=abund.ti_isotopes,
-            include_isotopologues=include_isotopologues,
-            pressure_broadening=pressure_broadening,
+        stage_on_gpu = bool(use_gpu and gpu_available())
+        mol_key = (
+            tuple(molecules), os.path.abspath(work_dir), wl_hash, float(vmicro), float(abund.c12_c13), float(abund.o16_o18),
+            tuple(sorted((abund.ti_isotopes or {}).items())), bool(include_isotopologues), bool(pressure_broadening), stage_on_gpu,
         )
+        cached_mol = _REUSED_TABLES.get("molecular") if reuse_tables else None
+        if cached_mol is not None and cached_mol[0] == mol_key:
+            mol_tables = cached_mol[1]
+            for tbl in mol_tables.values():
+                tbl.restore_host_copy()
+            print(f"[ExoMol] Reusing {len(mol_tables)} molecular OS tables from the previous model.")
+        else:
+            _REUSED_TABLES.pop("molecular", None)  # release the previous set before loading a new one
+            mol_tables = load_molecular_opacities(
+                molecules,
+                work_dir,
+                wl_nm,
+                vmicro_kms=vmicro,
+                c12_c13=abund.c12_c13,
+                o16_o18=abund.o16_o18,
+                ti_isotopes=abund.ti_isotopes,
+                include_isotopologues=include_isotopologues,
+                pressure_broadening=pressure_broadening,
+                # GPU runs: move each table to VRAM as soon as it is loaded, so the full host copies never pile up
+                on_table=(lambda _name, tbl: stage_molecular_table_on_gpu(tbl)) if stage_on_gpu else None,
+            )
+            if reuse_tables:
+                _REUSED_TABLES["molecular"] = (mol_key, mol_tables)
 
-        # Solve coupled spherical atmosphere
+        # Solve coupled spherical / plane-parallel atmosphere
         model = solve_model_atmosphere(
             Teff=Teff,
             logg=logg,
@@ -167,7 +328,10 @@ def calculate_model_atmosphere(
             use_gpu=use_gpu,
             alpha_mlt=alpha_mlt,
             n_layers=n_layers,
+            geometry=geometry,
         )
+        if atomic_table.lazy_stats["computed"] or atomic_table.lazy_stats["loaded"]:
+            print(atomic_table.lazy_summary())
 
         if resolved_atm is not None:
             os.makedirs(os.path.dirname(os.path.abspath(resolved_atm)), exist_ok=True)
@@ -188,10 +352,17 @@ def calculate_model_atmosphere(
         )
         total_elapsed = time.perf_counter() - t_total_start
         print(f"[Timing] Total calculation time: {total_elapsed:.2f}s ({int(total_elapsed // 60)}m {total_elapsed % 60:.1f}s)")
+        if diagnostics_pdf:
+            base_out = resolved_atm or resolved_mod or os.path.join(out_dir, stem)
+            pdf_path = os.path.splitext(base_out)[0] + "_diagnostics.pdf"
+            _save_diagnostics_pdf(model, pdf_path)
+            print(f"[Output] Diagnostic PDF written to: {pdf_path}")
         if resolved_log is not None:
             print(f"[Output] Screen log written to: {resolved_log}")
         return model
     finally:
+        if reuse_tables:
+            _park_reused_tables()   # between grid models the kept tables hold no extra RAM
         sys.stdout = orig_stdout
         if log_fh is not None:
             log_fh.close()
