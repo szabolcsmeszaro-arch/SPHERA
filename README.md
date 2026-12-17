@@ -149,7 +149,7 @@ Temperature limits: all CIA is switched off above `11,500 K` ($\text{H}_2$–$\t
 - **Multi-Core CPU Mode (`use_gpu=False`, `sphera/cpu_kernels.py`, `sphera/radiative_transfer.py`)**:
   - All heavy kernels (opacities, Rosseland means, Planck functions, Feautrier RT, VEF Jacobian, EOS batching, atomic/H-line/ExoMol table builders) are parallelized across CPU cores via Numba `@njit(parallel=True)` + `prange`.
   - Set `cpu_cores` at the top of `example.py` / `example_grid.py` (or `NUMBA_NUM_THREADS` / `OMP_NUM_THREADS` / `MKL_NUM_THREADS` before importing `sphera`) to control thread count.
-  - Without Numba every kernel falls back to single-threaded pure Python (SPHERA prints `numba not installed`); this is orders of magnitude slower, so run SPHERA with a Python environment that has `numba` (and `cupy` for the GPU). Numba compiles the kernels once per source version (cached in `.numba_cache/`), so the first run after a code change takes a few extra minutes.
+  - Without Numba every kernel falls back to single-threaded pure Python (SPHERA prints `numba not installed`); this is orders of magnitude slower, so run SPHERA with a Python environment that has `numba` (and `cupy` for the GPU). Numba compiles the kernels once per source version (cached in `.numba_cache/`), so the first run after a code change takes a few extra minutes (`SPHERA_NUMBA_CACHE_DIR` sets a different base folder for this cache).
 
 ---
 
@@ -176,7 +176,7 @@ On first run, SPHERA automatically downloads and caches:
 - **20 core physics reference files + optional `tremblay.dat` + 3 Barklem ABO tables** into `physics_data/` (from Korg.jl, FAC, ExoMol, HITRAN, Leiden, SYNSPEC 54 / `callendeprieto/synple`, and `barklem/public-data` archives), plus on-demand ExoPhoto UV photodissociation slices (`compiled_mol_photodiss_v1.npz`), ExoMolOP Allard alkali resonance wing tables (`23Na__Kurucz-Na`, `39K__Kurucz-K`, compiled into `compiled_allard_alkali_v2.npz`), and Barklem ABO vdW tables (`compiled_barklem_abo_v1.npz`) alongside `compiled_statmech_v5.npz`, `compiled_stehle_hutcheon_v5.npz`, and `cont_grid_*.npz`.
 - **ExoMol molecular opacities** into `exomol_data/` for every requested molecule.
 
-After the initial download, all subsequent runs work completely offline.
+After the initial download, all subsequent runs work completely offline. `import sphera` itself downloads nothing and loads no physics data; the tables are loaded on first use.
 
 ---
 
