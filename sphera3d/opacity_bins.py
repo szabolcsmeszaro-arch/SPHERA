@@ -125,13 +125,18 @@ def _cache_key(cfg, opacity_logT=None, opacity_logP=None, planck_logT=PLANCK_LOG
              lT, lP, "binned_v1")
     if tuple(planck_logT) != PLANCK_LOGT_DEFAULT:
         items = items + (tuple(planck_logT),)
+    if getattr(cfg, "solar_abundances", "gas07") != "gas07":   # default GAS07: same key as before the option
+        items = items + (cfg.solar_abundances,)
     return hashlib.sha1(repr(items).encode()).hexdigest()[:16]
 
 
 def _ref_key(cfg) -> str:
     """Key of the 1D reference model (stellar parameters only)."""
-    src = repr((cfg.teff, cfg.logg, cfg.m_h, cfg.alpha_m, cfg.c_m, cfg.o_m, cfg.vmicro, cfg.mass_msun,
-                tuple(cfg.molecules), cfg.resolving_power, cfg.c12_c13, cfg.o16_o18, "reference_v1"))
+    items = (cfg.teff, cfg.logg, cfg.m_h, cfg.alpha_m, cfg.c_m, cfg.o_m, cfg.vmicro, cfg.mass_msun,
+             tuple(cfg.molecules), cfg.resolving_power, cfg.c12_c13, cfg.o16_o18, "reference_v1")
+    if getattr(cfg, "solar_abundances", "gas07") != "gas07":   # default GAS07: same key as before the option
+        items = items + (cfg.solar_abundances,)
+    src = repr(items)
     return hashlib.sha1(src.encode()).hexdigest()[:16]
 
 

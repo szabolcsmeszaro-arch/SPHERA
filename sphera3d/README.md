@@ -22,6 +22,9 @@ Outputs in `sphera3d/runs/<run_name>/`:
 | `<run_name>_3d_average.mod` / `.atm` | MARCS and ATLAS9 files of the averaged 3D model (see "1D model atmosphere files" below) |
 | `run.log` | console log |
 
+`example_3d.py` finds the SPHERA folder from its own location (as `example.py` does), so it runs from any
+working directory; `output_dir` (None = `sphera3d/runs`) sets where the run folders go.
+
 Re-using a `run_name`: a fresh run deletes the folder's old `png/frame_*.png` and `snapshots/snap_*.npz`
 (other files are left alone) and starts a new `run.log`; `<run_name>.mp4` and `summary.json` are replaced when the
 run finishes. A restart (`restart_from=...`) keeps everything and numbers its frames after the highest existing one
@@ -67,6 +70,8 @@ opacity evaluations).
 | `gpu_ops.py` | fused CuPy kernels for the table lookups and plane shears (CPU uses the NumPy code paths) |
 | `gpu_rt.py` | fused CUDA kernels for the whole radiative-transfer solve (4 kernels: ray sweeps, optical depth, heating, flux) |
 | `gpu_hydro.py` | fused CUDA kernels for a hydro step with the closed bottom (5 kernels: primitives, ghost cells, EOS, slopes + predictor, HLLC update) |
+| `hydro_weno.py` | the alternative `hydro_scheme = "weno5"`: WENO5-Z reconstruction, HLLC-LM fluxes, SSP-RK3 (array code) |
+| `gpu_hydro_weno.py` | fused CUDA kernels for the `"weno5"` scheme (per Runge-Kutta stage: primitives, ghost cells, EOS, x/y/z fluxes, update) |
 | `initial.py` | starting model: 1D reference atmosphere + adiabatic interior in discrete hydrostatic equilibrium + velocity seed |
 | `viz.py` | PNG frames and the MP4 |
 | `run.py` | box in a star: main time loop, diagnostics, Teff, snapshots, summary |
@@ -109,7 +114,14 @@ Every length and time of the set-up that was chosen for the Sun is, by default (
   integrated down and up from there, so the deep layers start exactly as with the old top (anchoring at the top
   carried the error of the coarse upper cells down: the Sun came out 5519 K instead of 5782 K). Test, Sun 60 min:
   5782 +- 12 K with the new top, 5780 +- 11 K with the old; the 1D average covers log tau -7.55 to +7.35. A top
-  at log tau -9 was tried and failed: its thinnest cells evacuated;
+  at log tau -9 was tried and failed: its thinnest cells evacuated. The high top needs enough vertical cells: if
+  the cells at the top would be more than 0.75 H_p high (for the Sun nz < 48), the automatic top is lowered until
+  they are not, with a warning (Sun, nz = 32: top 0.82 Mm instead of 1.17 Mm, log tau ~ -6.1; the 3D model then
+  covers log tau_Ross -5.35 to +7.35 and the 1D files take the layers above from the 1D model). With ~1 H_p
+  cells at the top the upper atmosphere, cooling and contracting in the first minutes, collapsed: the top layer
+  emptied and a 32^3 Sun left the tables after 140 s (with an open or a closed-for-inflow top alike). With the
+  lowered top the same 32^3 run completes its 2 hours (Teff 5719 +- 16 K). nz = 48 (top cells 0.70 H_p) runs with
+  the full top;
 * times with the dynamical time t_u = H_p / sqrt(P/rho) (the Sun: 23 s): run length (156 t_u), frame and snapshot
   intervals, radial-mode damping and bottom relaxation time. The number of time steps per run stays about the same.
   `run_time_factor` (default 1.0) multiplies the automatic run length and snapshot interval of both model types
@@ -176,6 +188,29 @@ Freytag et al. 2012; E = rho (e + v^2/2), e includes ionisation and dissociation
   limiter and a primitive-variable half-step predictor, and HLLC fluxes (Toro, Spruce & Speares 1994; Toro 2009);
   explicit time step limited by the Courant condition (Courant, Friedrichs & Lewy 1928),
   dt = CFL / max(sum_i (|v_i| + c_s)/dx_i), CFL = 0.4.
+* Alternative scheme, `hydro_scheme = "weno5"` (`example_3d.py`; default `"muscl"`, the scheme above; box in a
+  star only - the star-in-a-box model always uses MUSCL-Hancock): fifth-order WENO-Z reconstruction of the
+  primitive variables (Jiang & Shu 1996; Borges et al. 2008, with the exponent-2 weights of Castro, Costa & Don
+  2011), the low-dissipation HLLC-LM Riemann solver (Fleischmann, Adami & Adams 2020: the outer wave speeds of
+  HLLC are scaled by phi = sin(min(1, Ma/0.1) pi/2), which removes the excess acoustic dissipation of HLLC at the
+  low Mach numbers of most of the convection zone and is plain HLLC above Mach 0.1), and third-order
+  strong-stability-preserving Runge-Kutta time stepping (Shu & Osher 1988; Gottlieb & Shu 1998) with Q_rad held
+  fixed over the step. Same equations, grid, time-step rule, boundaries and well balancing: in z the pressure is
+  reconstructed as its deviation from discrete hydrostatic equilibrium around each cell, so a hydrostatic box
+  stays at rest (tested: |v|/c_s ~ 1e-13 after 200 steps, as with MUSCL). The ghost cells (whose five-cell stencil
+  leaves the grid) and any face state with rho, P <= 0 or e below the floor use first-order states. The fused GPU
+  kernels (`gpu_hydro_weno.py`) agree with the array code (`hydro_weno.py`, also used on the CPU) to 2e-15.
+  Test, Sun 64^3 with the defaults otherwise, 60 min (Teff and velocities averaged over the last 30 min):
+
+  | scheme | Teff(3D) | v_z rms at z = 0 | v_rms (box) | intensity contrast (t = 60 min) | time per step | run |
+  |---|---|---|---|---|---|---|
+  | `muscl` | 5775.8 +- 15.6 K | 2.24 km/s | 0.73 km/s | 15.9% | 12.9 ms | 2.2 min |
+  | `weno5` | 5759.1 +- 16.5 K | 2.29 km/s | 0.80 km/s | 15.7% | 32.1 ms | 5.6 min |
+
+  The `weno5` model has visibly finer structure (narrower lanes, more small granules and fragments) and faster
+  deep flows - less numerical diffusion at the same grid - and the same Teff within its fluctuations. Its hydro
+  costs ~2.5x as much per step (three stages); with spherical radiative transfer or many bins the RT dominates and
+  the difference shrinks.
 * Well balancing (in the spirit of Kaeppeli & Mishra 2014): in z the pressure is reconstructed as its deviation
   from discrete hydrostatic equilibrium,
   P_{k+1} - P_k = -(rho_k g_k dz_k + rho_{k+1} g_{k+1} dz_{k+1}) / 2. A hydrostatic box therefore stays at rest
@@ -586,8 +621,15 @@ re-implementation of any particular production code (Stagger: Nordlund 1982, Ste
 
 The 3D code takes all its microphysics from the 1D SPHERA code, unchanged:
 
-* **Abundances:** the solar mixture of Grevesse, Asplund & Sauval (2007), scaled by [M/H], [alpha/M], [C/M], [O/M]
-  and the isotopic ratios (`sphera.abundances`).
+* **Abundances:** a solar reference table chosen with `solar_abundances` (as in the 1D code's `example.py`;
+  default `"gas07"`, Grevesse, Asplund & Sauval 2007, the MARCS 2008 composition; also `"ag89"` Anders & Grevesse
+  1989, `"gs98"` Grevesse & Sauval 1998, `"l03"` Lodders 2003, `"ags05"` Asplund, Grevesse & Sauval 2005,
+  `"agss09"` Asplund et al. 2009, `"l09"` Lodders, Palme & Gail 2009, `"aag21"` Asplund, Amarsi & Grevesse 2021,
+  `"mb22"` Magg et al. 2022, `"blp25"` Bergemann, Lodders & Palme 2025; full references in the root `README.md`
+  and `sphera.solar_abundances`), scaled by [M/H], [alpha/M], [C/M], [O/M] and the isotopic ratios
+  (`sphera.abundances`). The table is used everywhere: the 1D reference model, the EOS table, the binned
+  opacities and the MARCS/ATLAS9 files of the average (which name a non-default table in their headers, as the
+  1D files do). Each table gets its own cached reference model and opacity table (built once, ~5 min).
 * **Equation of state** (the (rho, e) table of `eos_table.py`): SPHERA's Saha ionisation and molecular equilibrium
   (`sphera.eos_chemistry`) with NIST atomic partition functions (Kramida et al. 2023), ionisation energies and
   diatomic equilibrium constants of Barklem & Collet (2016), the C2 dissociation energy of Visser et al. (2019) /
@@ -609,15 +651,20 @@ The 3D code takes all its microphysics from the 1D SPHERA code, unchanged:
 - **Abramowitz, M., & Stegun, I. A.** (1964), *Handbook of Mathematical Functions*, NBS AMS 55 — Gauss-Legendre quadrature (ray inclinations).
 - **Bergemann, M., & Hoppe, R.** (2025), arXiv:2511.04254 — *3D Non-LTE radiation transfer: theory and applications to stars, exoplanets, and kilonovae* (review; background).
 - **Boehm-Vitense, E.** (1958), *Z. Astrophys.*, 46, 108 — Mixing-length theory (envelope of the star-in-a-box starting model).
+- **Borges, R., Carmona, M., Costa, B., & Don, W. S.** (2008), *J. Comput. Phys.*, 227, 3191 — WENO-Z weights (`hydro_scheme = "weno5"`).
 - **Castelli, F., & Kurucz, R. L.** (2003), *IAU Symp.* 210, A20 — ATLAS9 models and file format (1D export).
+- **Castro, M., Costa, B., & Don, W. S.** (2011), *J. Comput. Phys.*, 230, 1766 — WENO-Z with exponent-2 weights.
 - **Chen, F., Cheung, M. C. M., Rempel, M., & Chintzoglou, G.** (2023), *ApJ* (arXiv:2301.07621) — Data-driven MURaM simulations; top boundary open for outflows and closed for inflows.
 - **Collet, R., Hayek, W., Asplund, M., Nordlund, Å., Trampedach, R., & Gudiksen, B.** (2011), *A&A*, 528, A32 — Scattering in opacity binning (scattering excluded from the optically thin part).
 - **Courant, R., Friedrichs, K., & Lewy, H.** (1928), *Math. Ann.*, 100, 32 — Courant (CFL) time-step condition.
+- **Fleischmann, N., Adami, S., & Adams, N. A.** (2020), *J. Comput. Phys.*, 423, 109762 — HLLC-LM: shock-stable HLLC with reduced low-Mach dissipation.
 - **Freytag, B., Steffen, M., Ludwig, H.-G., Wedemeyer-Böhm, S., Schaffenberger, W., & Steiner, O.** (2012), *J. Comput. Phys.*, 231, 919 — CO5BOLD: box-in-a-star and star-in-a-box models, smoothed core gravity, R* definition.
 - **Freytag, B., Liljegren, S., & Höfner, S.** (2017), *A&A*, 600, A137 — Global 3D RHD models of AGB stars (star in a box).
+- **Gottlieb, S., & Shu, C.-W.** (1998), *Math. Comput.*, 67, 73 — Strong-stability-preserving Runge-Kutta schemes.
 - **Gustafsson, B., Edvardsson, B., Eriksson, K., Jørgensen, U. G., Nordlund, Å., & Plez, B.** (2008), *A&A*, 486, 951 — MARCS models: R1 = r(tau_Ross = 1) convention, spherical rays, `.mod` format (1D export).
 - **Henyey, L., Vardya, M. S., & Bodenheimer, P.** (1965), *ApJ*, 142, 841 — Mixing-length convection with radiative losses (1D reference model, global starting envelope).
 - **Hummer, D. G., & Rybicki, G. B.** (1971), *MNRAS*, 152, 1 — Radiative transfer in spherical geometry with impact-parameter (core and tangent) rays.
+- **Jiang, G.-S., & Shu, C.-W.** (1996), *J. Comput. Phys.*, 126, 202 — Fifth-order WENO reconstruction.
 - **Käppeli, R., & Mishra, S.** (2014), *J. Comput. Phys.*, 259, 199 — Well-balanced schemes for the Euler equations with gravitation.
 - **Kurucz, R. L.** (1970), *SAO Spec. Rep.*, 309; (1993), *ATLAS9 Stellar Atmosphere Programs and 2 km/s Grid*, CD-ROM No. 13 — ATLAS model atmospheres and file format (1D export).
 - **Ludwig, H.-G.** (1992), PhD thesis, Univ. Kiel — Opacity binning; Planck/Rosseland bridging of the bin opacities.
@@ -629,6 +676,7 @@ The 3D code takes all its microphysics from the 1D SPHERA code, unchanged:
 - **Press, W. H., Teukolsky, S. A., Vetterling, W. T., & Flannery, B. P.** (2007), *Numerical Recipes*, 3rd ed., CUP — Safeguarded Newton-Raphson (`rtsafe`) of the implicit radiative update; bisection.
 - **Prša, A., et al.** (2016), *AJ*, 152, 41 — IAU 2015 Resolution B3 nominal solar values.
 - **Sackur, O.** (1911), *Ann. Phys.*, 36, 958; **Tetrode, H.** (1912), *Ann. Phys.*, 38, 434 — Entropy of an ideal monatomic gas (zero point of the entropy scale).
+- **Shu, C.-W., & Osher, S.** (1988), *J. Comput. Phys.*, 77, 439 — Third-order TVD (SSP) Runge-Kutta time integration.
 - **Stein, R. F., & Nordlund, Å.** (1998), *ApJ*, 499, 914 — Simulations of solar granulation (Stagger code methods).
 - **Tiesinga, E., Mohr, P. J., Newell, D. B., & Taylor, B. N.** (2021), *Rev. Mod. Phys.*, 93, 025010 — CODATA 2018 constants.
 - **Toro, E. F.** (2009), *Riemann Solvers and Numerical Methods for Fluid Dynamics*, 3rd ed., Springer — MUSCL-Hancock and HLLC schemes.
@@ -652,7 +700,16 @@ The same list as in the root `README.md`:
 - **Meurant, G.** (1992), *SIAM J. Matrix Anal. Appl.*, 13, 707; **Usmani, R. A.** (1994), *Linear Algebra Appl.*, 212–213, 413 — Exact $\mathcal{O}(N_d)$ tridiagonal Green's function inversion for the VEF linearization operator.
 
 #### Abundances, Partition Functions & Molecular Chemical Equilibrium
-- **Grevesse, N., Asplund, M., & Sauval, A. J.** (2007), *Space Sci. Rev.*, 130, 105 — Solar chemical composition (GAS07).
+- **Grevesse, N., Asplund, M., & Sauval, A. J.** (2007), *Space Sci. Rev.*, 130, 105 — Solar chemical composition (GAS07; default).
+- **Anders, E., & Grevesse, N.** (1989), *Geochim. Cosmochim. Acta*, 53, 197 — Solar abundances (AG89).
+- **Grevesse, N., & Sauval, A. J.** (1998), *Space Sci. Rev.*, 85, 161 — Standard solar composition (GS98).
+- **Lodders, K.** (2003), *ApJ*, 591, 1220 — Solar system abundances (L03).
+- **Asplund, M., Grevesse, N., & Sauval, A. J.** (2005), *ASP Conf. Ser.*, 336, 25 — Solar chemical composition (AGS05).
+- **Asplund, M., Grevesse, N., Sauval, A. J., & Scott, P.** (2009), *ARA&A*, 47, 481 — Chemical composition of the Sun (AGSS09).
+- **Lodders, K., Palme, H., & Gail, H.-P.** (2009), Landolt-Börnstein New Series VI/4B, Chap. 4.4 — Abundances of the elements in the solar system (L09).
+- **Asplund, M., Amarsi, A. M., & Grevesse, N.** (2021), *A&A*, 653, A141 — Chemical make-up of the Sun: a 2020 vision (AAG21).
+- **Magg, E., Bergemann, M., Serenelli, A., et al.** (2022), *A&A*, 661, A140 — Standard composition of the Sun (MB22).
+- **Bergemann, M., Lodders, K., & Palme, H.** (2025), *The Chemical Composition of the Sun*, Encyclopedia of Astrophysics (Elsevier); tables: Zenodo, doi:10.5281/zenodo.14988840 (BLP25).
 - **Barklem, P. S., & Collet, R.** (2016), *A&A*, 588, A96 — Diatomic equilibrium constants $K_p(T)$, molecular partition functions, and atomic ionization energies.
 - **Kramida, A., Ralchenko, Yu., Reader, J., & NIST ASD Team** (2023) — NIST Atomic Spectra Database (atomic partition functions & energy levels, as packaged in Korg.jl).
 - **Visser, B., Beck, M., Bornhauser, P., Knopp, G., Gerber, T., Abela, R., Gourlaouen, C., & Radi, P. P.** (2019), *J. Chem. Phys.*, 150, 084304; **Aquilina, N. J., et al.** (2024) — Revised $\text{C}_2$ dissociation energy ($D_0 = 6.240\text{ eV}$).

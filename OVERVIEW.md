@@ -85,8 +85,10 @@ headers.
 
 ### 1. Composition
 
-Solar abundances of Grevesse, Asplund & Sauval (2007), the same scale as the MARCS grid, scaled by [M/H], [α/M],
-[C/M] and optionally [O/M]. Isotope ratios (¹²C/¹³C, ¹⁶O/¹⁸O, ⁴⁶⁻⁵⁰Ti) are carried into the molecular opacities.
+A solar abundance table, scaled by [M/H], [α/M], [C/M] and optionally [O/M]. The default is Grevesse, Asplund &
+Sauval (2007), the same scale as the MARCS grid; nine other published tables can be chosen (`solar_abundances`):
+Anders & Grevesse (1989), Grevesse & Sauval (1998), Lodders (2003), Asplund et al. (2005, 2009, 2021), Lodders et
+al. (2009), Magg et al. (2022) and Bergemann, Lodders & Palme (2025). Isotope ratios (¹²C/¹³C, ¹⁶O/¹⁸O, ⁴⁶⁻⁵⁰Ti) are carried into the molecular opacities.
 
 ### 2. Depth and wavelength grids
 

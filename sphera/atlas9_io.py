@@ -5,6 +5,7 @@ from typing import Dict, List, Optional
 import numpy as np
 
 from .constants import PI
+from .solar_abundances import DEFAULT_SOLAR_MIXTURE
 from .solver import AtmosphereModel
 
 
@@ -23,6 +24,12 @@ def _fmt_e(val: float, width: int, dec: int) -> str:
     return s[-width:]
 
 
+def _solar_tag(ab) -> str:
+    """`` SOL=<table>`` for a non-default solar abundance table (empty for the default GAS07)."""
+    mix = getattr(ab, "solar_mixture", DEFAULT_SOLAR_MIXTURE)
+    return "" if mix == DEFAULT_SOLAR_MIXTURE else f" SOL={ab.solar_label}"
+
+
 def write_atlas9_model(model: AtmosphereModel, output_path: str) -> str:
     """Write a converged AtmosphereModel to disk in standard ATLAS9 (.atm/.dat) format."""
     ab = model.abund
@@ -33,6 +40,7 @@ def write_atlas9_model(model: AtmosphereModel, output_path: str) -> str:
     lines.append(
         f"TITLE  SPHERA [M/H]={ab.m_h:+.2f} [A/M]={ab.alpha_m:+.2f} "
         f"[C/M]={ab.c_m:+.2f} [O/M]={ab.o_m:+.2f} {conv_tag} F={model.max_flux_err_pct:.2f}% D={model.max_div_err_pct:.2f}%"
+        + _solar_tag(ab)
     )
     lines.append("OPACITY IFOP 1 1 1 1 1 1 1 1 1 1 1 1 1 0 1 0 0 0 0 0")
     lines.append(f"CONVECTION ON   {model.alpha_mlt:4.2f} TURBULENCE OFF  0.00  0.00  0.00  0.00")

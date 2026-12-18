@@ -259,10 +259,14 @@ def build_model(avg, ref, refp, cfg, abund, eos_solver, teff: float, logg: float
 def _relabel(marcs_path, atlas_path, label, model, pturb):
     """Mark the files as a 3D average and fill the MARCS Pturb column with <rho v_z^2>."""
     from scipy.interpolate import PchipInterpolator
+    from sphera.solar_abundances import DEFAULT_SOLAR_MIXTURE
     stamp = datetime.now().strftime("%Y%m%d")
+    ab = model.abund
+    non_default = getattr(ab, "solar_mixture", DEFAULT_SOLAR_MIXTURE) != DEFAULT_SOLAR_MIXTURE   # as the 1D writers
     with open(marcs_path, encoding="ascii") as fh:
         lines = fh.read().split("\n")
-    lines[1] = f"{model.teff:6.0f}.      Teff [K]   SPHERA-3D {label}; yyyymmdd={stamp}"
+    lines[1] = (f"{model.teff:6.0f}.      Teff [K]   SPHERA-3D {label}; yyyymmdd={stamp}"
+                + (f"; solar abundances {ab.solar_label}" if non_default else ""))
     try:
         k0 = next(i for i, s in enumerate(lines) if s.startswith(" k lgTauR  lgTau5"))
         pt_of = PchipInterpolator(model.log_tau_ross, pturb)
@@ -276,9 +280,8 @@ def _relabel(marcs_path, atlas_path, label, model, pturb):
         fh.write("\n".join(lines))
     with open(atlas_path, encoding="ascii") as fh:
         lines = fh.read().split("\n")
-    ab = model.abund
     lines[1] = (f"TITLE  SPHERA-3D [M/H]={ab.m_h:+.2f} [A/M]={ab.alpha_m:+.2f} [C/M]={ab.c_m:+.2f} "
-                f"[O/M]={ab.o_m:+.2f} {label}")
+                f"[O/M]={ab.o_m:+.2f} {label}" + (f" SOL={ab.solar_label}" if non_default else ""))
     with open(atlas_path, "w", encoding="ascii", newline="\n") as fh:
         fh.write("\n".join(lines))
 

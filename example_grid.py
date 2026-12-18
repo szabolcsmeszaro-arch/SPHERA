@@ -59,6 +59,14 @@ ALPHA_M = (0.0, 0.0, 0.0)            # Alpha-element enhancement [alpha/M] [dex]
 C_M = (0.0, 0.0, 0.0)                # Carbon abundance offset [C/M] [dex]
 O_M = None                           # Oxygen [O/M] [dex] as (min, max, step), or None: [O/M] follows [alpha/M]
 
+# Solar reference abundances; [M/H], [alpha/M], [C/M] and [O/M] are applied relative to this table:
+#   "ag89"   Anders & Grevesse (1989)                    "agss09" Asplund, Grevesse, Sauval & Scott (2009)
+#   "gs98"   Grevesse & Sauval (1998)                    "l09"    Lodders, Palme & Gail (2009)
+#   "l03"    Lodders (2003)                              "aag21"  Asplund, Amarsi & Grevesse (2021)
+#   "ags05"  Asplund, Grevesse & Sauval (2005)           "mb22"   Magg et al. (2022)
+#   "gas07"  Grevesse, Asplund & Sauval (2007) (MARCS)   "blp25"  Bergemann, Lodders & Palme (2025)
+solar_abundances = "gas07"     # default: GAS07, the composition of the MARCS 2008 grid
+
 # ---------------------------------------------------------------------------
 # Fixed run settings (shared by all models)
 # ---------------------------------------------------------------------------
@@ -136,7 +144,7 @@ def main() -> None:
         label = (f"Teff={teff:.0f} K, logg={logg:+.2f}, [M/H]={m_h:+.2f}, [a/M]={alpha_m:+.2f}, [C/M]={c_m:+.2f}"
                  + ("" if o_m is None else f", [O/M]={o_m:+.2f}"))
         stem = default_output_stem(teff, logg, m_h, alpha_m, c_m, o_m, vmicro, c12_c13, alpha_mlt,
-                                   resolving_power, n_layers)
+                                   resolving_power, n_layers, solar_abundances=solar_abundances)
         if skip_existing and all(os.path.exists(os.path.join(out_dir, stem + ext)) for ext in (".atm", ".mod")):
             skipped += 1
             print(f"[GRID] ({idx}/{len(models)}) {label}: output exists, skipped")
@@ -163,6 +171,7 @@ def main() -> None:
                 alpha_mlt=alpha_mlt,
                 n_layers=n_layers,
                 geometry=geometry,
+                solar_abundances=solar_abundances,
                 diagnostics_pdf=make_detailed_plots,
                 reuse_tables=True,
             )

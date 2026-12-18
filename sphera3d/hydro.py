@@ -9,8 +9,9 @@ Equations (z = height, increasing outwards; g(z) = G M / (R1 + z)^2 > 0):
 e is the specific internal energy including ionisation and dissociation energy; P, T, Gamma_1 come from the
 tabulated SPHERA EOS. Q_rad is the radiative heating from ``rt.RadiativeTransfer3D``.
 
-Numerics: unsplit MUSCL-Hancock (van Leer slope limiter, half-step predictor in primitive variables), HLLC Riemann
-fluxes, explicit time stepping (CFL + radiative-relaxation limit). In z the pressure slope is reconstructed as its
+Numerics (scheme = "muscl", default): unsplit MUSCL-Hancock (van Leer slope limiter, half-step predictor in primitive
+variables), HLLC Riemann fluxes, explicit time stepping (CFL + radiative-relaxation limit). scheme = "weno5":
+WENO5-Z reconstruction, HLLC-LM fluxes and SSP-RK3 time integration (hydro_weno.py, gpu_hydro_weno.py). In z the pressure slope is reconstructed as its
 deviation from discrete hydrostatic equilibrium, P_{k+1} - P_k = -(rho_k g_k dz_k + rho_{k+1} g_{k+1} dz_{k+1}) / 2
 (dz_k = height of cell k; the vertical grid is stretched, fine at the surface), so a hydrostatic state stays at rest
 (well balanced); the matching gravity source is -rho_k g_k at cell centres and the
@@ -65,7 +66,7 @@ def _hllc(xp, rL, uL, aL, bL, pL, EL, cL, rR, uR, aR, bR, pR, ER, cR):
 class Hydro3D:
     def __init__(self, xp, eos, nx, ny, nz, dx, dy, dz_cells, z_centers, R1, mass_g, e_bottom_in, P_bottom_ghost,
                  cfl=0.4, radial_damping_time=0.0, bottom="closed", e_relax=None, relax_depth=0.0, relax_time=0.0,
-                 adiabat=None):
+                 adiabat=None, scheme="muscl"):
         from sphera.constants import G_GRAV
         self.xp = xp
         self.eos = eos                       # EOSTable on the device
@@ -87,6 +88,9 @@ class Hydro3D:
         if bottom not in ("closed", "open"):
             raise ValueError("bottom must be 'closed' or 'open'")
         self.bottom = bottom
+        if scheme not in ("muscl", "weno5"):
+            raise ValueError("scheme must be 'muscl' (MUSCL-Hancock + HLLC) or 'weno5' (WENO5-Z + HLLC-LM + SSP-RK3)")
+        self.scheme = scheme
         # bottom heating/relaxation layer (closed bottom): e -> target with rate w(z) / relax_time, where the target
         # is e_relax(z) (default: the starting profile) or, with adiabat = (log10 rho grid, e grid), the specific
         # internal energy of the chosen adiabat at each cell's own density (fixed bottom entropy)
@@ -110,7 +114,7 @@ class Hydro3D:
         self.mz = xp.zeros((N, nx, ny))
         self.E = xp.zeros((N, nx, ny))
         self.floor_lr = self.floor_e = None                # temperature floor (set_temperature_floor)
-        # GPU + closed bottom: fused kernels (gpu_hydro.py); set use_fused = False to use the array code
+        # GPU + closed bottom: fused kernels (gpu_hydro.py, gpu_hydro_weno.py); use_fused = False: the array code
         from .gpu_ops import is_cupy
         self.use_fused = is_cupy(xp) and bottom == "closed"
         self._fused = None
@@ -208,9 +212,15 @@ class Hydro3D:
         """Advance the state by dt with radiative heating Q_rad (nz, nx, ny)."""
         if self.use_fused:
             if self._fused is None:
-                from .gpu_hydro import FusedHydro
-                self._fused = FusedHydro(self)
+                if self.scheme == "weno5":
+                    from .gpu_hydro_weno import FusedHydroWeno as Fused
+                else:
+                    from .gpu_hydro import FusedHydro as Fused
+                self._fused = Fused(self)
             self._fused.step(dt, Q_rad)
+        elif self.scheme == "weno5":
+            from .hydro_weno import step_arrays
+            step_arrays(self, dt, Q_rad)
         else:
             self._step_arrays(dt, Q_rad)
         self._damp_radial(dt)

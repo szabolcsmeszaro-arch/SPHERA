@@ -37,7 +37,25 @@ SPHERA computes self-consistent atmospheric temperature–pressure–radius stru
 - **Plane-parallel HSE** ($\log g \ge 4.0$, see Key Features): the same ODEs with constant $g = 10^{\log g}$; $r = R_1 + z$ is then only a height coordinate, and one downward pass plus a shift puts $\tau_{\mathrm{Ross}} = 1$ at $R_1$ (no outer $r_0$ iteration).
 
 ### 2. Chemical Composition & Equation of State (`sphera/abundances.py`, `sphera/eos_chemistry.py`)
-- **Reference Solar Abundances**: Grevesse, Asplund & Sauval (2007; GAS07) for $Z = 1\text{..}99$, matching MARCS (2008).
+- **Reference Solar Abundances** (`sphera/solar_abundances.py`, chosen with `solar_abundances` in `example.py`, `example_grid.py` or `calculate_model_atmosphere`): ten published tables, $\log\varepsilon = \log_{10}(N_X/N_H) + 12$ for $Z = 1\text{..}92$. The default is **GAS07**, the composition of the MARCS 2008 grid. `[M/H]`, `[alpha/M]`, `[C/M]` and `[O/M]` are applied relative to the chosen table.
+
+  | `solar_abundances` | Table | C | N | O | Fe | $Z/X$ (computed) |
+  |---|---|---|---|---|---|---|
+  | `"ag89"` | Anders & Grevesse (1989), *GCA* 53, 197, Table 2 | 8.56 | 8.05 | 8.93 | 7.67 | 0.0274 |
+  | `"gs98"` | Grevesse & Sauval (1998), *Space Sci. Rev.* 85, 161, Table 1 | 8.52 | 7.92 | 8.83 | 7.50 | 0.0231 |
+  | `"l03"` | Lodders (2003), *ApJ* 591, 1220, Table 1 (recommended) | 8.39 | 7.83 | 8.69 | 7.47 | 0.0176 |
+  | `"ags05"` | Asplund, Grevesse & Sauval (2005), *ASP Conf. Ser.* 336, 25, Table 1 | 8.39 | 7.78 | 8.66 | 7.45 | 0.0165 |
+  | `"gas07"` (default) | Grevesse, Asplund & Sauval (2007), *Space Sci. Rev.* 130, 105 | 8.39 | 7.78 | 8.66 | 7.45 | 0.0165 |
+  | `"agss09"` | Asplund, Grevesse, Sauval & Scott (2009), *ARA&A* 47, 481, Table 1 | 8.43 | 7.83 | 8.69 | 7.50 | 0.0181 |
+  | `"l09"` | Lodders, Palme & Gail (2009), Landolt-Börnstein VI/4B, Table 4 | 8.39 | 7.86 | 8.73 | 7.45 | 0.0190 |
+  | `"aag21"` | Asplund, Amarsi & Grevesse (2021), *A&A* 653, A141, Table 2 | 8.46 | 7.83 | 8.69 | 7.46 | 0.0187 |
+  | `"mb22"` | Magg et al. (2022), *A&A* 661, A140, Table 5 (C..Ni; other elements from BLP25) | 8.56 | 7.98 | 8.77 | 7.50 | 0.0225 |
+  | `"blp25"` | Bergemann, Lodders & Palme (2025), Encyclopedia of Astrophysics, Table 1 (Zenodo 10.5281/zenodo.14988840) | 8.51 | 7.94 | 8.76 | 7.51 | 0.0217 |
+
+  - **Which value per element**: the paper's present-day solar *photospheric* value where it gives one (including the indirect bracketed values for He, Ne, Ar, Kr, Xe and values marked as less accurate), otherwise its meteoritic (CI chondrite) value on the astronomical scale; upper limits are not used. Two tables follow their own definition: Lodders (2003) publishes a single "recommended" column chosen element by element (used as published, so Li = 3.28 is the meteoritic value), and Magg et al. (2022) give only C..Ni, so the other elements come from Bergemann, Lodders & Palme (2025), as in the Korg code. Tc, Pm and the short-lived elements Po..Ac, Pa are absent in every table.
+  - **Verification**: the values were taken from the original papers and checked against independent copies: Korg and PySME (GAS07, AGSS09, AAG21, BLP25, MB22: identical), the XSPEC `angr`, `grsa`, `lodd`, `aspl`, `lpgp` tables (H..Zn, identical) and the Kurucz/Castelli ATLAS9 grids (AG89, GS98: identical except Kurucz's own changes for K, Zr, In, Tb and U in AG89 and the meteoritic Tb in GS98). The $Z/X$ computed from each table reproduces the published present-day values (AG89 0.0274, GS98 0.0231, AGS05 0.0165, AGSS09 0.0181, AAG21 0.0187, MB22 0.0225; BLP25 0.0216 vs 0.0217 computed).
+  - Grevesse & Noels (1993) and earlier tables (Anders & Ebihara 1982, Grevesse 1984) are not included: no copy of the original tables was available to verify the values.
+  - A non-default table adds `_sol-<table>` to the output file names, `SOL=<TABLE>` to the ATLAS9 `TITLE` card and `solar abundances <TABLE>` to line 2 of the MARCS `.mod` header; the run log prints the table used (`[Abund] Solar abundances: ...`). The 92 abundances written to the `.mod` file are the scaled values of the chosen table.
 - **Composition Scaling**:
   - `[M/H]`: uniform dex shift applied to all metals ($Z \ge 3$).
   - `[alpha/M]`: additional dex shift applied to MARCS $\alpha$-elements $\{8, 10, 12, 14, 16, 18, 20, 22\}$ (`O, Ne, Mg, Si, S, Ar, Ca, Ti`).
@@ -152,7 +170,7 @@ Temperature limits: all CIA is switched off above `11,500 K` ($\text{H}_2$–$\t
   - The CPU kernels read all molecular tables from one shared contiguous array; the tables themselves are views into it, so they are held in RAM only once (plus a quarter-size stride-4 copy). A typical $R = 20{,}000$ model with 18 molecules peaks at about 7.6 GB of RAM in CPU mode (about 3 GB in GPU mode).
   - Set `cpu_cores` at the top of `example.py` / `example_grid.py` (or `NUMBA_NUM_THREADS` / `OMP_NUM_THREADS` / `MKL_NUM_THREADS` before importing `sphera`) to control thread count.
   - Every run starts with `[Setup]` lines naming the Python interpreter, the NumPy/SciPy/Numba versions, the number of Numba threads, and whether the GPU or the CPU is used (with the reason when the GPU is not available); the batch runner repeats them in each model's log.
-  - Without Numba every kernel falls back to single-threaded pure Python (the `[Setup]` lines then end with a framed warning); this is orders of magnitude slower, so run SPHERA with a Python environment that has `numba` (and `cupy` for the GPU). Numba compiles the kernels once and caches them in `.numba_cache/`. The cache is keyed on the modules that contain Numba kernels (`atomic_opacity`, `cpu_kernels`, `eos_chemistry`, `exomol_opacity`, `radiative_transfer`) and the modules they import from (`abundances`, `constants`, `continuum`, `modern_physics_data`), found automatically at import; only a change to one of these triggers a recompile (single-threaded, several minutes), while edits elsewhere (e.g. `solver.py`, `runner.py`, the I/O modules) reuse the compiled kernels. The compiled cache is specific to the machine and the Python/Numba versions (`SPHERA_NUMBA_CACHE_DIR` sets a different base folder for it).
+  - Without Numba every kernel falls back to single-threaded pure Python (the `[Setup]` lines then end with a framed warning); this is orders of magnitude slower, so run SPHERA with a Python environment that has `numba` (and `cupy` for the GPU). Numba compiles the kernels once and caches them in `.numba_cache/`. The cache is keyed on the modules that contain Numba kernels (`atomic_opacity`, `cpu_kernels`, `eos_chemistry`, `exomol_opacity`, `radiative_transfer`) and the modules they import from (`abundances`, `constants`, `continuum`, `modern_physics_data`, `solar_abundances`), found automatically at import; only a change to one of these triggers a recompile (single-threaded, several minutes), while edits elsewhere (e.g. `solver.py`, `runner.py`, the I/O modules) reuse the compiled kernels. The compiled cache is specific to the machine and the Python/Numba versions (`SPHERA_NUMBA_CACHE_DIR` sets a different base folder for it).
 
 ---
 
@@ -209,7 +227,7 @@ memory between models with the same composition, `vmicro`, wavelength grid and m
 ## Usage
 
 ### 1. Example Scripts (Recommended)
-- [example.py](example.py) computes one model. Edit the stellar parameters and run settings in `main()` (`vmicro`,
+- [example.py](example.py) computes one model. Edit the stellar parameters (including `solar_abundances`, the solar reference table) and run settings in `main()` (`vmicro`,
   `alpha_mlt`, `mass_msun`, `geometry`, `c12_c13`, `o16_o18`, `resolving_power`, `n_layers`, `use_gpu`,
   `make_detailed_plots`) and `cpu_cores` / `output_dir` at the top of the file.
 - [example_grid.py](example_grid.py) computes a grid: set `(minimum, maximum, step)` for Teff, log g, [M/H], [α/M],
@@ -325,7 +343,7 @@ python verify_atmosphere.py --require-gpu  # Fail if CuPy/CUDA GPU is unavailabl
 ## Output Formats
 
 1. **ATLAS9 (`.atm`)** (`sphera/atlas9_io.py`):
-   - Written with Unix LF (`\n`) line endings, configurable 72- or 144-layer (`n_layers`) `READ DECK6` table (`RHOX, T, P, XNE, ABROSS, ACCRAD, VTURB, FLXCNV, VCONV, VELSND`), `ABUNDANCE SCALE/CHANGE` cards ($Z = 1\text{..}99$), `PRADK`, and `TITLE  SPHERA [M/H]=... [A/M]=... [C/M]=... [O/M]=... CONV/NOCONV F=...% D=...%` header recording convergence status and flux/divergence accuracy.
+   - Written with Unix LF (`\n`) line endings, configurable 72- or 144-layer (`n_layers`) `READ DECK6` table (`RHOX, T, P, XNE, ABROSS, ACCRAD, VTURB, FLXCNV, VCONV, VELSND`), `ABUNDANCE SCALE/CHANGE` cards ($Z = 1\text{..}99$), `PRADK`, and `TITLE  SPHERA [M/H]=... [A/M]=... [C/M]=... [O/M]=... CONV/NOCONV F=...% D=...%` header recording convergence status and flux/divergence accuracy (plus `SOL=<TABLE>` for a non-default solar abundance table).
 2. **MARCS (`.mod`)** (`sphera/marcs_io.py`):
    - Written with Unix LF (`\n`) line endings on the standard 56-depth grid ($\log_{10}\tau_{\mathrm{Ross}} \in [-5.0, +2.0]$), interpolated monotonically via PCHIP (`scipy.interpolate.PchipInterpolator`) with column mass `RHOX = (Pg + Prad) / g_surf` and exact EOS convergence checked at all 56 output depths.
    - Includes Structure Table 1 (`lgTauR, lgTau5, Depth, T, Pe, Pg, Prad, Pturb`), Structure Table 2 (`KappaRoss, Density, Mu, Vconv, Fconv/F, RHOX`), 92 elemental abundances, 3 assorted logarithmic partial-pressure blocks, and line-2 `SPHERA 1D Spherical OS CONVERGED/NOT CONVERGED (flux=..., div=...)` status header (`1D Plane-parallel OS`, a `p` model-id prefix, `No mass for plane-parallel models` and `1 cm radius for plane-parallel models` for $\log g \ge 4.0$).
@@ -352,7 +370,8 @@ SPHERA/
     ├── __init__.py                   # Public package API
     ├── runner.py                     # calculate_model_atmosphere(), output naming/folders & main()
     ├── constants.py                  # CGS physical constants
-    ├── abundances.py                 # GAS07 solar abundances, [M/H], [a/M], [C/M], [O/M], isotope ratios
+    ├── abundances.py                 # [M/H], [a/M], [C/M], [O/M] scaling of the solar table, isotope ratios
+    ├── solar_abundances.py           # ten published solar abundance tables (AG89 ... BLP25; default GAS07)
     ├── eos_chemistry.py              # 92-element / 60-molecule coupled EOS & thermodynamics
     ├── modern_physics_data.py        # Downloader, statmech, SH99, Barklem ABO, 41-ch continuum/UV & Allard alkali tables
     ├── continuum.py                  # Modern continuous absorption & scattering evaluator
@@ -379,7 +398,16 @@ SPHERA/
 - **Meurant, G.** (1992), *SIAM J. Matrix Anal. Appl.*, 13, 707; **Usmani, R. A.** (1994), *Linear Algebra Appl.*, 212–213, 413 — Exact $\mathcal{O}(N_d)$ tridiagonal Green's function inversion for the VEF linearization operator.
 
 ### Abundances, Partition Functions & Molecular Chemical Equilibrium
-- **Grevesse, N., Asplund, M., & Sauval, A. J.** (2007), *Space Sci. Rev.*, 130, 105 — Solar chemical composition (GAS07).
+- **Grevesse, N., Asplund, M., & Sauval, A. J.** (2007), *Space Sci. Rev.*, 130, 105 — Solar chemical composition (GAS07; default).
+- **Anders, E., & Grevesse, N.** (1989), *Geochim. Cosmochim. Acta*, 53, 197 — Solar abundances (AG89).
+- **Grevesse, N., & Sauval, A. J.** (1998), *Space Sci. Rev.*, 85, 161 — Standard solar composition (GS98).
+- **Lodders, K.** (2003), *ApJ*, 591, 1220 — Solar system abundances (L03).
+- **Asplund, M., Grevesse, N., & Sauval, A. J.** (2005), *ASP Conf. Ser.*, 336, 25 — Solar chemical composition (AGS05).
+- **Asplund, M., Grevesse, N., Sauval, A. J., & Scott, P.** (2009), *ARA&A*, 47, 481 — Chemical composition of the Sun (AGSS09).
+- **Lodders, K., Palme, H., & Gail, H.-P.** (2009), Landolt-Börnstein New Series VI/4B, Chap. 4.4 — Abundances of the elements in the solar system (L09).
+- **Asplund, M., Amarsi, A. M., & Grevesse, N.** (2021), *A&A*, 653, A141 — Chemical make-up of the Sun: a 2020 vision (AAG21).
+- **Magg, E., Bergemann, M., Serenelli, A., et al.** (2022), *A&A*, 661, A140 — Standard composition of the Sun (MB22).
+- **Bergemann, M., Lodders, K., & Palme, H.** (2025), *The Chemical Composition of the Sun*, Encyclopedia of Astrophysics (Elsevier); tables: Zenodo, doi:10.5281/zenodo.14988840 (BLP25).
 - **Barklem, P. S., & Collet, R.** (2016), *A&A*, 588, A96 — Diatomic equilibrium constants $K_p(T)$, molecular partition functions, and atomic ionization energies.
 - **Kramida, A., Ralchenko, Yu., Reader, J., & NIST ASD Team** (2023) — NIST Atomic Spectra Database (atomic partition functions & energy levels, as packaged in Korg.jl).
 - **Visser, B., Beck, M., Bornhauser, P., Knopp, G., Gerber, T., Abela, R., Gourlaouen, C., & Radi, P. P.** (2019), *J. Chem. Phys.*, 150, 084304; **Aquilina, N. J., et al.** (2024) — Revised $\text{C}_2$ dissociation energy ($D_0 = 6.240\text{ eV}$).

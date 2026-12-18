@@ -19,6 +19,7 @@ if __package__ in (None, ""):
         sys.path.insert(0, _repo_root)
 
 from sphera.abundances import SOLAR_C12_C13, SOLAR_O16_O18, build_abundances
+from sphera.solar_abundances import DEFAULT_SOLAR_MIXTURE, SOLAR_MIXTURES, resolve_solar_mixture
 from sphera.atomic_opacity import AtomicOpacityTable, ensure_gfall_file, load_gfall_lines
 from sphera.atlas9_io import parse_and_validate_atlas9, write_atlas9_model
 from sphera.convection_hse import ALPHA_MLT, geometry_label, resolve_geometry
@@ -150,11 +151,13 @@ def default_output_stem(
     resolving_power: float,
     n_layers: int,
     prefix: str = "example",
+    solar_abundances: str = DEFAULT_SOLAR_MIXTURE,
 ) -> str:
     """Default output filename stem encoding all varying stellar & numerical settings.
 
     E.g. ``example_t4286_g+1.66_m-0.52_am+0.00_cm+0.00_vm2.00_c13_7.4_mlt1.50_R20000``; ``_om`` is added only
-    when [O/M] is set and ``_n<layers>`` only for n_layers != 72.
+    when [O/M] is set, ``_n<layers>`` only for n_layers != 72 and ``_sol-<table>`` (e.g. ``_sol-agss09``) only for
+    a solar abundance table other than the default GAS07.
     """
     om_tag = "" if O_M is None else f"_om{O_M:+.2f}"
     c13_tag = f"_c13_{C12_C13:g}"
@@ -165,10 +168,12 @@ def default_output_stem(
     )
     r_tag = f"_R{int(round(resolving_power))}"
     n_tag = "" if int(n_layers) == 72 else f"_n{int(n_layers)}"
+    sol_key = resolve_solar_mixture(solar_abundances)
+    sol_tag = "" if sol_key == DEFAULT_SOLAR_MIXTURE else f"_sol-{sol_key}"
     return (
         f"{prefix}_t{Teff:.0f}_g{logg:+.2f}_m{M_H:+.2f}_"
         f"am{alpha_M:+.2f}_cm{C_M:+.2f}{om_tag}_vm{vmicro:.2f}"
-        f"{c13_tag}{mlt_tag}{r_tag}{n_tag}"
+        f"{c13_tag}{mlt_tag}{r_tag}{n_tag}{sol_tag}"
     )
 
 
@@ -212,12 +217,18 @@ def calculate_model_atmosphere(
     reuse_tables: bool = False,
     geometry: str = "auto",
     output_dir: Optional[str] = None,
+    solar_abundances: str = DEFAULT_SOLAR_MIXTURE,
 ) -> AtmosphereModel:
     """Compute a 1D spherical or plane-parallel LTE opacity-sampling stellar model atmosphere.
 
     ``geometry="auto"`` (default) computes models with log g >= 4.0 plane-parallel (constant gravity, flux
     constancy, plane-parallel radiative transfer) and lower-gravity models spherical; ``"spherical"`` or
     ``"plane-parallel"`` forces one geometry. ``mass_msun`` only matters for spherical models.
+
+    ``solar_abundances`` selects the solar reference composition to which [M/H], [alpha/M], [C/M] and [O/M] are
+    applied: ``"gas07"`` (default, Grevesse, Asplund & Sauval 2007, as in MARCS 2008), ``"ag89"``, ``"gs98"``,
+    ``"l03"``, ``"ags05"``, ``"agss09"``, ``"l09"``, ``"aag21"``, ``"mb22"`` or ``"blp25"`` (see
+    ``sphera.solar_abundances``; author/year names such as ``"asplund2009"`` are accepted too).
 
     Directories: ``work_dir`` holds the input data and caches (``gfall08oct17.dat``, ExoMol tables, atomic and
     continuum caches); it defaults to the SPHERA folder (where ``sphera.py`` is) and normally needs no setting.
@@ -243,8 +254,10 @@ def calculate_model_atmosphere(
     work_dir = os.path.abspath(work_dir)
     out_dir = resolve_output_dir(output_dir, work_dir)
 
+    solar_key = resolve_solar_mixture(solar_abundances)   # fail early on an unknown table name
     stem = default_output_stem(
-        Teff, logg, M_H, alpha_M, C_M, O_M, vmicro, C12_C13, alpha_mlt, resolving_power, n_layers
+        Teff, logg, M_H, alpha_M, C_M, O_M, vmicro, C12_C13, alpha_mlt, resolving_power, n_layers,
+        solar_abundances=solar_key,
     )
     if write_files and output_path is None and marcs_output_path is None:
         output_path = stem + ".atm"
@@ -288,6 +301,7 @@ def calculate_model_atmosphere(
             c12_c13=C12_C13,
             o16_o18=O16_O18,
             ti_isotopes=ti_isotopes,
+            solar_mixture=solar_key,
         )
         print("=" * 72)
         geom_name = geometry_label(resolve_geometry(geometry, logg))
@@ -300,6 +314,8 @@ def calculate_model_atmosphere(
         print("=" * 72)
         for line in describe_environment(use_gpu):
             print(line)
+        sol = SOLAR_MIXTURES[solar_key]
+        print(f"[Abund] Solar abundances: {sol.label} ({sol.reference.split(';')[0]})")
         print(
             f"[Abund] X={abund.x_mass:.4f}, Y={abund.y_mass:.4f}, Z={abund.z_mass:.5f}, "
             f"C/O={abund.c_to_o:.3f}, 12C/13C={abund.c12_c13:g}, 16O/18O={abund.o16_o18:g}"

@@ -110,7 +110,8 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
         xp, on_gpu, backend_desc = get_backend(cfg.use_gpu)
         print(f"[3D] {cfg.run_name}: Teff={cfg.teff:.0f} K, log g={cfg.logg:.2f}, [M/H]={cfg.m_h:+.2f}; grid {cfg.nx}x{cfg.ny}x{cfg.nz}; {backend_desc}")
         abund = build_abundances(m_h=cfg.m_h, alpha_m=cfg.alpha_m, c_m=cfg.c_m, o_m=cfg.o_m,
-                                 c12_c13=cfg.c12_c13, o16_o18=cfg.o16_o18)
+                                 c12_c13=cfg.c12_c13, o16_o18=cfg.o16_o18, solar_mixture=cfg.solar_abundances)
+        print(f"[3D] Solar reference abundances: {abund.solar_label} ('{cfg.solar_abundances}')")
         eos_solver = EOSSolver(abund)
         # 1D reference model -> automatic box, grid, layers and run times (scaling.py) -> table ranges -> tables
         ref, spec, ref_states = build_reference_model(cfg, abund, eos_solver, on_gpu, cfg.cache_dir)
@@ -172,7 +173,11 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
                         init["P"][:NG], cfg.cfl, cfg.radial_damping_time, bottom=cfg.bottom_boundary,
                         e_relax=None if cfg.s_bottom is not None else init["e"][NG:],
                         relax_depth=cfg.bottom_relax_depth, relax_time=cfg.bottom_relax_time,
-                        adiabat=(init["adiabat_lrho"], init["adiabat_e"]) if cfg.s_bottom is not None else None)
+                        adiabat=(init["adiabat_lrho"], init["adiabat_e"]) if cfg.s_bottom is not None else None,
+                        scheme=cfg.hydro_scheme)
+        print("[3D] Hydrodynamics: " + ("WENO5-Z reconstruction + HLLC-LM fluxes + SSP-RK3 (hydro_scheme = 'weno5')"
+                                        if cfg.hydro_scheme == "weno5" else
+                                        "MUSCL-Hancock + HLLC (hydro_scheme = 'muscl')"))
         rt = RadiativeTransfer3D(xp, cfg.nx, cfg.ny, cfg.nz, dx, dy, z, cfg.n_mu, cfg.n_phi,
                                  geometry=cfg.rt_geometry, R1=R1, n_tangent=cfg.n_tangent)
         if cfg.rt_geometry == "spherical":

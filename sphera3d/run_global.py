@@ -146,6 +146,9 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
     hydro = HydroGlobal(xp, eos_dev, N, dx, smp, GM, r0, rho_floor, cfg.cfl, r_core=r0,
                         adiabat=adiabat_e_of_rho(eos_tab, prof["s_core"]), t_relax=t_relax, t_drag=t_drag,
                         self_gravity=sg, GM_point=prof["GM_point"])
+    if cfg.hydro_scheme != "muscl":
+        print(f"[3D] Note: hydro_scheme = '{cfg.hydro_scheme}' is implemented for the box-in-a-star model only; the "
+              "star-in-a-box model uses MUSCL-Hancock + HLLC")
     print(f"[3D] Gravity: " + (f"self-gravity of the gas (monopole, updated every step) + a point mass of "
           f"{prof['GM_point'] / GM * cfg.mass_msun:.4g} Msun for the unresolved core" if sg else
           f"point mass of {cfg.mass_msun:g} Msun (the gas does not gravitate)") + f", smoothed inside ~{r0 / R1:.2g} R1")

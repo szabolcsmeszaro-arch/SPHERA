@@ -1,16 +1,23 @@
 """Example script: compute a 3D LTE radiation-hydrodynamics model (box-in-a-star or star-in-a-box) (default: the Sun, 64^3).
 
-Outputs are written to sphera3d/runs/<run_name>/:
+Outputs are written to <output_dir>/<run_name>/ (default sphera3d/runs/<run_name>/):
 ``png/frame_*.png`` (progress frames), ``<run_name>.mp4`` (video of the frames), ``snapshots/*.npz``
-(restart files), ``run.log`` and ``summary.json`` (final Teff). See sphera3d/README.md for the method.
+(restart files), ``run.log``, ``summary.json`` (final Teff) and the MARCS/ATLAS9 files of the averaged model.
+Input data are always taken from the SPHERA folder (the parent of sphera3d/, where sphera.py is); caches go to
+sphera3d/cache/.
+See sphera3d/README.md for the method.
 """
 
 import os
 import sys
 
-WORK_DIR = r"c:\work\model_atmospheres"
-if WORK_DIR not in sys.path:
-    sys.path.insert(0, WORK_DIR)
+# Where the run folders <run_name>/ are stored. None = sphera3d/runs; a relative path is taken relative to the
+# SPHERA folder (e.g. "output_3d"); an absolute path is used as is (e.g. r"d:\models\3d"). Created if needed.
+output_dir = None
+
+SPHERA_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # SPHERA folder (parent of sphera3d/)
+if SPHERA_DIR not in sys.path:
+    sys.path.insert(0, SPHERA_DIR)
 
 # Set CPU thread/core count BEFORE importing sphera/numba (e.g. 4 or 8; None = all cores)
 cpu_cores = 8
@@ -31,6 +38,14 @@ def main() -> None:
     alpha_m = 0.0                  # Alpha-element enhancement [alpha/M] [dex]
     c_m = 0.0                      # Carbon abundance offset [C/M] [dex]
     o_m = None                     # Optional oxygen [O/M] [dex] (None = follows [alpha/M])
+
+    # Solar reference abundances; [M/H], [alpha/M], [C/M] and [O/M] are applied relative to this table:
+    #   "ag89"   Anders & Grevesse (1989)                    "agss09" Asplund, Grevesse, Sauval & Scott (2009)
+    #   "gs98"   Grevesse & Sauval (1998)                    "l09"    Lodders, Palme & Gail (2009)
+    #   "l03"    Lodders (2003)                              "aag21"  Asplund, Amarsi & Grevesse (2021)
+    #   "ags05"  Asplund, Grevesse & Sauval (2005)           "mb22"   Magg et al. (2022)
+    #   "gas07"  Grevesse, Asplund & Sauval (2007) (MARCS)   "blp25"  Bergemann, Lodders & Palme (2025)
+    solar_abundances = "gas07"     # default: GAS07, the composition of the MARCS 2008 grid
 
     # Fixed star/opacity settings
     vmicro = 1.5                   # Microturbulent velocity [km/s] (only for the line opacities of the binning)
@@ -79,7 +94,7 @@ def main() -> None:
     # log tau_Ross = -8 of the 1D model (continued above its top), so the 3D model covers log tau -6.9
     # (the run prints H_p and the resulting box; Arcturus: ~2600 Mm wide). Very extended stars (H_p not small
     # compared with the radius, e.g. logg < ~0.5) get a box limited to 0.5 R wide and 0.25 R deep, with a warning.
-    nx, ny, nz = 64, 64, 64        # Number of cells in x, y, z
+    nx, ny, nz = 32, 32, 32        # Number of cells in x, y, z
     box_width_mm = None            # Horizontal box size Lx = Ly [Mm]  [Sun: 6.0]
     z_bottom_mm = None             # Bottom of the box [Mm] (below the surface)  [Sun: -2.6]
     z_top_mm = None                # Top of the box [Mm]  [Sun: 1.15 = log tau_Ross -8 of the 1D model]. None =
@@ -95,13 +110,19 @@ def main() -> None:
     #                     radial with height, and n_tangent extra rays graze the upper layers. This includes the
     #                     geometric dilution of the radiation field in extended atmospheres (giants, supergiants).
     #                     Costs ~3-4x more radiative-transfer time (a 64^3 step ~2x longer).
-    rt_geometry = "spherical" # "plane-parallel" or "spherical"
+    rt_geometry = "plane-parallel" # "plane-parallel" or "spherical"
     # Number of rays (box in a star): 2 x n_mu x n_phi directions over the whole sphere (upwards and downwards),
     # e.g. 2 x 2 x 4 = 16; spherical adds n_tangent grazing rays. The radiative transfer cost is ~ proportional.
     # (Star in a box: global_n_rays above.)
     n_mu = 2                     # Gauss-Legendre ray inclinations per hemisphere (spherical: at the surface, z = 0)
     n_phi = 8                      # Ray azimuths per inclination (spherical: must be even)
     n_tangent = 8                  # Spherical only: grazing (tangent) rays
+    # Hydrodynamics scheme (box in a star; the star-in-a-box model always uses "muscl"):
+    #   "muscl": MUSCL-Hancock + HLLC Riemann solver: second order in space and time (the original scheme).
+    #   "weno5": WENO5-Z reconstruction + low-dissipation HLLC-LM Riemann solver + 3rd-order Runge-Kutta: fifth
+    #            order in space, third in time; less numerical diffusion (sharper granules and lanes at the same
+    #            grid), ~2-3x the hydro cost per step (the radiative transfer usually dominates anyway).
+    hydro_scheme = "muscl"         # "muscl" or "weno5"
     cfl = 0.4                      # Courant number of the explicit time step
     bottom_boundary = "closed"     # "closed" (wall + heating layer, robust) or "open" (experimental, unstable at 64^3)
     perturbation_kms = 1.0         # rms of the random initial vertical-velocity seed [km/s]
@@ -124,7 +145,7 @@ def main() -> None:
     teff_average_fraction = 0.5    # Final Teff = time average over this last fraction of the run
     snapshot_every = None          # Simulated time between restart snapshots [s]  [Sun: 600]
     use_gpu = True                 # Set False for CPU-only mode (also falls back to the CPU if no CUDA GPU)
-    run_name = "sun_64"            # Output folder name: sphera3d/runs/<run_name>/
+    run_name = "sun_64"            # Output folder name: <output_dir>/<run_name>/
 
     # PNG frames and video
     n_frames = 1200                 # Number of PNG frames (= video frames), evenly spaced in time from t = 0 to the
@@ -146,6 +167,7 @@ def main() -> None:
         mass_msun=mass_msun,
         c12_c13=c12_c13,
         o16_o18=o16_o18,
+        solar_abundances=solar_abundances,
         resolving_power=resolving_power,
         model_type=model_type,
         global_box_half_width=global_box_half_width,
@@ -168,6 +190,7 @@ def main() -> None:
         n_mu=n_mu,
         n_phi=n_phi,
         n_tangent=n_tangent,
+        hydro_scheme=hydro_scheme,
         cfl=cfl,
         bottom_boundary=bottom_boundary,
         perturbation_kms=perturbation_kms,
@@ -179,6 +202,8 @@ def main() -> None:
         snapshot_every=snapshot_every,
         use_gpu=use_gpu,
         run_name=run_name,
+        work_dir=SPHERA_DIR,
+        **({} if output_dir is None else {"out_root": output_dir}),
         n_frames=n_frames,
         frame_width=frame_width,
         frame_height=frame_height,

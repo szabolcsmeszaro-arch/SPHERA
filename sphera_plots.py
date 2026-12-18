@@ -553,8 +553,8 @@ def _page_abundances(model: AtmosphereModel) -> plt.Figure:
     eps = ab.log_eps[1:93]
     valid = eps > -90.0
 
-    # Solar GAS07 baseline for differential [Z/H] offsets
-    solar_eps = SOLAR_LOG_EPS[1:93]
+    # Solar baseline (the model's solar abundance table, GAS07 by default) for differential [Z/H] offsets
+    solar_eps = np.asarray(getattr(ab, "solar_log_eps", SOLAR_LOG_EPS))[1:93]
     delta_met = np.where((zs >= 3) & valid & (solar_eps > -90.0), eps - solar_eps, 0.0)
 
     # Key elements, highlighted identically (same Z, same colour) in both panels
@@ -588,7 +588,7 @@ def _page_abundances(model: AtmosphereModel) -> plt.Figure:
         color="C2",
         width=0.75,
         alpha=0.85,
-        label="eps_Z - eps_Z,solar ([Z/H])",
+        label=f"eps_Z - eps_Z,solar ([Z/H], solar = {getattr(ab, 'solar_label', 'GAS07')})",
     )
     axes[1].bar(
         zs[key_metals],

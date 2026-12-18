@@ -36,6 +36,10 @@ class RunConfig:
     mass_msun: float = 1.0          # sets R1 = sqrt(G M / g) and the radial gravity g(r) = G M / r^2
     c12_c13: float = 89.0
     o16_o18: float = 500.0
+    # solar reference composition to which [M/H], [alpha/M], [C/M] and [O/M] are applied (as in the 1D code):
+    # "gas07" (Grevesse, Asplund & Sauval 2007, MARCS; default), "ag89", "gs98", "l03", "ags05", "agss09", "l09",
+    # "aag21", "mb22", "blp25" (see sphera.solar_abundances; author/year names are accepted too)
+    solar_abundances: str = "gas07"
     molecules: Sequence[str] = DEFAULT_MOLECULES
     resolving_power: float = 20000.0
 
@@ -110,6 +114,11 @@ class RunConfig:
     n_tangent: int = 8              # spherical only: tangent rays (turning points spread evenly in height through the box)
 
     # ---- hydrodynamics
+    # "muscl": MUSCL-Hancock + HLLC (second order in space and time; the original scheme).
+    # "weno5": WENO5-Z reconstruction + low-dissipation HLLC-LM fluxes + SSP-RK3 time integration (fifth order in
+    #          space, third in time; less numerical diffusion, ~2-3x the hydro cost per step). Box in a star only:
+    #          the star-in-a-box model always uses "muscl".
+    hydro_scheme: str = "muscl"
     cfl: float = 0.40
     bottom_boundary: str = "closed"     # "closed" (wall + heating layer, robust) or "open" (inflow at fixed entropy)
     bottom_relax_depth: Optional[float] = None  # [0.4 Mm] closed bottom: depth of the layer relaxed to the adiabat
@@ -143,11 +152,17 @@ class RunConfig:
     frame_workers: int = 2          # background processes drawing the PNG frames (0 = draw in the main process)
     use_gpu: bool = True
     run_name: str = "sun_64"
+    # SPHERA folder (input data: gfall08oct17.dat, exomol_data/, physics_data/)
     work_dir: str = field(default_factory=lambda: os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    # folder of the run folders <out_root>/<run_name>/ (a relative path is taken relative to work_dir)
     out_root: str = field(default_factory=lambda: os.path.join(os.path.dirname(os.path.abspath(__file__)), "runs"))
     cache_dir: str = field(default_factory=lambda: os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache"))
 
     def __post_init__(self) -> None:
+        from sphera.solar_abundances import resolve_solar_mixture
+        self.solar_abundances = resolve_solar_mixture(self.solar_abundances)   # key, e.g. "agss09"; fails early
+        if not os.path.isabs(self.out_root):
+            self.out_root = os.path.join(self.work_dir, self.out_root)
         if self.n_opacity_bins is not None:
             n = int(self.n_opacity_bins)
             if not 1 <= n <= 24:
@@ -189,6 +204,8 @@ class RunConfig:
                              "point mass is the rest of the stellar mass)")
         if not 0.02 < float(self.core_radius) < 0.6:
             raise ValueError("core_radius is in units of R1 and must be between 0.02 and 0.6")
+        if self.hydro_scheme not in ("muscl", "weno5"):
+            raise ValueError("hydro_scheme must be 'muscl' (MUSCL-Hancock + HLLC) or 'weno5' (WENO5-Z + HLLC-LM + SSP-RK3)")
         if self.rt_geometry not in ("plane-parallel", "spherical"):
             raise ValueError("rt_geometry must be 'plane-parallel' or 'spherical'")
         if self.rt_geometry == "spherical" and int(self.n_phi) % 2:

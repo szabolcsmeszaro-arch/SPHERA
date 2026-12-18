@@ -80,6 +80,13 @@ from .abundances import (
     build_abundances,
 )
 from .atlas9_io import parse_and_validate_atlas9, write_atlas9_model
+from .solar_abundances import (
+    DEFAULT_SOLAR_MIXTURE,
+    SOLAR_MIXTURES,
+    describe_solar_mixtures,
+    resolve_solar_mixture,
+    solar_log_eps,
+)
 from .constants import PLANE_PARALLEL_LOGG_MIN
 from .convection_hse import ALPHA_MLT, magic2015_alpha_mlt, resolve_alpha_mlt, resolve_geometry
 from .marcs_io import parse_and_validate_marcs, write_marcs_model
@@ -101,6 +108,11 @@ __all__ = [
     "SOLAR_O16_O18",
     "SOLAR_TI_ISOTOPES",
     "build_abundances",
+    "DEFAULT_SOLAR_MIXTURE",
+    "SOLAR_MIXTURES",
+    "describe_solar_mixtures",
+    "resolve_solar_mixture",
+    "solar_log_eps",
     "magic2015_alpha_mlt",
     "resolve_alpha_mlt",
     "resolve_geometry",

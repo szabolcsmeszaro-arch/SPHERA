@@ -14,8 +14,10 @@ margin lets the 3D model cover the whole depth range of the MARCS/ATLAS9 files o
 With TOP_LOG_TAU = -8 the Sun gets z_top ~ 1.15 Mm (before 2026-12: 3.7 H_p = 0.55 Mm, log tau ~ -4). So that the
 photosphere keeps its cell size, the grid's stretching above the surface (dz_ratio_top) is by default chosen so
 that the layers above z = 0 take as many cells as with the old 0.55 Mm top: only the thin upper layers get
-coarser. For the Sun f_L = f_t = 1 exactly, i.e. the solar set-up is
-reproduced bit for bit. Values set explicitly in RunConfig are used as given (in cm and s, not scaled).
+coarser. If the grid has too few vertical cells for that (top cells higher than MAX_DZ_TOP_HP = 0.75 H_p, e.g.
+nz < 48 for the Sun), the automatic top is lowered until they are not, with a warning. For the Sun f_L and f_t are
+1 to within the accuracy of the 1D reference model. Values set explicitly in RunConfig are used as given (in cm
+and s, not scaled).
 
 Strongly curved stars (very low log g): when H_p is not small compared with the radius R1 the box-in-a-star
 approximation breaks down. The box is then limited to a width of 0.5 R1 and a depth/height of 0.25 R1 each, with
@@ -49,6 +51,7 @@ SOLAR_INTERNAL_LENGTHS = {
 TOP_LOG_TAU = -8.0             # automatic top of the box: log10 tau_Ross of the (isothermally extended) 1D model
 SOLAR_Z_TOP_GRID = 0.55 * MM   # the solar grid the automatic dz_ratio_top keeps the surface cells of ...
 SOLAR_DZ_RATIO_TOP = 2.5       # ... (top 0.55 Mm, dz_ratio_top 2.5)
+MAX_DZ_TOP_HP = 0.75           # automatic top: cells at the top at most this many (surface) H_p high, else lower it
 
 
 def z_at_log_tau(ref, g: float, log_tau: float) -> float:
@@ -71,6 +74,18 @@ SOLAR_TIMES = {
 MAX_WIDTH_R1 = 0.5      # box width  <= 0.5 R1
 MAX_DEPTH_R1 = 0.25     # box depth  <= 0.25 R1 below R1
 MAX_HEIGHT_R1 = 0.25    # box height <= 0.25 R1 above R1
+
+
+def log_tau_at_z(ref, g: float, z: float) -> float:
+    """Inverse of z_at_log_tau: log10 tau_Ross of the (isothermally extended) 1D reference model at height z."""
+    o = np.argsort(ref.z)
+    zz = np.asarray(ref.z, dtype=np.float64)[o]
+    lt = np.asarray(ref.log_tau_ross, dtype=np.float64)[o]
+    if z <= zz[-1]:
+        return float(np.interp(z, zz, lt))
+    k = int(np.argmax(ref.z))
+    H = float(ref.P_gas[k] / ref.rho[k]) / g
+    return float(lt[-1]) - (z - float(zz[-1])) / (H * math.log(10.0))
 
 
 def surface_scales(ref) -> Tuple[float, float, float]:
@@ -101,6 +116,48 @@ def _auto_dz_ratio_top(z_top: float, z_top_ref: float, width: float) -> float:
         else:
             hi = mid
     return 0.5 * (lo + hi)
+
+
+def _top_cell(cfg, upd) -> float:
+    from .config import make_z_grid
+    c = dataclasses.replace(cfg, **upd)
+    return float(make_z_grid(c, upd["z_top"])[1][-1])
+
+
+def _limit_top_by_resolution(cfg, upd, Hp, fL, ref, g, warnings) -> None:
+    """Automatic top and grid: if the top cells would be higher than MAX_DZ_TOP_HP surface scale heights (too few
+    vertical cells for the high log tau = TOP_LOG_TAU top, e.g. nz = 32 for the Sun), lower the top until they are
+    not (at most down to the old 3.7 H_p top), with a warning. Such coarse top cells (~1 H_p) let the upper
+    atmosphere collapse in the first minutes (tested: a 32^3 Sun left the tables after 140 s)."""
+    lim = MAX_DZ_TOP_HP * Hp
+    if _top_cell(cfg, upd) <= lim:
+        return
+    z_hi, lt_hi = upd["z_top"], log_tau_at_z(ref, g, upd["z_top"])
+    lo, hi = SOLAR_Z_TOP_GRID * fL, upd["z_top"]
+
+    w_top = SOLAR_LENGTHS["dz_width_top"] * fL if cfg.dz_width_top is None else float(cfg.dz_width_top)
+
+    def set_top(zt):
+        upd["z_top"] = zt
+        upd["dz_width_top"] = min(w_top, 0.5 * zt)
+        upd["dz_ratio_top"] = _auto_dz_ratio_top(zt, SOLAR_Z_TOP_GRID * fL, upd["dz_width_top"])
+
+    set_top(lo)
+    if _top_cell(cfg, upd) <= lim:
+        for _ in range(40):
+            mid = 0.5 * (lo + hi)
+            set_top(mid)
+            if _top_cell(cfg, upd) <= lim:
+                lo = mid
+            else:
+                hi = mid
+        set_top(lo)
+    warnings.append(
+        f"WARNING: nz = {cfg.nz} is too coarse for the automatic box top at log tau_Ross = {lt_hi:.1f} "
+        f"(z = {z_hi / Hp:.1f} H_p: its top cells would be more than {MAX_DZ_TOP_HP:g} H_p high, and the upper "
+        f"atmosphere collapses). The top was lowered to z = {upd['z_top'] / Hp:.1f} H_p (log tau_Ross ~ "
+        f"{log_tau_at_z(ref, g, upd['z_top']):.1f} of the 1D model), so the 3D model reaches less high and the 1D "
+        f"files of its average take the upper layers from the 1D model. nz >= 48 keeps the full top.")
 
 
 def resolve_setup(cfg, ref):
@@ -159,6 +216,8 @@ def resolve_setup(cfg, ref):
     upd["dz_width_top"] = min(upd["dz_width_top"], 0.5 * upd["z_top"]) if upd["z_top"] > 0 else upd["dz_width_top"]
     if getattr(cfg, "dz_ratio_top", None) is None:
         upd["dz_ratio_top"] = _auto_dz_ratio_top(upd["z_top"], SOLAR_Z_TOP_GRID * fL, upd["dz_width_top"])
+        if cfg.z_top is None:
+            _limit_top_by_resolution(cfg, upd, Hp, fL, ref, g, warnings)
     internal["seed_z_full"] = max(internal["seed_z_full"], -0.5 * depth)
     if capped:
         warnings.append(

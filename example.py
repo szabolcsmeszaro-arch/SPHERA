@@ -38,6 +38,14 @@ def main() -> None:
     c_m = 0.0                      # Carbon abundance offset [C/M] [dex]
     o_m = None                     # Optional oxygen [O/M] [dex] (None = follows [alpha/M])
 
+    # Solar reference abundances; [M/H], [alpha/M], [C/M] and [O/M] are applied relative to this table:
+    #   "ag89"   Anders & Grevesse (1989)                    "agss09" Asplund, Grevesse, Sauval & Scott (2009)
+    #   "gs98"   Grevesse & Sauval (1998)                    "l09"    Lodders, Palme & Gail (2009)
+    #   "l03"    Lodders (2003)                              "aag21"  Asplund, Amarsi & Grevesse (2021)
+    #   "ags05"  Asplund, Grevesse & Sauval (2005)           "mb22"   Magg et al. (2022)
+    #   "gas07"  Grevesse, Asplund & Sauval (2007) (MARCS)   "blp25"  Bergemann, Lodders & Palme (2025)
+    solar_abundances = "gas07"     # default: GAS07, the composition of the MARCS 2008 grid
+
     # Fixed run settings
     vmicro = 2.0                   # Microturbulent velocity [km/s]
     alpha_mlt = 1.5                # Mixing-length parameter: float (1.5 = MARCS) or "magic2015" (3D-calibrated) or "magic2015_ds" (3D Stagger-grid entropy-jump (Δs) calibration)
@@ -80,6 +88,7 @@ def main() -> None:
         alpha_mlt=alpha_mlt,
         n_layers=n_layers,
         geometry=geometry,
+        solar_abundances=solar_abundances,
         diagnostics_pdf=make_detailed_plots,
     )
 

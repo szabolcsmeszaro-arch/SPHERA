@@ -1,9 +1,15 @@
-"""Solar reference abundances (Grevesse, Asplund & Sauval 2007) and abundance scaling."""
+"""Solar reference abundances and abundance scaling.
+
+The solar reference is selectable (``solar_mixture``, see ``sphera.solar_abundances``); the default is
+Grevesse, Asplund & Sauval (2007), the composition of the MARCS 2008 grid.
+"""
 
 from dataclasses import dataclass, field
 import math
 from typing import Dict, Optional
 import numpy as np
+
+from .solar_abundances import DEFAULT_SOLAR_MIXTURE, SOLAR_MIXTURES, resolve_solar_mixture, solar_log_eps
 
 # Solar isotopic ratios & Ti isotopic fractions (Grevesse et al. 2007; Asplund et al. 2009; IUPAC)
 SOLAR_C12_C13 = 89.0
@@ -34,21 +40,9 @@ ATOMIC_WEIGHTS = np.array([
     231.03588, 238.02891, 237.0, 244.0, 243.0, 247.0, 247.0, 251.0, 252.0,
 ], dtype=np.float64)
 
-# Solar photospheric/meteoritic abundances (log10(N_Z / N_H) + 12)
-# Grevesse, Asplund, & Sauval (2007), Space Sci. Rev. 130, 105 (used in MARCS 2008)
-SOLAR_LOG_EPS = np.array([
-    -99.0,
-    12.00, 10.93,  1.05,  1.38,  2.70,  8.39,  7.78,  8.66,  4.56,  7.84,  # 1..10
-     6.17,  7.53,  6.37,  7.51,  5.36,  7.14,  5.50,  6.18,  5.08,  6.31,  # 11..20
-     3.17,  4.90,  4.00,  5.64,  5.39,  7.45,  4.92,  6.23,  4.21,  4.60,  # 21..30
-     2.88,  3.58,  2.29,  3.33,  2.56,  3.25,  2.60,  2.92,  2.21,  2.58,  # 31..40
-     1.42,  1.92, -99.0,  1.84,  1.12,  1.66,  0.94,  1.77,  1.60,  2.00,  # 41..50
-     1.00,  2.19,  1.51,  2.24,  1.07,  2.17,  1.13,  1.70,  0.58,  1.45,  # 51..60
-    -99.0,  1.00,  0.52,  1.11,  0.28,  1.14,  0.51,  0.93,  0.00,  1.08,  # 61..70
-     0.06,  0.88, -0.17,  1.11,  0.23,  1.25,  1.38,  1.64,  1.01,  1.13,  # 71..80
-     0.90,  2.00,  0.65, -99.0, -99.0, -99.0, -99.0, -99.0, -99.0,  0.06,  # 81..90
-    -99.0, -0.52, -99.0, -99.0, -99.0, -99.0, -99.0, -99.0, -99.0,        # 91..99
-], dtype=np.float64)
+# Default solar abundances (log10(N_Z / N_H) + 12): Grevesse, Asplund & Sauval (2007), Space Sci. Rev. 130, 105
+# (used in MARCS 2008). Other published tables: sphera.solar_abundances (build_abundances(solar_mixture=...)).
+SOLAR_LOG_EPS = solar_log_eps(DEFAULT_SOLAR_MIXTURE)
 
 
 @dataclass
@@ -74,6 +68,13 @@ class AbundanceTable:
     c12_c13: float = SOLAR_C12_C13
     o16_o18: float = SOLAR_O16_O18
     ti_isotopes: Dict[int, float] = field(default_factory=lambda: dict(SOLAR_TI_ISOTOPES))
+    solar_mixture: str = DEFAULT_SOLAR_MIXTURE          # key of the solar reference table (sphera.solar_abundances)
+    solar_log_eps: np.ndarray = field(default_factory=lambda: SOLAR_LOG_EPS.copy())   # that table, shape (100,)
+
+    @property
+    def solar_label(self) -> str:
+        """Short label of the solar reference table (e.g. ``"GAS07"``)."""
+        return SOLAR_MIXTURES[self.solar_mixture].label
 
 
 def _normalize_ti_isotopes(ti_isotopes: Optional[Dict[int, float]]) -> Dict[int, float]:
@@ -100,12 +101,18 @@ def build_abundances(
     c12_c13: float = SOLAR_C12_C13,
     o16_o18: float = SOLAR_O16_O18,
     ti_isotopes: Optional[Dict[int, float]] = None,
+    solar_mixture: str = DEFAULT_SOLAR_MIXTURE,
 ) -> AbundanceTable:
-    """Construct scaled elemental abundances from solar GAS07 composition.
+    """Construct scaled elemental abundances from a solar reference composition.
+
+    ``solar_mixture`` selects the solar table (default ``"gas07"``, Grevesse, Asplund & Sauval 2007); see
+    ``sphera.solar_abundances.SOLAR_MIXTURES`` for the others (``"ag89"``, ``"gs98"``, ``"l03"``, ``"ags05"``,
+    ``"agss09"``, ``"l09"``, ``"aag21"``, ``"mb22"``, ``"blp25"``). [M/H], [alpha/M], [C/M] and [O/M] are relative
+    to that table.
 
     Oxygen (Z=8) remains in ``ALPHA_ELEMENTS``: when ``o_m`` is ``None``,
     O scales with ``m_h + alpha_m`` (so ``[O/M] = alpha_m`` and ``[O/alpha] = 0``).
-    When ``o_m`` is given, O is set directly to ``SOLAR_LOG_EPS[8] + m_h + o_m``,
+    When ``o_m`` is given, O is set directly to ``solar log eps(O) + m_h + o_m``,
     changing ``[O/M]`` relative to metallicity while other alpha elements keep
     ``alpha_m`` (yielding ``[O/alpha] = o_m - alpha_m``).
     """
@@ -114,7 +121,9 @@ def build_abundances(
             raise ValueError(f"{lbl} must be finite, got {val!r}.")
     if o_m is not None and not math.isfinite(float(o_m)):
         raise ValueError(f"o_m must be finite, got {o_m!r}.")
-    log_eps = SOLAR_LOG_EPS.copy()
+    mixture = resolve_solar_mixture(solar_mixture)
+    solar = solar_log_eps(mixture)
+    log_eps = solar.copy()
     for z in range(3, 100):
         if log_eps[z] <= -90.0:
             continue
@@ -125,7 +134,7 @@ def build_abundances(
             log_eps[z] += c_m
 
     if o_m is not None:
-        log_eps[8] = SOLAR_LOG_EPS[8] + m_h + float(o_m)
+        log_eps[8] = solar[8] + m_h + float(o_m)
 
     eff_o_m = float(alpha_m) if o_m is None else float(o_m)
     o_alpha = eff_o_m - float(alpha_m)
@@ -175,4 +184,6 @@ def build_abundances(
         c12_c13=c13_ratio,
         o16_o18=o18_ratio,
         ti_isotopes=ti_iso_norm,
+        solar_mixture=mixture,
+        solar_log_eps=solar,
     )

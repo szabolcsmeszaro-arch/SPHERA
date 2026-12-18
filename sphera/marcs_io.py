@@ -10,6 +10,7 @@ from scipy.interpolate import PchipInterpolator
 from .constants import K_BOLTZ, PI, SIGMA_SB
 from .continuum import compute_continuum_opacity
 from .convection_hse import NU_MLT, Y_MLT
+from .solar_abundances import DEFAULT_SOLAR_MIXTURE
 from .eos_chemistry import EOSState, EOSSolver
 from .solver import AtmosphereModel
 
@@ -78,6 +79,8 @@ def write_marcs_model(model: AtmosphereModel, output_path: str) -> str:
         (
             f"{model.teff:6.0f}.      Teff [K]   SPHERA 1D {'Plane-parallel' if pp else 'Spherical'} OS {conv_str} "
             f"(flux={model.max_flux_err_pct:.2f}%, div={model.max_div_err_pct:.2f}%); yyyymmdd={yyyymmdd}"
+            + ("" if getattr(ab, "solar_mixture", DEFAULT_SOLAR_MIXTURE) == DEFAULT_SOLAR_MIXTURE
+               else f"; solar abundances {ab.solar_label}")
         ),
         f"  {flux:10.4E} Flux [erg/cm2/s]",
         f"  {g_surf:10.4E} Surface gravity [cm/s2]",
