@@ -23,6 +23,11 @@ def opacity_bin_edges(n: int) -> Tuple[float, ...]:
     return tuple(round(-k * step, 6) + 0.0 for k in range(n - 1))
 
 
+# rt_geometry = "auto": plane-parallel radiative transfer for log g >= this value, spherical below (the same rule
+# as the 1D code's geometry = "auto")
+RT_GEOMETRY_AUTO_LOGG = 4.0
+
+
 @dataclass
 class RunConfig:
     # ---- star (same meaning as in the 1D code)
@@ -108,10 +113,13 @@ class RunConfig:
     # "spherical": rays are straight lines through a spherical shell of radius R1 + z (they become more radial
     # with height, and n_tangent extra rays graze the upper layers): the geometric dilution of the radiation field
     # in extended atmospheres (giants, supergiants). For the Sun both agree; spherical costs ~2-3x more RT time.
-    rt_geometry: str = "plane-parallel"
+    # "auto" (as the 1D code's geometry = "auto"): plane-parallel for log g >= RT_GEOMETRY_AUTO_LOGG (4.0),
+    # spherical below.
+    rt_geometry: str = "auto"
     n_mu: int = 2                   # Gauss-Legendre inclinations per hemisphere (spherical: at the surface, z = 0)
     n_phi: int = 4                  # azimuths per inclination (spherical: must be even)
     n_tangent: int = 8              # spherical only: tangent rays (turning points spread evenly in height through the box)
+    rt_geometry_auto: bool = False  # set by __post_init__: True when rt_geometry = "auto" chose the geometry
 
     # ---- hydrodynamics
     # "muscl": MUSCL-Hancock + HLLC (second order in space and time; the original scheme).
@@ -206,10 +214,15 @@ class RunConfig:
             raise ValueError("core_radius is in units of R1 and must be between 0.02 and 0.6")
         if self.hydro_scheme not in ("muscl", "weno5"):
             raise ValueError("hydro_scheme must be 'muscl' (MUSCL-Hancock + HLLC) or 'weno5' (WENO5-Z + HLLC-LM + SSP-RK3)")
-        if self.rt_geometry not in ("plane-parallel", "spherical"):
-            raise ValueError("rt_geometry must be 'plane-parallel' or 'spherical'")
+        if self.rt_geometry not in ("auto", "plane-parallel", "spherical"):
+            raise ValueError("rt_geometry must be 'auto', 'plane-parallel' or 'spherical'")
+        if self.rt_geometry == "auto":
+            # resolved here, so the rest of the code (and dataclasses.replace copies) see the actual geometry
+            self.rt_geometry = "plane-parallel" if float(self.logg) >= RT_GEOMETRY_AUTO_LOGG else "spherical"
+            self.rt_geometry_auto = True
         if self.rt_geometry == "spherical" and int(self.n_phi) % 2:
-            raise ValueError("rt_geometry 'spherical' needs an even n_phi")
+            raise ValueError(f"rt_geometry 'spherical'{' (automatic for log g < 4.0)' if self.rt_geometry_auto else ''}"
+                             f" needs an even n_phi (n_phi = {self.n_phi})")
         if self.s_bottom is not None and not (1.0e8 < float(self.s_bottom) < 1.0e11):
             raise ValueError("s_bottom is a specific entropy in erg/g/K (e.g. 1.68e9 for the Sun); None = 1D adiabat")
 

@@ -13,7 +13,7 @@ from typing import Optional
 import numpy as np
 
 from .backend import get_backend, sim_time_str, to_numpy, total_time_line
-from .config import MM, RunConfig, make_z_grid
+from .config import MM, RT_GEOMETRY_AUTO_LOGG, RunConfig, make_z_grid
 from .eos_table import build_eos_table
 from .hydro import NG, Hydro3D
 from .initial import _adiabatic_extension, build_initial_stratification, top_extension, velocity_seed
@@ -180,13 +180,18 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
                                         "MUSCL-Hancock + HLLC (hydro_scheme = 'muscl')"))
         rt = RadiativeTransfer3D(xp, cfg.nx, cfg.ny, cfg.nz, dx, dy, z, cfg.n_mu, cfg.n_phi,
                                  geometry=cfg.rt_geometry, R1=R1, n_tangent=cfg.n_tangent)
+        geo_note = ""
+        if cfg.rt_geometry_auto:
+            geo_note = (f" (rt_geometry = 'auto': log g {'>=' if cfg.rt_geometry == 'plane-parallel' else '<'} "
+                        f"{RT_GEOMETRY_AUTO_LOGG:.1f})")
         if cfg.rt_geometry == "spherical":
             rays = rt._sph.rays
-            print(f"[3D] Spherical radiative transfer: {rays['n_core_nodes']} core + {len(rays['tangent_levels'])} "
-                  f"tangent impact parameters x {cfg.n_phi} azimuths = {rt._sph.n_fam} ray families; at the top "
-                  f"core rays reach down to mu = {np.sqrt(max(1 - ((R1 + z[0]) / (R1 + z[-1])) ** 2, 0)):.3f}")
+            print(f"[3D] Spherical radiative transfer{geo_note}: {rays['n_core_nodes']} core + "
+                  f"{len(rays['tangent_levels'])} tangent impact parameters x {cfg.n_phi} azimuths = "
+                  f"{rt._sph.n_fam} ray families; at the top core rays reach down to mu = "
+                  f"{np.sqrt(max(1 - ((R1 + z[0]) / (R1 + z[-1])) ** 2, 0)):.3f}")
         else:
-            print(f"[3D] Plane-parallel radiative transfer: {cfg.n_mu} inclinations x {cfg.n_phi} azimuths")
+            print(f"[3D] Plane-parallel radiative transfer{geo_note}: {cfg.n_mu} inclinations x {cfg.n_phi} azimuths")
         dz_d = xp.asarray(dz)[:, None, None]
 
         hist = {"t": [], "teff": [], "vrms": [], "vz_rms_surf": [], "mass": []}

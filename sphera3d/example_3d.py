@@ -94,7 +94,7 @@ def main() -> None:
     # log tau_Ross = -8 of the 1D model (continued above its top), so the 3D model covers log tau -6.9
     # (the run prints H_p and the resulting box; Arcturus: ~2600 Mm wide). Very extended stars (H_p not small
     # compared with the radius, e.g. logg < ~0.5) get a box limited to 0.5 R wide and 0.25 R deep, with a warning.
-    nx, ny, nz = 32, 32, 32        # Number of cells in x, y, z
+    nx, ny, nz = 128, 128, 128        # Number of cells in x, y, z
     box_width_mm = None            # Horizontal box size Lx = Ly [Mm]  [Sun: 6.0]
     z_bottom_mm = None             # Bottom of the box [Mm] (below the surface)  [Sun: -2.6]
     z_top_mm = None                # Top of the box [Mm]  [Sun: 1.15 = log tau_Ross -8 of the 1D model]. None =
@@ -110,7 +110,8 @@ def main() -> None:
     #                     radial with height, and n_tangent extra rays graze the upper layers. This includes the
     #                     geometric dilution of the radiation field in extended atmospheres (giants, supergiants).
     #                     Costs ~3-4x more radiative-transfer time (a 64^3 step ~2x longer).
-    rt_geometry = "plane-parallel" # "plane-parallel" or "spherical"
+    #   "auto":           plane-parallel for log g >= 4.0, spherical below (as geometry = "auto" in example.py).
+    rt_geometry = "auto"           # "auto", "plane-parallel" or "spherical"
     # Number of rays (box in a star): 2 x n_mu x n_phi directions over the whole sphere (upwards and downwards),
     # e.g. 2 x 2 x 4 = 16; spherical adds n_tangent grazing rays. The radiative transfer cost is ~ proportional.
     # (Star in a box: global_n_rays above.)
@@ -122,7 +123,7 @@ def main() -> None:
     #   "weno5": WENO5-Z reconstruction + low-dissipation HLLC-LM Riemann solver + 3rd-order Runge-Kutta: fifth
     #            order in space, third in time; less numerical diffusion (sharper granules and lanes at the same
     #            grid), ~2-3x the hydro cost per step (the radiative transfer usually dominates anyway).
-    hydro_scheme = "muscl"         # "muscl" or "weno5"
+    hydro_scheme = "weno5"         # "muscl" or "weno5"
     cfl = 0.4                      # Courant number of the explicit time step
     bottom_boundary = "closed"     # "closed" (wall + heating layer, robust) or "open" (experimental, unstable at 64^3)
     perturbation_kms = 1.0         # rms of the random initial vertical-velocity seed [km/s]

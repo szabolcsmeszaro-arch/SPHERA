@@ -9,7 +9,7 @@ python sphera3d/example_3d.py          # the Sun (grid, rays and run length as s
 ```
 
 With the `RunConfig` defaults (`example_3d.py` may set other values) this is the Sun on 64^3 cells, plane-parallel
-radiative transfer with 4 opacity bins, 60 min of stellar time.
+radiative transfer (automatic for log g >= 4.0) with 4 opacity bins, 60 min of stellar time.
 
 Outputs in `sphera3d/runs/<run_name>/`:
 
@@ -93,8 +93,10 @@ g(R1) = 10^logg, so R1 = sqrt(G M / g) (the radius convention of spherical MARCS
 
 which matters for giants (extended atmospheres) and is a ~10^-4 effect for the Sun. The emergent flux at the top
 of the box (radius R1 + z_top) is converted to the flux at R1, F(R1) = F_top (1 + z_top/R1)^2, before Teff is
-computed. The radiative transfer is either plane-parallel within the box (default) or spherical
-(`rt_geometry = "spherical"`, see "Spherical radiative transfer" below).
+computed. The radiative transfer is either plane-parallel within the box or spherical (see "Spherical radiative
+transfer" below). The default `rt_geometry = "auto"` chooses as the 1D code's `geometry = "auto"` does:
+plane-parallel for log g >= 4.0 (dwarfs, the Sun), spherical below (subgiants, giants, supergiants); the run log
+says which one was taken. `"plane-parallel"` or `"spherical"` forces one.
 
 ## Any star: automatic box, grid and run times
 
@@ -151,9 +153,9 @@ supergiants) a box of 40 x 17 H_p would be larger than the star. The box is then
 0.25 R1 deep and high, with a warning in the log and in `summary.json`. Such a model runs, but the convection is
 squeezed into a few scale heights and the result is not reliable - these stars need a global "star-in-a-box"
 model (e.g. CO5BOLD's), which this code is not. Between those limits the box can span a good fraction of the
-radius (Arcturus: 15% wide, 6% deep); gravity then follows g(r), and `rt_geometry = "spherical"` makes the
-radiative transfer follow the curved ray geometry too (a note is printed when the box spans more than 10% of R1
-or 5% in depth).
+radius (Arcturus: 15% wide, 6% deep); gravity then follows g(r), and spherical radiative transfer (automatic for
+log g < 4.0) makes the rays follow the curved geometry too (with plane-parallel rays forced, a note is printed when
+the box spans more than 10% of R1 or 5% in depth).
 
 Tests with everything automatic (64^3, bottom entropy from the 1D model, Teff averaged over the second half; made
 with the earlier box top at 3.7 H_p above the surface - the solar box is now 6 x 3.75 Mm):
@@ -348,7 +350,7 @@ optically thin layers; the steady state (Q = 0) is unchanged.
 Tests: analytic linear source function (Eddington-Barbier relation, Mihalas 1978; flux exact to 3e-5), isothermal atmosphere
 (J - S = -S/2 at the surface), GPU and CPU agree to 1e-16.
 
-## Spherical radiative transfer (`rt_geometry = "spherical"`)
+## Spherical radiative transfer (`rt_geometry = "spherical"`, automatic for log g < 4.0)
 
 Memory: the solver keeps four intensity arrays per ray family, bin and cell. With many families (2 + n_tangent
 impact parameters x n_phi azimuths) and bins they would not fit on the GPU (80 families x 8 bins x 96^3 = 18 GB),
@@ -419,7 +421,7 @@ presumably because the changed upper-layer heating also feeds back on the convec
 although its static effect is -38 K. Its box is 42% of R1 wide, it is not checked that 7.9 yr is long enough for it to settle, and
 its intensity is noisy, so treat that sign as unsettled; longer runs and more resolution are needed before the
 supergiant numbers mean much. For any star with H_p/R1 above about 1e-3 (giants, supergiants), use
-`rt_geometry = "spherical"`; it costs about 4 times as much RT time.
+spherical radiative transfer (the automatic choice below log g = 4.0); it costs about 4 times as much RT time.
 
 ## Star in a box: global model for very extended stars (`model_type`)
 
@@ -603,7 +605,8 @@ re-implementation of any particular production code (Stagger: Nordlund 1982, Ste
   cell size at ~16x the cost per stellar time (8x the cells, half the time step).
 * Default 4 opacity bins and 2 x 4 directions per hemisphere (`n_opacity_bins`, `n_mu`, `n_phi`); scattering as
   absorption.
-* Spherical radiative transfer is optional (default plane-parallel); the hydrodynamics is always Cartesian
+* Spherical radiative transfer is used only below log g = 4.0 (`rt_geometry = "auto"`) or when forced; the
+  hydrodynamics is always Cartesian
   (cell volumes do not grow with r). No magnetic fields, LTE only.
 * Star in a box: see the results above - at 64^3 the AGB test star's envelope inflates beyond the box and the Teff
   depends on the box size, so global results are not yet reliable.
