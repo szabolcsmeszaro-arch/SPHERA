@@ -392,7 +392,8 @@ extern "C" __global__ void opacity_all_layers_kernel(
     const double* __restrict__ cont_w,      // (Nd, N_CONT_CH)
     const int*    __restrict__ cont_act,    // (Nd, N_CONT_CH)
     int           has_atom,
-    const float*  __restrict__ atom_ln_k,   // (nTa, nPa, Nlam_full)
+    const float*  __restrict__ atom_ln_k,   // (n_rows, Nlam_full): atomic cells, one row per (T, P) cell
+    const int*    __restrict__ atom_slot,   // (nTa * nPa,): row of cell (iT, iP) in atom_ln_k
     int nPa,
     int Nmol,
     const unsigned long long* __restrict__ mol_ptr,  // (Nmol,) device address of each (nPm, nTm, Nlam_full) float32 table
@@ -453,10 +454,10 @@ extern "C" __global__ void opacity_all_layers_kernel(
         int iP1 = ai_row[3];
         double wT = pl[22];
         double wP = pl[23];
-        size_t s00 = ((size_t)iT0 * nPa + iP0) * Nlam_full + l_full;
-        size_t s10 = ((size_t)iT1 * nPa + iP0) * Nlam_full + l_full;
-        size_t s01 = ((size_t)iT0 * nPa + iP1) * Nlam_full + l_full;
-        size_t s11 = ((size_t)iT1 * nPa + iP1) * Nlam_full + l_full;
+        size_t s00 = ((size_t)atom_slot[iT0 * nPa + iP0]) * Nlam_full + l_full;
+        size_t s10 = ((size_t)atom_slot[iT1 * nPa + iP0]) * Nlam_full + l_full;
+        size_t s01 = ((size_t)atom_slot[iT0 * nPa + iP1]) * Nlam_full + l_full;
+        size_t s11 = ((size_t)atom_slot[iT1 * nPa + iP1]) * Nlam_full + l_full;
         double lnk = (1.0 - wT) * (1.0 - wP) * (double)atom_ln_k[s00]
                    + wT * (1.0 - wP) * (double)atom_ln_k[s10]
                    + (1.0 - wT) * wP * (double)atom_ln_k[s01]
@@ -515,6 +516,7 @@ extern "C" __global__ void rosseland_single_layer_kernel(
     const int*    __restrict__ cont_act,
     int           has_atom,
     const float*  __restrict__ atom_ln_k,
+    const int*    __restrict__ atom_slot,
     int nPa,
     int Nmol,
     const unsigned long long* __restrict__ mol_ptr,
@@ -566,10 +568,10 @@ extern "C" __global__ void rosseland_single_layer_kernel(
         if (has_atom) {
             int iT0 = atom_idx[0], iT1 = atom_idx[1], iP0 = atom_idx[2], iP1 = atom_idx[3];
             double wT = p_layer[22], wP = p_layer[23];
-            size_t s00 = ((size_t)iT0 * nPa + iP0) * Nlam_full + l_full;
-            size_t s10 = ((size_t)iT1 * nPa + iP0) * Nlam_full + l_full;
-            size_t s01 = ((size_t)iT0 * nPa + iP1) * Nlam_full + l_full;
-            size_t s11 = ((size_t)iT1 * nPa + iP1) * Nlam_full + l_full;
+            size_t s00 = ((size_t)atom_slot[iT0 * nPa + iP0]) * Nlam_full + l_full;
+            size_t s10 = ((size_t)atom_slot[iT1 * nPa + iP0]) * Nlam_full + l_full;
+            size_t s01 = ((size_t)atom_slot[iT0 * nPa + iP1]) * Nlam_full + l_full;
+            size_t s11 = ((size_t)atom_slot[iT1 * nPa + iP1]) * Nlam_full + l_full;
             double lnk = (1.0 - wT) * (1.0 - wP) * (double)atom_ln_k[s00]
                        + wT * (1.0 - wP) * (double)atom_ln_k[s10]
                        + (1.0 - wT) * wP * (double)atom_ln_k[s01]
@@ -1507,15 +1509,28 @@ class GPUOpacityEngine:
         self._subgrid_cache: Dict[int, Tuple[object, object]] = {}
 
         self._empty_f32 = cp.zeros(1, dtype=cp.float32)
+        self._empty_i32 = cp.zeros(1, dtype=cp.int32)
         lazy_atom = atomic_table is not None and atomic_table.is_lazy
+        self._atom_lazy = lazy_atom
         if atomic_table is not None:
-            if lazy_atom:  # on-demand table: NaN-fill in VRAM, upload computed cells only (no full host->device copy)
-                self.atom_ln_k_gpu = cp.full(atomic_table.ln_kappa_grid.shape, cp.nan, dtype=cp.float32)
+            n_ta, n_pa, _ = atomic_table.ln_kappa_grid.shape
+            self.atom_nPa = n_pa
+            if lazy_atom:
+                # On-demand table: only the computed cells are stored in VRAM, one row each in fill order, and
+                # atom_slot maps cell (iT, iP) -> row. Row 0 is all-NaN and every cell not computed yet points to it
+                # (as the former NaN-filled full table did). A model uses a few hundred of the 3876 cells, so this
+                # needs ~0.1-0.2 GB instead of ~2.3 GB (full + stride-4 tables at R = 20,000).
+                self._atom_slot_host = np.zeros(n_ta * n_pa, dtype=np.int32)
+                self._atom_rows_used = 1
+                cap = 1 + len(atomic_table._filled) + 128
+                self.atom_ln_k_gpu = cp.full((cap, self.Nlam_full), cp.nan, dtype=cp.float32)
             else:
+                self._atom_slot_host = np.arange(n_ta * n_pa, dtype=np.int32)  # full table: row = iT * nP + iP
                 self.atom_ln_k_gpu = _to_gpu_f32(atomic_table.ln_kappa_grid)
-            self.atom_nPa = len(atomic_table.logP_grid)
+            self.atom_slot_gpu = cp.asarray(self._atom_slot_host)
         else:
             self.atom_ln_k_gpu = None
+            self.atom_slot_gpu = None
             self.atom_nPa = 0
 
         # Molecular ln_xsec tables: one VRAM array per molecule (reused if already staged at load time)
@@ -1537,8 +1552,7 @@ class GPUOpacityEngine:
         )
         if atomic_table is not None and self._has_s4:
             if lazy_atom:
-                n_t, n_p, _ = atomic_table.ln_kappa_grid.shape
-                self.atom_ln_k_s4_gpu = cp.full((n_t, n_p, self.Nlam_s4), cp.nan, dtype=cp.float32)
+                self.atom_ln_k_s4_gpu = cp.full((self.atom_ln_k_gpu.shape[0], self.Nlam_s4), cp.nan, dtype=cp.float32)
             else:
                 self.atom_ln_k_s4_gpu = _to_gpu_f32(atomic_table.ln_kappa_grid[:, :, ::4])
         else:
@@ -1645,19 +1659,39 @@ class GPUOpacityEngine:
         return eff_stride, nlam_t, wl_t, cont_t, atom_t, mol_p
 
     def _on_atomic_cells_filled(self, keys: List[int]) -> None:
-        """Upload newly computed atomic-table cells into the VRAM full and stride-4 tables."""
+        """Upload newly computed atomic-table cells into the compact VRAM full and stride-4 tables."""
         cp = _cp
         grid = self._atomic_table.ln_kappa_grid  # type: ignore[union-attr]
         nP = grid.shape[1]
         k_arr = np.asarray(sorted(int(k) for k in keys), dtype=np.int64)
-        if k_arr.size == 0 or self.atom_ln_k_gpu is None:
+        if k_arr.size == 0 or self.atom_ln_k_gpu is None or not self._atom_lazy:
             return
+        slots = self._atom_slot_host[k_arr]
+        new = slots == 0
+        n_new = int(np.count_nonzero(new))
+        if n_new:
+            first = self._atom_rows_used
+            need = first + n_new
+            cap = self.atom_ln_k_gpu.shape[0]
+            if need > cap:  # grow by 1.5x (old rows copied; unused rows stay NaN)
+                new_cap = max(need, int(cap * 1.5) + 64)
+                grown = cp.full((new_cap, self.Nlam_full), cp.nan, dtype=cp.float32)
+                grown[:first] = self.atom_ln_k_gpu[:first]
+                self.atom_ln_k_gpu = grown
+                if self.atom_ln_k_s4_gpu is not None:
+                    grown4 = cp.full((new_cap, self.Nlam_s4), cp.nan, dtype=cp.float32)
+                    grown4[:first] = self.atom_ln_k_s4_gpu[:first]
+                    self.atom_ln_k_s4_gpu = grown4
+            slots[new] = np.arange(first, need, dtype=np.int32)
+            self._atom_slot_host[k_arr[new]] = slots[new]
+            self._atom_rows_used = need
+            self.atom_slot_gpu = cp.asarray(self._atom_slot_host)
         iT_h, iP_h = k_arr // nP, k_arr % nP
         rows = np.ascontiguousarray(grid[iT_h, iP_h], dtype=np.float32)
-        iT_g, iP_g = cp.asarray(iT_h), cp.asarray(iP_h)
-        self.atom_ln_k_gpu[iT_g, iP_g] = cp.asarray(rows)
+        rows_g = cp.asarray(slots.astype(np.int64))
+        self.atom_ln_k_gpu[rows_g] = cp.asarray(rows)
         if self.atom_ln_k_s4_gpu is not None:
-            self.atom_ln_k_s4_gpu[iT_g, iP_g] = cp.asarray(np.ascontiguousarray(rows[:, ::4]))
+            self.atom_ln_k_s4_gpu[rows_g] = cp.asarray(np.ascontiguousarray(rows[:, ::4]))
 
     def prepare_hse_cache(self, T_arr: np.ndarray, stride: int = 4) -> None:
         """Batch-compute dBdT rows in VRAM once for all unique T in an HSE sweep."""
@@ -1718,6 +1752,7 @@ class GPUOpacityEngine:
                 cont_act_g,
                 np.int32(has_atom),
                 atom_ptr,
+                self.atom_slot_gpu if has_atom else self._empty_i32,
                 np.int32(self.atom_nPa),
                 np.int32(self.Nmol),
                 mol_p,
@@ -1780,6 +1815,7 @@ class GPUOpacityEngine:
                 self._d_ca1,
                 np.int32(has_atom),
                 atom_ptr,
+                self.atom_slot_gpu if has_atom else self._empty_i32,
                 np.int32(self.atom_nPa),
                 np.int32(self.Nmol),
                 mol_p,

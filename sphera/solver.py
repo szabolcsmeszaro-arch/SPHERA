@@ -104,6 +104,56 @@ class AtmosphereModel:
     n_scat_unconv: int = 0
     plane_parallel: bool = False
 
+# Spherical HSE inside the iteration loop: when the first downward pass already places tau_Ross = 1 within
+# HSE_SHIFT_R0_TOL * R1 of R1, shift the radii instead of re-integrating (each extra pass costs ~300 Rosseland-mean
+# evaluations). r_0 is carried over between iterations, so the mismatch vanishes as the model converges; the final
+# structure (when recomputed after the iterations) still uses the strict 1e-6 outer iteration. 0 disables the shift.
+HSE_SHIFT_R0_TOL = 1.0e-3
+def _shared_molecular_flat(tables: List[MolecularOpacityTable], with_s4: bool):
+    """Pack the molecular ``ln_xsec`` tables into one contiguous float32 array for the CPU kernels, without a copy.
+
+    Each table's ``ln_xsec`` is copied into its slot and then rebound to a view of that slot, so its original array
+    is freed straight away: the tables are held in RAM once instead of twice. The packing is remembered on the
+    tables, so a later engine built from the same tables in the same order (grids with ``reuse_tables=True``)
+    reuses it without copying anything. The stride-4 working copy (contiguous ``ln_xsec[:, :, ::4]``, a quarter
+    of the size) is built once and reused the same way. Values are bit-identical to separate copies.
+    Returns ``(flat, offsets, flat_s4, offsets_s4)``.
+    """
+    order = tuple(id(mt) for mt in tables)
+    info = getattr(tables[0], "_cpu_flat", None)
+    if (
+        info is not None
+        and info["order"] == order
+        and all(getattr(mt, "_cpu_flat", None) is info for mt in tables)
+        and all(mt.ln_xsec is not None and mt.ln_xsec.base is info["flat"] for mt in tables)
+        and (info["flat_s4"] is not None or not with_s4)
+    ):
+        return info["flat"], info["off"], (info["flat_s4"] if with_s4 else info["flat"]), (info["off_s4"] if with_s4 else info["off"])
+
+    sizes = [int(mt.ln_xsec.size) for mt in tables]
+    off = np.zeros(len(tables), dtype=np.int64)
+    off[1:] = np.cumsum(sizes)[:-1]
+    flat = np.empty(int(sum(sizes)), dtype=np.float32)
+    for mt, o, n in zip(tables, off, sizes):
+        arr = mt.ln_xsec
+        flat[o : o + n] = np.asarray(arr, dtype=np.float32).ravel()
+        mt.ln_xsec = flat[o : o + n].reshape(arr.shape)  # original array is released here
+        del arr
+    flat_s4 = None
+    off_s4 = off
+    if with_s4:
+        sizes_s4 = [int(mt.ln_xsec[:, :, ::4].size) for mt in tables]
+        off_s4 = np.zeros(len(tables), dtype=np.int64)
+        off_s4[1:] = np.cumsum(sizes_s4)[:-1]
+        flat_s4 = np.empty(int(sum(sizes_s4)), dtype=np.float32)
+        for mt, o, n in zip(tables, off_s4, sizes_s4):
+            flat_s4[o : o + n] = mt.ln_xsec[:, :, ::4].ravel()
+    info = {"order": order, "flat": flat, "off": off, "flat_s4": flat_s4, "off_s4": off_s4}
+    for mt in tables:
+        mt._cpu_flat = info
+    return flat, off, (flat_s4 if with_s4 else flat), (off_s4 if with_s4 else off)
+
+
 class OpacityEngine:
     """Combines continuum, atomic gfall Voigt, and ExoMol molecular OS opacities."""
 
@@ -157,34 +207,11 @@ class OpacityEngine:
                 self._on_atomic_cells_filled(sorted(atomic_table._filled))
 
         if self._Nmol > 0:
-            chunks = []
-            chunks_s4 = []
-            offsets = []
-            offsets_s4 = []
-            nTs = []
-            cur = 0
-            cur_s4 = 0
-            for mn in self._mol_names:
-                mt = mol_tables[mn]
-                arr = np.ascontiguousarray(mt.ln_xsec, dtype=np.float32)
-                offsets.append(cur)
-                nTs.append(len(mt.T_grid))
-                cur += arr.size
-                chunks.append(arr.ravel())
-                if self._has_s4:
-                    arr_s4 = np.ascontiguousarray(arr[:, :, ::4], dtype=np.float32)
-                    offsets_s4.append(cur_s4)
-                    cur_s4 += arr_s4.size
-                    chunks_s4.append(arr_s4.ravel())
-            self._mol_flat = np.ascontiguousarray(np.concatenate(chunks), dtype=np.float32)
-            self._mol_off = np.array(offsets, dtype=np.int64)
-            self._mol_nT = np.array(nTs, dtype=np.int32)
-            if self._has_s4:
-                self._mol_flat_s4 = np.ascontiguousarray(np.concatenate(chunks_s4), dtype=np.float32)
-                self._mol_off_s4 = np.array(offsets_s4, dtype=np.int64)
-            else:
-                self._mol_flat_s4 = self._mol_flat
-                self._mol_off_s4 = self._mol_off
+            tables = [mol_tables[mn] for mn in self._mol_names]
+            self._mol_nT = np.array([len(mt.T_grid) for mt in tables], dtype=np.int32)
+            (self._mol_flat, self._mol_off, self._mol_flat_s4, self._mol_off_s4) = _shared_molecular_flat(
+                tables, self._has_s4
+            )
         else:
             self._mol_flat = np.zeros(1, dtype=np.float32)
             self._mol_off = np.zeros(1, dtype=np.int64)
@@ -475,7 +502,7 @@ def _build_starting_model(
         res_hse = integrate_spherical_hse(
             T_start, tau_ross, logg, g_rad_zero, _ross_pass, P_start,
             mass_msun=mass_msun, with_thermo=True, r_guess=r_start, eos_solver=opacity_engine.eos,
-            plane_parallel=plane_parallel,
+            plane_parallel=plane_parallel, shift_r0_tol=HSE_SHIFT_R0_TOL,
         )
         T_start = res_hse.T.copy()
         P_start = res_hse.P_gas.copy()
@@ -978,6 +1005,7 @@ def solve_model_atmosphere(
                 r_guess=r,
                 eos_solver=eos,
                 plane_parallel=pp,
+                shift_r0_tol=HSE_SHIFT_R0_TOL,
             )
             P_gas = hse.P_gas
             r = hse.r

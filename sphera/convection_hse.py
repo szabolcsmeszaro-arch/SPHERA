@@ -376,12 +376,20 @@ def integrate_spherical_hse(
     r_guess: Optional[np.ndarray] = None,
     eos_solver: Optional[EOSSolver] = None,
     plane_parallel: bool = False,
+    n_corr: int = 3,
+    corr_tol: float = 0.0,
+    shift_r0_tol: float = 0.0,
 ) -> HSEStructure:
     """Integrate 1D HSE + radius ODEs so r(tau_Ross = 1.0) == R1.
 
     chi_ross_fn(layer_idx, T_k, P_k) -> (EOSState, chi_ross [cm^2/g])
     plane_parallel: constant gravity g = 10^logg; r is then a height coordinate (r = R1 + z) and a single
     downward pass plus a shift fixes r(tau_Ross = 1) = R1 (no outer r_0 iteration needed).
+    n_corr: maximum number of corrector steps per layer; corr_tol > 0 stops the corrector early once the relative
+    change of P and r falls below it (0 = always n_corr steps).
+    shift_r0_tol > 0 (spherical): if the first downward pass misses r(tau_Ross = 1) = R1 by less than
+    shift_r0_tol * R1, shift r instead of re-integrating (g(r) is then consistent to that level; the solver carries
+    r_0 over between iterations, so the mismatch vanishes as the model converges). 0 = always iterate to 1e-6.
     """
     Nd = len(T)
     mass_g = mass_msun * M_SUN
@@ -450,14 +458,17 @@ def integrate_spherical_hse(
 
             pk_cur = pk_pred
             rk_cur = rk_pred
-            for _corr in range(3):
+            for _corr in range(n_corr):
                 stk, chik = chi_ross_fn(k, float(T[k]), pk_cur)
                 gk = _g_of_r(rk_cur)
                 gek = max(gk - g_rad[k], 0.05 * gk)
                 rhs_p_cur = tau_ross[k] * gek / max(chik, 1.0e-12)
                 rhs_r_cur = tau_ross[k] / max(stk.rho * chik, 1.0e-30)
+                pk_old, rk_old = pk_cur, rk_cur
                 pk_cur = max(P_gas[k - 1] + dl * _log_mean_pos(rhs_p_prev, rhs_p_cur), P_gas[k - 1] * (1.0 + 0.005 * dl_scale))
                 rk_cur = max(r[k - 1] - dl * _log_mean_pos(rhs_r_prev, rhs_r_cur), r_floor)
+                if corr_tol > 0.0 and abs(pk_cur - pk_old) <= corr_tol * pk_cur and abs(rk_cur - rk_old) <= corr_tol * abs(r[k - 1] - rk_cur + 1.0e-30) + 1.0e-12 * R1:
+                    break
 
             P_gas[k] = pk_cur
             r[k] = rk_cur
@@ -467,7 +478,7 @@ def integrate_spherical_hse(
         r_ref = float(r[tau_ref_idx]) if tau_ref_idx is not None else float(np.interp(0.0, log10_tau, r))
         err_r = R1 - r_ref
         last_rel_err_r = abs(err_r) / max(R1, 1.0)
-        if pp or last_rel_err_r < 1.0e-6:
+        if pp or last_rel_err_r < 1.0e-6 or (_outer == 0 and last_rel_err_r < shift_r0_tol):
             # Plane-parallel: the structure does not depend on r_0, so one shift places tau_Ross = 1 at R1
             r += err_r
             r0_converged = True

@@ -44,8 +44,10 @@ verify_atmosphere.py
 example_t4000_g+1.00_m+0.00_am+0.00_cm+0.00_vm2.00.log
 .licenses/literature_search_arxiv_LICENSE.txt
 
-# 3D code (sphera3d/): not published for now
-sphera3d/
+# 3D code (sphera3d/): only the Python files and README.md are published (runs, caches and outputs stay local)
+sphera3d/*
+!sphera3d/*.py
+!sphera3d/README.md
 
 # Run logs and scratch work: not published for now
 *.log

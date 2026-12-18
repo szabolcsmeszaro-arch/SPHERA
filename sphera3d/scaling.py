@@ -1,0 +1,269 @@
+"""Automatic box size, grid, layer depths, run times and table ranges for any Teff, log g and mass.
+
+All solar set-up values of the code (box 6 x 6 Mm, from -2.6 to +0.55 Mm, ...) are scaled with the star's
+surface pressure scale height H_p = P / (rho g) at tau_Ross = 1 of the 1D reference model (lengths) and with
+t_u = H_p / sqrt(P / rho) = sqrt(P / rho) / g (times). Relative to the Sun:
+
+    f_L = H_p / H_p,sun          f_t = t_u / t_u,sun
+
+so the box always spans the same number of scale heights (40 H_p wide, 17.3 H_p deep) and a run covers the same
+number of dynamical times. The top of the box is automatically where the 1D reference model, continued above its
+top (log tau_Ross = -6.9) as an isothermal atmosphere, reaches log tau_Ross = TOP_LOG_TAU = -8: the 3D upper
+photosphere is hotter and denser than the 1D model at the same height (its tau is ~1-2 dex larger there), and this
+margin lets the 3D model cover the whole depth range of the MARCS/ATLAS9 files of its average (to log tau -6.9).
+With TOP_LOG_TAU = -8 the Sun gets z_top ~ 1.15 Mm (before 2026-12: 3.7 H_p = 0.55 Mm, log tau ~ -4). So that the
+photosphere keeps its cell size, the grid's stretching above the surface (dz_ratio_top) is by default chosen so
+that the layers above z = 0 take as many cells as with the old 0.55 Mm top: only the thin upper layers get
+coarser. For the Sun f_L = f_t = 1 exactly, i.e. the solar set-up is
+reproduced bit for bit. Values set explicitly in RunConfig are used as given (in cm and s, not scaled).
+
+Strongly curved stars (very low log g): when H_p is not small compared with the radius R1 the box-in-a-star
+approximation breaks down. The box is then limited to a width of 0.5 R1 and a depth/height of 0.25 R1 each, with
+a warning: such a model runs, but the convection is squeezed into a few scale heights and the results are not
+reliable (a global "star-in-a-box" model would be needed).
+"""
+
+import dataclasses
+import math
+from typing import Dict, Tuple
+
+import numpy as np
+
+MM = 1.0e8
+
+# Solar reference values: H_p and t_u at tau_Ross = 1 of the SPHERA 1D solar model used for the default set-up
+# (Teff 5777 K, log g 4.44, 1 Msun, solar composition, vmicro 1.5 km/s, R = 20000), computed with surface_scales().
+HP_SUN_REF = 15042441.504467744        # [cm]
+TU_SUN_REF = 23.370024391162243       # [s]
+
+# solar set-up values that scale with H_p [cm]
+SOLAR_LENGTHS = {
+    "Lx": 6.0 * MM, "Ly": 6.0 * MM, "z_bottom": -2.6 * MM,
+    "dz_width_deep": 0.5 * MM, "dz_width_top": 0.2 * MM, "bottom_relax_depth": 0.4 * MM,
+}
+SOLAR_INTERNAL_LENGTHS = {
+    "seed_z_full": -0.2e8,         # initial velocity seed: full amplitude below ...
+    "seed_z_zero": 0.1e8,          # ... and zero above
+    "ext_step": 5.0e5,             # step of the adiabatic extension below the 1D model
+}
+TOP_LOG_TAU = -8.0             # automatic top of the box: log10 tau_Ross of the (isothermally extended) 1D model
+SOLAR_Z_TOP_GRID = 0.55 * MM   # the solar grid the automatic dz_ratio_top keeps the surface cells of ...
+SOLAR_DZ_RATIO_TOP = 2.5       # ... (top 0.55 Mm, dz_ratio_top 2.5)
+
+
+def z_at_log_tau(ref, g: float, log_tau: float) -> float:
+    """Height [cm] where the 1D reference model reaches log10 tau_Ross = log_tau; above its top, an isothermal
+    continuation with constant kappa (tau proportional to P, scale height H = (P / rho)_top / g)."""
+    o = np.argsort(ref.log_tau_ross)
+    lt = np.asarray(ref.log_tau_ross, dtype=np.float64)[o]
+    z = np.asarray(ref.z, dtype=np.float64)[o]
+    if log_tau >= lt[0]:
+        return float(np.interp(log_tau, lt, z))
+    k = int(np.argmax(ref.z))
+    H = float(ref.P_gas[k] / ref.rho[k]) / g
+    return float(ref.z[k]) + H * math.log(10.0) * (float(lt[0]) - log_tau)
+# solar set-up values that scale with t_u [s]
+SOLAR_TIMES = {
+    "t_end": 3600.0, "png_every": 30.0, "snapshot_every": 600.0,
+    "radial_damping_time": 300.0, "bottom_relax_time": 60.0,
+}
+
+MAX_WIDTH_R1 = 0.5      # box width  <= 0.5 R1
+MAX_DEPTH_R1 = 0.25     # box depth  <= 0.25 R1 below R1
+MAX_HEIGHT_R1 = 0.25    # box height <= 0.25 R1 above R1
+
+
+def surface_scales(ref) -> Tuple[float, float, float]:
+    """(H_p [cm], t_u [s], g [cm/s^2]) at tau_Ross = 1 (z = 0) of the 1D reference model."""
+    from sphera.constants import G_GRAV, M_SUN
+
+    g = G_GRAV * M_SUN * float(ref.mass_msun) / float(ref.R1) ** 2
+    o = np.argsort(ref.z)
+    p_over_rho = float(np.interp(0.0, np.asarray(ref.z)[o], (np.asarray(ref.P_gas) / np.asarray(ref.rho))[o]))
+    return p_over_rho / g, math.sqrt(p_over_rho) / g, g
+
+
+def _auto_dz_ratio_top(z_top: float, z_top_ref: float, width: float) -> float:
+    """dz_ratio_top that gives the layers 0 < z < z_top the same share of the grid (integral of 1 / f) as the
+    reference grid (top z_top_ref, ratio SOLAR_DZ_RATIO_TOP) - the surface cells then keep their size."""
+    def share(top, r):
+        z = np.linspace(0.0, max(top, 0.0), 4001)
+        f = 1.0 + (r - 1.0) * np.tanh(z / width) ** 2
+        return float(np.trapezoid(1.0 / f, z))
+    target = share(z_top_ref, SOLAR_DZ_RATIO_TOP)
+    if z_top <= z_top_ref:
+        return SOLAR_DZ_RATIO_TOP
+    lo, hi = SOLAR_DZ_RATIO_TOP, 50.0
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if share(z_top, mid) > target:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def resolve_setup(cfg, ref):
+    """Return (cfg_resolved, info): every None length/time of ``cfg`` replaced by its scaled solar value, z_top
+    limited to the 1D model, curvature limits applied. ``info`` holds the scale factors, internal lengths and
+    warnings."""
+    Hp, tu, g = surface_scales(ref)
+    fL = Hp / HP_SUN_REF
+    ft = tu / TU_SUN_REF
+    R1 = float(ref.R1)
+    upd: Dict[str, float] = {}
+    auto = []
+    for k, v in SOLAR_LENGTHS.items():
+        if getattr(cfg, k) is None:
+            upd[k] = v * fL
+            auto.append(k)
+        else:
+            upd[k] = float(getattr(cfg, k))
+    for k, v in SOLAR_TIMES.items():
+        if getattr(cfg, k) is None:
+            # run length and output intervals scale with run_time_factor; relaxation/damping times do not
+            fr = float(getattr(cfg, "run_time_factor", 1.0)) if k in ("t_end", "png_every", "snapshot_every") else 1.0
+            upd[k] = v * ft * fr
+            auto.append(k)
+        else:
+            upd[k] = float(getattr(cfg, k))
+    if getattr(cfg, "n_frames", None) is not None:      # frames evenly spaced from t = 0 to t_end inclusive
+        upd["png_every"] = upd["t_end"] / (int(cfg.n_frames) - 1)
+        if "png_every" in auto:
+            auto.remove("png_every")
+    internal = {k: v * fL for k, v in SOLAR_INTERNAL_LENGTHS.items()}
+    # top of the box: by default log tau_Ross = TOP_LOG_TAU of the (isothermally extended) 1D reference model
+    if cfg.z_top is None:
+        upd["z_top"] = z_at_log_tau(ref, g, TOP_LOG_TAU)
+        auto.append("z_top")
+    else:
+        upd["z_top"] = float(cfg.z_top)
+
+    warnings = []
+    capped = []
+    if upd["Lx"] > MAX_WIDTH_R1 * R1 or upd["Ly"] > MAX_WIDTH_R1 * R1:
+        upd["Lx"] = min(upd["Lx"], MAX_WIDTH_R1 * R1)
+        upd["Ly"] = min(upd["Ly"], MAX_WIDTH_R1 * R1)
+        capped.append(f"width to {MAX_WIDTH_R1:g} R1")
+    if -upd["z_bottom"] > MAX_DEPTH_R1 * R1:
+        upd["z_bottom"] = -MAX_DEPTH_R1 * R1
+        capped.append(f"depth to {MAX_DEPTH_R1:g} R1")
+    if upd["z_top"] > MAX_HEIGHT_R1 * R1:
+        upd["z_top"] = MAX_HEIGHT_R1 * R1
+        if cfg.z_top is not None:          # the automatic top (1D model's top) is simply limited, not a warning
+            capped.append(f"height to {MAX_HEIGHT_R1:g} R1")
+    # the stretched grid and the bottom layer must fit into a (possibly limited) box
+    depth = -upd["z_bottom"]
+    upd["dz_width_deep"] = min(upd["dz_width_deep"], 0.5 * depth)
+    upd["bottom_relax_depth"] = min(upd["bottom_relax_depth"], 0.25 * depth)
+    upd["dz_width_top"] = min(upd["dz_width_top"], 0.5 * upd["z_top"]) if upd["z_top"] > 0 else upd["dz_width_top"]
+    if getattr(cfg, "dz_ratio_top", None) is None:
+        upd["dz_ratio_top"] = _auto_dz_ratio_top(upd["z_top"], SOLAR_Z_TOP_GRID * fL, upd["dz_width_top"])
+    internal["seed_z_full"] = max(internal["seed_z_full"], -0.5 * depth)
+    if capped:
+        warnings.append(
+            f"WARNING: H_p = {Hp / R1:.3f} R1: the star is too extended for a box-in-a-star model. The box was "
+            f"limited ({', '.join(capped)}): it is only {upd['Lx'] / Hp:.1f} H_p wide and {depth / Hp:.1f} H_p deep "
+            "(the Sun: 40 and 17 H_p), so the convection cannot develop as in a real star and the result is not "
+            "reliable. model_type = 'auto' or 'star-in-box' computes a global (star-in-a-box) model instead.")
+    elif ((upd["Lx"] > 0.1 * R1 or depth > 0.05 * R1)
+          and getattr(cfg, "rt_geometry", "plane-parallel") != "spherical"):
+        # only a hint when it can be acted on: with spherical radiative transfer the curvature is already followed
+        warnings.append(
+            f"Note: the box spans {100 * upd['Lx'] / R1:.0f}% of R1 horizontally and {100 * depth / R1:.0f}% in "
+            "depth; gravity varies with r as in a sphere, but the plane-parallel radiative transfer neglects the "
+            "curvature of the rays - consider rt_geometry = 'spherical'.")
+    info = {"Hp_cm": Hp, "t_u_s": tu, "g_cgs": g, "f_L": fL, "f_t": ft, "R1_cm": R1, "auto": auto,
+            "internal": internal, "warnings": warnings, "capped": bool(capped)}
+    return dataclasses.replace(cfg, **upd), info
+
+
+def _snap_range(default, lo_need, hi_need):
+    """Extend a (lo, hi, step) table range to cover [lo_need, hi_need] on the same grid; unchanged if covered."""
+    lo, hi, step = default
+    if lo_need >= lo and hi_need <= hi:
+        return default
+    n_lo = max(0, math.ceil((lo - lo_need) / step - 1e-9))
+    n_hi = max(0, math.ceil((hi_need - hi) / step - 1e-9))
+    return (round(lo - n_lo * step, 10), round(hi + n_hi * step, 10), step)
+
+
+def table_ranges(cfg, T, P, rho):
+    """Opacity and EOS table ranges that cover the T, P, rho of the starting structure with margins for the
+    convective fluctuations and for the radiative cooling of the upper atmosphere in 3D (T: -0.25/+0.15 dex,
+    P: -1/+0.5 dex, rho: -1/+0.5 dex); the configured/default ranges are only ever extended, never shrunk (so the
+    Sun keeps its tables)."""
+    lT_lo, lT_hi = math.log10(float(np.min(T))) - 0.25, math.log10(float(np.max(T))) + 0.15
+    lP_lo, lP_hi = math.log10(float(np.min(P))) - 1.0, math.log10(float(np.max(P))) + 0.5
+    lr_lo, lr_hi = math.log10(float(np.min(rho))) - 1.0, math.log10(float(np.max(rho))) + 0.5
+    opa_T = _snap_range(tuple(cfg.opacity_logT), lT_lo, lT_hi)
+    opa_P = _snap_range(tuple(cfg.opacity_logP), lP_lo, lP_hi)
+    eos_T = _snap_range((3.30, 5.00, 0.01), lT_lo, lT_hi)
+    eos_P = _snap_range((-4.0, 10.5, 0.04), lP_lo, lP_hi)
+    eos_r = _snap_range((-13.0, -1.0, 0.02), lr_lo, lr_hi)
+    return {"opacity_logT": opa_T, "opacity_logP": opa_P,
+            "eos": {"logT_range": eos_T[:2], "dlogT": eos_T[2], "logP_range": eos_P[:2], "dlogP": eos_P[2],
+                    "logrho_range": eos_r[:2], "n_rho": int(round((eos_r[1] - eos_r[0]) / eos_r[2])) + 1,
+                    "n_e": int(round(600 * (eos_T[1] - eos_T[0]) / 1.70)) + 1},
+            "planck_logT": (min(3.0, round(lT_lo - 0.05, 3)), max(5.3, round(lT_hi + 0.05, 3)))}
+
+
+# ---------------------------------------------------------------- star-in-a-box (global) model
+GLOBAL_T_END_TDYN = 40.0        # automatic run time [dynamical times t_dyn = sqrt(R1^3 / G M)]
+GLOBAL_SNAPSHOT_TDYN = 5.0
+GLOBAL_PNG_TDYN = 1.0 / 3.0     # only if n_frames is None
+
+
+def choose_model_type(cfg, info) -> str:
+    """'box-in-star' or 'star-in-box' for cfg.model_type ('auto': star-in-box when the box-in-star set-up had to be
+    limited by the curvature of the star, i.e. the star is too extended for a box at its surface)."""
+    if cfg.model_type != "auto":
+        return cfg.model_type
+    return "star-in-box" if info["capped"] else "box-in-star"
+
+
+def resolve_global(cfg, ref):
+    """(cfg_resolved, info) of a star-in-a-box model: grid nx^3 over a cube of side 2 global_box_half_width R1;
+    None times replaced by multiples of the dynamical time t_dyn = sqrt(R1^3 / G M)."""
+    from sphera.constants import G_GRAV, M_SUN
+
+    if not (cfg.nx == cfg.ny == cfg.nz):
+        raise ValueError(f"the star-in-a-box model needs a cubic grid (nx = ny = nz); got {cfg.nx}x{cfg.ny}x{cfg.nz}")
+    Hp, tu, g = surface_scales(ref)
+    R1 = float(ref.R1)
+    GM = G_GRAV * M_SUN * float(ref.mass_msun)
+    N = int(cfg.nx)
+    half = float(cfg.global_box_half_width) * R1
+    dx = 2.0 * half / N
+    t_dyn = math.sqrt(R1 ** 3 / GM)
+    auto = []
+    upd = {}
+    fr = float(getattr(cfg, "run_time_factor", 1.0))
+    for k, f in (("t_end", GLOBAL_T_END_TDYN), ("snapshot_every", GLOBAL_SNAPSHOT_TDYN)):
+        if getattr(cfg, k) is None:
+            upd[k] = f * t_dyn * fr
+            auto.append(k)
+        else:
+            upd[k] = float(getattr(cfg, k))
+    if getattr(cfg, "n_frames", None) is not None:
+        upd["png_every"] = upd["t_end"] / (int(cfg.n_frames) - 1)
+    elif cfg.png_every is None:
+        upd["png_every"] = GLOBAL_PNG_TDYN * t_dyn * fr
+        auto.append("png_every")
+    else:
+        upd["png_every"] = float(cfg.png_every)
+    warnings = []
+    ignored = [k for k in ("Lx", "Ly", "z_bottom", "z_top") if getattr(cfg, k) is not None]
+    if ignored:
+        warnings.append(f"Note: {', '.join(ignored)} are box-in-star settings and are not used by the star-in-a-box model.")
+    if dx > 1.0 * Hp:
+        warnings.append(
+            f"Note: one cell is {dx / Hp:.2f} H_p (surface pressure scale height): the photosphere is not resolved, as "
+            f"usual in global models; raise nx (now {N}) for a sharper surface (dx = H_p needs nx = {math.ceil(2 * half / Hp)}).")
+    r_top_1d = R1 + float(np.max(ref.z))
+    if r_top_1d > half:
+        warnings.append(f"Note: the 1D atmosphere reaches {r_top_1d / R1:.2f} R1, beyond the box faces at "
+                        f"{half / R1:.2f} R1 (its outer part is cut off; raise global_box_half_width to include it).")
+    info = {"Hp_cm": Hp, "t_u_s": tu, "g_cgs": g, "R1_cm": R1, "GM": GM, "N": N, "half_cm": half, "dx_cm": dx,
+            "t_dyn_s": t_dyn, "auto": auto, "warnings": warnings}
+    return dataclasses.replace(cfg, **upd), info

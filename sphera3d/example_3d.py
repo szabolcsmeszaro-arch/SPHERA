@@ -1,0 +1,199 @@
+"""Example script: compute a 3D LTE radiation-hydrodynamics model (box-in-a-star or star-in-a-box) (default: the Sun, 64^3).
+
+Outputs are written to sphera3d/runs/<run_name>/:
+``png/frame_*.png`` (progress frames), ``<run_name>.mp4`` (video of the frames), ``snapshots/*.npz``
+(restart files), ``run.log`` and ``summary.json`` (final Teff). See sphera3d/README.md for the method.
+"""
+
+import os
+import sys
+
+WORK_DIR = r"c:\work\model_atmospheres"
+if WORK_DIR not in sys.path:
+    sys.path.insert(0, WORK_DIR)
+
+# Set CPU thread/core count BEFORE importing sphera/numba (e.g. 4 or 8; None = all cores)
+cpu_cores = 8
+if cpu_cores is not None:
+    os.environ["NUMBA_NUM_THREADS"] = str(int(cpu_cores))
+    os.environ["OMP_NUM_THREADS"] = str(int(cpu_cores))
+    os.environ["MKL_NUM_THREADS"] = str(int(cpu_cores))
+
+from sphera3d import MM, RunConfig, run_3d  # noqa: E402
+
+
+def main() -> None:
+    """Configure the star, the box and the output, and run one 3D model."""
+    # Stellar parameters (they also set the 1D SPHERA reference model used for the opacity binning and start)
+    teff = 5777                  # Effective temperature [K]
+    logg = 4.436                    # Surface gravity log10(g [cm/s^2]) at tau_Ross = 1
+    m_h = 0.0                     # Overall metallicity [M/H] [dex]
+    alpha_m = 0.0                  # Alpha-element enhancement [alpha/M] [dex]
+    c_m = 0.0                      # Carbon abundance offset [C/M] [dex]
+    o_m = None                     # Optional oxygen [O/M] [dex] (None = follows [alpha/M])
+
+    # Fixed star/opacity settings
+    vmicro = 1.5                   # Microturbulent velocity [km/s] (only for the line opacities of the binning)
+    mass_msun = 1.0                # Stellar mass [Msun] (sets R1 and the radial gravity g(r) = G M / r^2)
+    c12_c13 = 89.0                 # Carbon isotopic ratio 12C/13C (89.0 = solar)
+    o16_o18 = 500.0                # Oxygen isotopic ratio 16O/18O (500.0 = solar)
+    resolving_power = 20000.0      # Opacity-sampling resolution used to build the binned opacities
+    n_opacity_bins = 8             # Number of opacity bins (wavelengths grouped by formation depth; edges evenly
+                                   # spaced in log10 tau_Ross from 0 to -3). More bins = more accurate radiative
+                                   # transfer, cost ~ proportional (4: 0, -1.5, -3; 6: 0, -0.75, ..., -3; 12: ...)
+
+    # Available ExoMol molecules (31 total):
+    #   Default 18: "H2O", "TiO", "VO", "ZrO", "CO", "OH", "CN", "CH", "NH",
+    #               "SiO", "SiH", "MgH", "CaH", "FeH", "C2", "C3", "HCN", "C2H2"
+    #   Additional 13 on demand:
+    #               "CH4", "NH3", "CO2", "H2S", "AlO", "CrH", "TiH", "NaH",
+    #               "SH", "CS", "HF", "HCl", "CaOH"
+    molecules = [
+        "H2O", "TiO", "VO", "ZrO", "CO", "OH", "CN", "CH", "NH",
+        "SiO", "SiH", "MgH", "CaH", "FeH", "C2", "C3", "HCN", "C2H2",
+    ]
+
+    # Model type:
+    #   "box-in-star": a box at the surface of the star (local model; settings under "Box" below).
+    #   "star-in-box": the whole star in a cubic box (global model; settings under "Star in a box" below), for stars
+    #                  too extended for a box at their surface (AGB stars, red supergiants). Teff, the radius and
+    #                  the luminosity are results: the core is kept on its adiabat (s_bottom, or by default
+    #                  the deep adiabat of a mixing-length envelope below the 1D model) and supplies whatever
+    #                  energy the envelope carries away.
+    #   "auto":        star-in-box when the box-in-star box would have to be limited by the curvature of the star
+    #                  (surface pressure scale height H_p > ~0.012 R, e.g. log g < ~0 for cool giants), else box-in-star.
+    model_type = "auto"
+
+    # Star in a box (global model; grid nx^3, so nx = ny = nz; box/vertical-grid settings below are not used)
+    global_box_half_width = 1.5    # Half of the box side [R] (R = tau_Ross = 1 radius of the 1D model; star at the centre)
+    core_radius = 0.2              # Core radius [R]: gravity smoothed, kept on its adiabat and motions damped inside it
+    luminosity_lsun = None         # Luminosity of the starting model's envelope [Lsun] (None = 4 pi R^2 sigma Teff^4)
+    envelope_mass_fraction = 0.5   # Gas mass of the starting envelope / stellar mass (rest = the core's point mass)
+    global_self_gravity = True     # Gas gravitates (monopole) + point mass for the core; False = point mass M only
+    global_n_rays = 26             # Ray directions: 26 (axes, face and space diagonals) or 14 (axes, space diagonals; faster)
+    global_radial_damping = None   # Damping time of the shell-averaged radial velocity [t_dyn] (None = 1; 0 = off: pulsation)
+
+    # Box (z = height above the tau_Ross = 1 radius of the 1D model; the vertical grid is stretched: fine at the
+    # surface, coarser at depth). None = automatic for any Teff/logg/mass: the solar box (in brackets) scaled with
+    # the star's surface pressure scale height H_p, i.e. always 40 H_p wide and 17.3 H_p deep; the top at
+    # log tau_Ross = -8 of the 1D model (continued above its top), so the 3D model covers log tau -6.9
+    # (the run prints H_p and the resulting box; Arcturus: ~2600 Mm wide). Very extended stars (H_p not small
+    # compared with the radius, e.g. logg < ~0.5) get a box limited to 0.5 R wide and 0.25 R deep, with a warning.
+    nx, ny, nz = 128, 128, 128        # Number of cells in x, y, z
+    box_width_mm = None            # Horizontal box size Lx = Ly [Mm]  [Sun: 6.0]
+    z_bottom_mm = None             # Bottom of the box [Mm] (below the surface)  [Sun: -2.6]
+    z_top_mm = None                # Top of the box [Mm]  [Sun: 1.15 = log tau_Ross -8 of the 1D model]. None =
+                                   # automatic; a value is used as given (above the 1D model's top, log tau -6.9,
+                                   # the atmosphere is continued isothermally). Much higher tops (log tau ~ -9) make
+                                   # the thin top cells unstable
+
+    # Numerics
+    # Radiative transfer geometry:
+    #   "plane-parallel": rays are straight lines in the box (the same inclination at every height). Fine for
+    #                     dwarfs and the Sun, and the fastest.
+    #   "spherical":      rays are straight lines through a spherical shell of radius R + z: they become more
+    #                     radial with height, and n_tangent extra rays graze the upper layers. This includes the
+    #                     geometric dilution of the radiation field in extended atmospheres (giants, supergiants).
+    #                     Costs ~3-4x more radiative-transfer time (a 64^3 step ~2x longer).
+    rt_geometry = "spherical" # "plane-parallel" or "spherical"
+    # Number of rays (box in a star): 2 x n_mu x n_phi directions over the whole sphere (upwards and downwards),
+    # e.g. 2 x 2 x 4 = 16; spherical adds n_tangent grazing rays. The radiative transfer cost is ~ proportional.
+    # (Star in a box: global_n_rays above.)
+    n_mu = 2                     # Gauss-Legendre ray inclinations per hemisphere (spherical: at the box bottom)
+    n_phi = 8                      # Ray azimuths per inclination (spherical: must be even)
+    n_tangent = 8                  # Spherical only: grazing (tangent) rays
+    cfl = 0.4                      # Courant number of the explicit time step
+    bottom_boundary = "closed"     # "closed" (wall + heating layer, robust) or "open" (experimental, unstable at 64^3)
+    perturbation_kms = 1.0         # rms of the random initial vertical-velocity seed [km/s]
+    seed = 12345                   # Random seed of the initial perturbation
+
+    # Bottom entropy: the specific entropy [erg/g/K] of the deep adiabat fed in at the bottom of the box.
+    # None = take it from the 1D model (Teff then follows the 1D model). A number = Teff is predicted by the 3D model.
+    # Each run prints the 1D model's value for comparison (Sun: ~1.677e9); +/-1% changes Teff noticeably.
+    # Star in a box: None = a mixing-length envelope carrying the luminosity below the 1D model (recommended);
+    # a number = an adiabatic interior of that entropy instead.
+    s_bottom = None                # e.g. 1.70e9
+
+    # Run control. Times: None = automatic, the solar value (in brackets) scaled with the star's dynamical time
+    # H_p / sqrt(P/rho) (the Sun: 23 s; Arcturus: ~11 000 s), so every star runs for the same number of
+    # convective turnovers (Arcturus: ~3 weeks of stellar time, the same number of steps as the Sun's hour).
+    # Star in a box: 40 global dynamical times sqrt(R^3 / G M) (snapshots every 5). A number is used as given, in s.
+    t_end = None                   # Simulated stellar time [s]  [Sun: 3600]
+    run_time_factor = 2.0          # Multiplies the automatic run length (t_end = None) and snapshot interval:
+                                   # 1.0 = default (Sun 60 min; star in a box 40 dynamical times), 2.0 = twice as long
+    teff_average_fraction = 0.5    # Final Teff = time average over this last fraction of the run
+    snapshot_every = None          # Simulated time between restart snapshots [s]  [Sun: 600]
+    use_gpu = True                 # Set False for CPU-only mode (also falls back to the CPU if no CUDA GPU)
+    run_name = "sun_64"            # Output folder name: sphera3d/runs/<run_name>/
+
+    # PNG frames and video
+    n_frames = 1200                 # Number of PNG frames (= video frames), evenly spaced in time from t = 0 to the
+                                   # end of the run, both included (the video lasts n_frames / video_fps seconds)
+    frame_width = 3840             # Width of the PNG frames and of the video [px] (even number)
+    frame_height = 2160             # Height of the PNG frames and of the video [px] (even number)
+    video_fps = 60                 # Video frames per second
+    video_crf = 18                 # H.264 quality (CRF): 0 = lossless, 18 ~ visually lossless, 23 = default, 51 = worst
+    frame_workers = 2              # Background processes drawing the PNG frames (0 = draw in the main process)
+
+    cfg = RunConfig(
+        teff=teff,
+        logg=logg,
+        m_h=m_h,
+        alpha_m=alpha_m,
+        c_m=c_m,
+        o_m=o_m,
+        vmicro=vmicro,
+        mass_msun=mass_msun,
+        c12_c13=c12_c13,
+        o16_o18=o16_o18,
+        resolving_power=resolving_power,
+        model_type=model_type,
+        global_box_half_width=global_box_half_width,
+        core_radius=core_radius,
+        luminosity_lsun=luminosity_lsun,
+        envelope_mass_fraction=envelope_mass_fraction,
+        global_self_gravity=global_self_gravity,
+        global_n_rays=global_n_rays,
+        global_radial_damping=global_radial_damping,
+        n_opacity_bins=n_opacity_bins,
+        molecules=molecules,
+        nx=nx,
+        ny=ny,
+        nz=nz,
+        Lx=None if box_width_mm is None else box_width_mm * MM,
+        Ly=None if box_width_mm is None else box_width_mm * MM,
+        z_bottom=None if z_bottom_mm is None else z_bottom_mm * MM,
+        z_top=None if z_top_mm is None else z_top_mm * MM,
+        rt_geometry=rt_geometry,
+        n_mu=n_mu,
+        n_phi=n_phi,
+        n_tangent=n_tangent,
+        cfl=cfl,
+        bottom_boundary=bottom_boundary,
+        perturbation_kms=perturbation_kms,
+        seed=seed,
+        s_bottom=s_bottom,
+        t_end=t_end,
+        run_time_factor=run_time_factor,
+        teff_average_fraction=teff_average_fraction,
+        snapshot_every=snapshot_every,
+        use_gpu=use_gpu,
+        run_name=run_name,
+        n_frames=n_frames,
+        frame_width=frame_width,
+        frame_height=frame_height,
+        video_fps=video_fps,
+        video_crf=video_crf,
+        frame_workers=frame_workers,
+    )
+
+    print(f"[SPHERA-3D] Running Teff={teff:.0f} K, logg={logg:+.2f}, [M/H]={m_h:+.2f} on {nx}x{ny}x{nz} cells ...")
+    summary = run_3d(cfg)
+    print(
+        f"[SPHERA-3D] Teff(3D) = {summary['teff_3d_K']:.1f} +/- {summary['teff_3d_std_K']:.1f} K | "
+        f"{summary['frames']} frames, video: {summary['video']}"
+    )
+
+
+if __name__ == "__main__":
+    main()
