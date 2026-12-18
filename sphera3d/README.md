@@ -5,8 +5,11 @@ abundances, continuum, atomic-line and ExoMol molecular opacities and the 1D sol
 does **not** modify any file of the 1D code. Everything 3D-specific (code, caches, runs) lives in this folder.
 
 ```
-python sphera3d/example_3d.py          # Sun, 64^3, 60 min of stellar time
+python sphera3d/example_3d.py          # the Sun (grid, rays and run length as set in the file)
 ```
+
+With the `RunConfig` defaults (`example_3d.py` may set other values) this is the Sun on 64^3 cells, plane-parallel
+radiative transfer with 4 opacity bins, 60 min of stellar time.
 
 Outputs in `sphera3d/runs/<run_name>/`:
 
@@ -14,10 +17,15 @@ Outputs in `sphera3d/runs/<run_name>/`:
 |---|---|
 | `png/frame_NNNNN.png` | `n_frames` progress frames evenly spaced in time, the first at t = 0 and the last at the end of the run (intensity map, T slice + velocities, v_z map, Teff(t), v_rms(t)) |
 | `<run_name>.mp4` | video assembled from all frames (H.264 through the `imageio-ffmpeg` bundled ffmpeg) |
+| `snapshots/snap_XXXXXXXs.npz` | full state every `snapshot_every` s (rho, v, e, T, P, history) - also restart files: `run_3d(cfg, restart_from=...)` |
+| `summary.json` | final Teff (time average over the last `teff_average_fraction` of the run, with its standard deviation), run info |
+| `<run_name>_3d_average.mod` / `.atm` | MARCS and ATLAS9 files of the averaged 3D model (see "1D model atmosphere files" below) |
+| `run.log` | console log |
 
 Re-using a `run_name`: a fresh run deletes the folder's old `png/frame_*.png` and `snapshots/snap_*.npz`
 (other files are left alone) and starts a new `run.log`; `<run_name>.mp4` and `summary.json` are replaced when the
-run finishes. A restart (`restart_from=...`) keeps everything and numbers its frames after the highest existing one.
+run finishes. A restart (`restart_from=...`) keeps everything and numbers its frames after the highest existing one
+(delete the frames drawn after the restart snapshot's time first, or the video repeats them).
 
 Frame and video settings (`RunConfig`, all set in `example_3d.py`): `frame_width` x `frame_height` [px] is the size of
 the PNGs and of the video (even numbers; the panel layout scales with the size), `video_fps` the frame rate and
@@ -26,13 +34,10 @@ the PNGs and of the video (even numbers; the panel layout scales with the size),
 written, evenly spaced from t = 0 to the end of the run (both included); each becomes one video frame, so the video
 lasts n_frames / video_fps s. A restart continues the same schedule. Setting `n_frames = None` falls back to the
 older `png_every` (a frame every so many seconds of stellar time, automatic: 30 s x f_t).
-| `snapshots/snap_XXXXXXXs.npz` | full state every `snapshot_every` s (rho, v, e, T, P, history) - also restart files: `run_3d(cfg, restart_from=...)` |
-| `summary.json` | final Teff (time average over the last `teff_average_fraction` of the run, with its standard deviation), run info |
-| `run.log` | console log |
 
 Performance (GPU): the radiative transfer and the hydro step run as fused CUDA kernels (`gpu_rt.py`,
 `gpu_hydro.py`) that follow the array code expression for expression (agreement to rounding, ~1e-16 per step;
-the 60-min solar run gives the same Teff to 0.1 K). At 64^3 a step takes ~11 ms (RT 4.6 ms, hydro 3.4 ms) instead
+the 60-min solar run gives the same Teff to 0.1 K). At 64^3 (plane-parallel, 4 bins) a step takes ~11 ms (RT 4.6 ms, hydro 3.4 ms) instead
 of ~45 ms with the array code, and the GPU is ~95% busy; the 60-min solar run takes ~2.6 min including 120 frames.
 The PNG frames (~0.2 s each with matplotlib) are drawn in `frame_workers` background processes (default 2), so
 the simulation does not wait for them: a 15-min run with a 1920x1080 frame every 10 s went from 51 s to 37 s, with
@@ -57,13 +62,14 @@ opacity evaluations).
 | `eos_table.py` | tabulated EOS T, P, Gamma_1 as functions of (log rho, log e) from SPHERA's EOS (Saha + molecules) |
 | `opacity_bins.py` | 1D reference model + opacity binning of SPHERA's full opacities (continuum + atoms + molecules) |
 | `rt.py` | long-characteristics LTE radiative transfer in the box, radiative heating rate Q_rad, emergent flux |
-| `hydro.py` | compressible hydrodynamics (MUSCL-Hancock + HLLC), gravity g(r), boundaries |
+| `rt_spherical.py` | spherical radiative transfer (core and tangent rays through a spherical shell; GPU kernels in `gpu_rt.py`) |
+| `hydro.py` | compressible hydrodynamics (MUSCL-Hancock + HLLC), gravity g(r), boundaries, bottom heating layer |
 | `gpu_ops.py` | fused CuPy kernels for the table lookups and plane shears (CPU uses the NumPy code paths) |
 | `gpu_rt.py` | fused CUDA kernels for the whole radiative-transfer solve (4 kernels: ray sweeps, optical depth, heating, flux) |
 | `gpu_hydro.py` | fused CUDA kernels for a hydro step with the closed bottom (5 kernels: primitives, ghost cells, EOS, slopes + predictor, HLLC update) |
 | `initial.py` | starting model: 1D reference atmosphere + adiabatic interior in discrete hydrostatic equilibrium + velocity seed |
 | `viz.py` | PNG frames and the MP4 |
-| `run.py` | main time loop, diagnostics, Teff, snapshots, summary |
+| `run.py` | box in a star: main time loop, diagnostics, Teff, snapshots, summary |
 | `example_3d.py` | example driver (Sun), laid out like the 1D `example.py` |
 | `initial_global.py` | star in a box: whole-star starting model (1D atmosphere + MLT envelope + core, smoothed gravity), cell averages, velocity seed |
 | `hydro_global.py` | star in a box: hydrodynamics on a cube with well-balanced spherical gravity, open faces, core heating/drag, floors |
@@ -75,7 +81,8 @@ opacity evaluations).
 
 The model is a Cartesian box (x, y horizontal, periodic; z vertical) that represents a small patch of the stellar
 surface. z is the height above R1, the radius of the tau_Ross = 1 layer of the 1D reference model, where
-g(R1) = 10^logg, so R1 = sqrt(G M / g). Gravity varies with height as for a sphere,
+g(R1) = 10^logg, so R1 = sqrt(G M / g) (the radius convention of spherical MARCS models; Gustafsson et al.
+2008). Gravity varies with height as for a sphere,
 
     g(z) = G M / (R1 + z)^2 ,
 
@@ -96,7 +103,7 @@ Every length and time of the set-up that was chosen for the Sun is, by default (
 * the top: where the 1D model, continued isothermally above its own top (log tau_Ross = -6.9), reaches
   log tau_Ross = -8 (the Sun: 1.15 Mm, ~7.7 H_p; until 2026-12 it was 3.7 H_p = 0.55 Mm, log tau ~ -4). The 3D upper
   photosphere is hotter and denser than the 1D model at the same height, so this margin is needed for the 3D model
-  to cover log tau -6.9 (the top of the 1D files of its average) in most columns. The grid stretching above the
+  to cover log tau -6.9 (the top of the 1D reference model) in most columns. The grid stretching above the
   surface (`dz_ratio_top`, automatic) keeps the photosphere's cells as fine as with the old top; only the thin
   upper layers get coarser cells. The starting model's hydrostatic pressure is anchored at the surface (z ~ 0) and
   integrated down and up from there, so the deep layers start exactly as with the old top (anchoring at the top
@@ -117,9 +124,12 @@ Every length and time of the set-up that was chosen for the Sun is, by default (
   the supersonic flows near the top of cool supergiants). The energy the floor adds is accounted for and reported
   relative to the radiated energy (`energy_added_by_floor_fraction` in `summary.json`, a warning above 1%: then the
   Teff is not reliable). The run warns when a cell reaches a table edge and stops with a clear message if more
-  than 0.1% of the cells do. None of this is ever active in the solar model.
+  than 0.1% of the cells do. In the solar model the floor only holds some cells of the topmost layers (log tau_Ross
+  below about -7, where downflows at the closed-for-inflow top expand and cool; at 128^3 ~10% of the top layer)
+  and adds ~3e-8 of the radiated energy.
 
-For the Sun the scale factors are exactly 1 (the solar set-up is reproduced bit for bit). Values set explicitly are
+For the Sun the scale factors are 1 to within the accuracy of the 1D reference model (1.0000 +- 2e-4 for the
+default Teff 5777 K, log g 4.44; log g 4.436 gives 1.009). Values set explicitly are
 used as given (cm, s). The run prints H_p, the scale factors, the resulting box in Mm and in H_p and the run time,
 and stores them under `auto_scaling` in `summary.json`. The time axis of the frames switches to hours or days for
 long runs.
@@ -133,7 +143,8 @@ radius (Arcturus: 15% wide, 6% deep); gravity then follows g(r), and `rt_geometr
 radiative transfer follow the curved ray geometry too (a note is printed when the box spans more than 10% of R1
 or 5% in depth).
 
-Tests with everything automatic (64^3, bottom entropy from the 1D model, Teff averaged over the second half):
+Tests with everything automatic (64^3, bottom entropy from the 1D model, Teff averaged over the second half; made
+with the earlier box top at 3.7 H_p above the surface - the solar box is now 6 x 3.75 Mm):
 
 | star | Teff, log g, M | H_p | box (wide x deep) | run | Teff(3D) | notes |
 |---|---|---|---|---|---|---|
@@ -149,25 +160,31 @@ and the box spans 42% of it.
 
 ## Hydrodynamics
 
-Conservation laws for mass, momentum and total energy (E = rho (e + v^2/2), e includes ionisation and
-dissociation energy):
+Conservation laws for mass, momentum and total energy (the Euler equations with gravity and a radiative source,
+as in solar and stellar surface-convection codes, e.g. Nordlund 1982; Stein & Nordlund 1998; Voegler et al. 2005;
+Freytag et al. 2012; E = rho (e + v^2/2), e includes ionisation and dissociation energy):
 
     d rho/dt    + div(rho v)          = 0
     d(rho v)/dt + div(rho v v + P I)  = -rho g(z) e_z
     d E/dt      + div((E + P) v)      = -rho g(z) v_z + Q_rad
 
 * EOS: P(rho, e), T(rho, e), Gamma_1(rho, e) by bilinear interpolation in (log rho, log(e + e_off)) of a table built
-  from `sphera.eos_chemistry.EOSSolver` (same chemistry as the 1D models). Round-trip accuracy: T and P to ~2e-4
-  median, Gamma_1 to ~6e-4 median.
-* Scheme: unsplit finite volume, MUSCL-Hancock (van Leer limiter, primitive-variable half-step predictor) with
-  HLLC fluxes; explicit time step, dt = CFL / max(sum_i (|v_i| + c_s)/dx_i), CFL = 0.4.
-* Well balancing: in z the pressure is reconstructed as its deviation from discrete hydrostatic equilibrium,
+  from `sphera.eos_chemistry.EOSSolver` (same chemistry as the 1D models: Saha ionisation and molecular
+  equilibrium with the partition functions and equilibrium constants listed under "Physical data" below).
+  Round-trip accuracy: T and P to ~2e-4 median, Gamma_1 to ~6e-4 median.
+* Scheme: unsplit finite volume, MUSCL-Hancock (van Leer 1979, 1984; Toro 2009) with the van Leer (1974) slope
+  limiter and a primitive-variable half-step predictor, and HLLC fluxes (Toro, Spruce & Speares 1994; Toro 2009);
+  explicit time step limited by the Courant condition (Courant, Friedrichs & Lewy 1928),
+  dt = CFL / max(sum_i (|v_i| + c_s)/dx_i), CFL = 0.4.
+* Well balancing (in the spirit of Kaeppeli & Mishra 2014): in z the pressure is reconstructed as its deviation
+  from discrete hydrostatic equilibrium,
   P_{k+1} - P_k = -(rho_k g_k dz_k + rho_{k+1} g_{k+1} dz_{k+1}) / 2. A hydrostatic box therefore stays at rest
   to round-off (tested: |v| = 0 and mass drift 1e-14 after 400 steps).
-* Vertical grid: stretched, cell height ~15 km at the surface (needed: the photospheric temperature gradient
-  must be resolved - with uniform 49 km cells the emergent flux of the 1D model is 2% low in Teff) growing to
-  ~90 km at the bottom and ~37 km at the top.
-* Boundaries: periodic in x and y. Top: open for outflows, closed for inflows (as in MURaM); ghost cells in
+* Vertical grid: stretched; for the Sun at 64^3 the cell height is 15 km at the surface (needed: the photospheric
+  temperature gradient must be resolved - with uniform 49 km cells the emergent flux of the 1D model is 2% low in
+  Teff), growing to 89 km at the bottom and 79 km at the top (half of that at 128^3).
+* Boundaries: periodic in x and y. Top: open for outflows, closed for inflows (as in MURaM simulations, e.g.
+  Chen et al. 2023); ghost cells in
   discrete hydrostatic equilibrium at the top cell's specific energy, velocities copied where the top cell flows
   out, v_z mirrored (no mass flux) where it flows in. With the velocities copied for inflows too, a persistent
   downflow at the top kept pumping gas in from ghosts whose density followed the draining top cell: the cell
@@ -206,7 +223,7 @@ s at the bottom as input and Teff comes out of it.
   `teff`, set `teff` closer to it and run again so the opacity bins match.
 
 Every run prints the 1D model's deep-adiabat entropy at the bottom of the box (the Sun, 64^3 box down to -2.6 Mm:
-s = 1.67725e9 erg/g/K) and writes it with the value used to `summary.json` (`s_1d_reference_erg_g_K`,
+s = 1.67725e9 erg/g/K at the time of these tests; 1.67772e9 with the current 1D model for log g 4.436) and writes it with the value used to `summary.json` (`s_1d_reference_erg_g_K`,
 `s_bottom_erg_g_K`). Measured response of the solar 64^3 box (40 min, Teff averaged over the last 20 min):
 
 | s_bottom [erg/g/K] | vs 1D adiabat | Teff(3D) |
@@ -223,7 +240,7 @@ relaxes to the adiabat at each cell's density, and the table adiabat differs fro
 Entropy scale. SPHERA's EOS has no entropy, so the 3D EOS table integrates T ds = de + P d(1/rho) on the EOS's
 native (T, P) grid (along the isotherm 4000 K, then along every isobar, using converged points only) and maps s
 onto the (rho, e) table. Zero point: at 4000 K and 1 dyn/cm^2 (neutral atomic gas) s equals the Sackur-Tetrode
-entropy of H (g = 2) and He (g = 1) atoms, nuclear spins excluded; metals and electrons are neglected there
+(Sackur 1911; Tetrode 1912) entropy of H (g = 2) and He (g = 1) atoms, nuclear spins excluded; metals and electrons are neglected there
 (~1e-4 of the particles). Checks: s is constant to 3e-4 along the adiabat integrated with the EOS nabla_ad
 (z = -0.1 to -3 Mm, T to 23000 K); two different integration paths agree to 1e-4 (median) and 1e-3 near the box
 bottom, so s is good to ~0.1%. Other codes (e.g. the Stagger grid) use other EOS and zero points: compare entropy
@@ -232,7 +249,7 @@ differences between models of one code, not absolute values across codes.
 ## Radiative transfer (LTE, opacity binning)
 
 The transfer equation along a ray, dI/dtau = S - I with S = B (LTE, scattering treated as absorption in the
-binned extinction), is solved for every opacity bin b and direction.
+binned extinction; e.g. Mihalas 1978), is solved for every opacity bin b and direction.
 
 ### Opacity binning (Nordlund 1982; Ludwig 1992; Voegler et al. 2004; Collet et al. 2011)
 
@@ -250,8 +267,10 @@ binned extinction), is solved for every opacity bin b and direction.
        kappa_b = W kappa_Planck,b(absorption) + (1 - W) kappa_Ross,b(absorption + scattering),
        W = exp(-2 tau_b,ref(P))
 
-   (Planck mean where the bin is optically thin, Rosseland mean where it is thick; tau_b,ref(P) is the bin's
-   Rosseland optical depth in the reference model at that pressure).
+   (Planck mean where the bin is optically thin, Rosseland mean where it is thick, with the exp(-2 tau) bridge of
+   Ludwig 1992 / Voegler et al. 2004; tau_b,ref(P) is the bin's Rosseland optical depth in the reference model at
+   that pressure). Scattering is left out of the optically thin (Planck) part and of the source function, as in
+   Collet et al. (2011).
 5. The bin source functions are S_b(T) = sum over the bin's wavelengths of B_lambda(T) d lambda, so
    sum_b S_b = sigma T^4 / pi to 1e-4.
 
@@ -260,16 +279,17 @@ Teff = 5782 K for the 5777 K model (+0.1%).
 
 ### Formal solution: long characteristics, q = I - S
 
-Directions: n_mu = 2 Gauss-Legendre inclinations per hemisphere x n_phi = 4 azimuths, upward and downward
-(16 directions, weights w = w_mu / (2 n_phi), sum 1). For an inclined direction every horizontal plane k is
-shifted (periodic bilinear interpolation) by (z_k - z_0) tan(theta) (cos phi, sin phi) so that the rays become the
-grid columns. Along each column the quantity q = I - S satisfies dq/dtau = -q - dS/dtau, and with S linear in tau
+Directions: n_mu = 2 Gauss-Legendre inclinations per hemisphere (Abramowitz & Stegun 1964) x n_phi = 4 azimuths,
+upward and downward (16 directions, weights w = w_mu / (2 n_phi), sum 1). For an inclined direction every
+horizontal plane k is shifted (periodic bilinear interpolation) by (z_k - z_0) tan(theta) (cos phi, sin phi) so that
+the rays become the grid columns (the tilted-grid long characteristics of Nordlund 1982; Stein & Nordlund 1998). Along each column the quantity q = I - S satisfies dq/dtau = -q - dS/dtau, and with S linear in tau
 between grid points the exact update is
 
     q_k = q_{k-1} exp(-dtau) - (S_k - S_{k-1}) (1 - exp(-dtau)) / dtau,   dtau = (chi_k + chi_{k-1})/2 * dz / mu
 
-which stays accurate in the deep layers where I and S nearly cancel. Boundary conditions:
-diffusion at the bottom (q = -dS/dtau); at the top the unresolved overlying atmosphere radiates inward
+(the linear-source-function integral of Olson & Kunasz 1987), which stays accurate in the deep layers where I
+and S nearly cancel. Boundary conditions: diffusion at the bottom (q = -dS/dtau, the diffusion approximation;
+Mihalas 1978); at the top the unresolved overlying atmosphere radiates inward
 I- = S_top (1 - exp(-tau_top / mu)), tau_top = chi_top H_p (isothermal column).
 
 Radiative heating (energy equation source), two equivalent forms blended per bin:
@@ -280,7 +300,7 @@ Radiative heating (energy equation source), two equivalent forms blended per bin
 
 Both are exact for the exact intensity, but with a linear source function and cells of Delta tau >> 1 (the deep
 layers have 10^3 - 10^6 per cell) the J - S form is wrong by a factor ~Delta tau (test: Delta tau_cell = 50 gives
-37x the exact heating), while the flux divergence stays exact (cf. Voegler et al. 2004).
+37x the exact heating), while the flux divergence stays exact (cf. Voegler et al. 2004, 2005).
 
 Emergent flux at the top: F = 4 pi sum_b sum_rays(up) w mu I+ - (incoming), and
 **Teff = [ <F_top> (1 + z_top/R1)^2 / sigma ]^(1/4)**, horizontally averaged; the reported Teff is the time
@@ -290,7 +310,7 @@ Stiffness: Q_rad is applied with a local implicit factor, Q_eff = Q / (1 + dt la
 chi_b dB_b/dT (1 - exp(-chi_b dz)) / (chi_b dz) / (rho c_v), which lets the explicit hydro time step be used in the
 optically thin layers; the steady state (Q = 0) is unchanged.
 
-Tests: analytic linear source function (Eddington-Barbier, flux exact to 3e-5), isothermal atmosphere
+Tests: analytic linear source function (Eddington-Barbier relation, Mihalas 1978; flux exact to 3e-5), isothermal atmosphere
 (J - S = -S/2 at the surface), GPU and CPU agree to 1e-16.
 
 ## Spherical radiative transfer (`rt_geometry = "spherical"`)
@@ -309,7 +329,8 @@ their impact parameter p (closest approach to the centre of the star) and azimut
     mu(r) = sqrt(1 - p^2/r^2)    path s(r) = sqrt(r^2 - p^2)    angle from closest approach psi(r) = atan2(s, p)
 
 so a ray becomes more radial as it climbs, and its horizontal position is R1 psi. Two kinds of rays, as in 1D
-spherical model-atmosphere codes:
+spherical model-atmosphere codes (the impact-parameter "core" and "tangent" rays of Hummer & Rybicki 1971; Mihalas
+1978; used in spherical MARCS models, Gustafsson et al. 2008):
 
 * core rays (p < r_bottom), from `n_mu` Gauss-Legendre angles on [mu_min, 1] at the stellar surface r = R1
   (z = 0), where mu_min is the angle of the ray that just grazes the box bottom: they cross the whole box,
@@ -331,7 +352,7 @@ Tests (`rt_spherical.py`, GPU kernels in `gpu_rt.py`, NumPy path for the CPU):
 * plane-parallel limit: the difference from the plane-parallel solver falls as 1/R1 (flux 1.2e-4, 1.2e-6, 1.2e-10
   for R1 = 1e18, 1e22, 1e30 cm on random fields): both solvers agree for large stars;
 * geometric dilution: above a glowing opaque layer, through a transparent shell up to twice its radius, J/B
-  converges to the exact dilution factor W = (1 - sqrt(1 - (r_c/r)^2))/2 and the flux to (r_c/r)^2 (plane-parallel:
+  converges to the exact dilution factor W = (1 - sqrt(1 - (r_c/r)^2))/2 (Mihalas 1978) and the flux to (r_c/r)^2 (plane-parallel:
   J/B = 1/2 and no dilution at all). With the default rays (2 core angles, 8 tangent rays) J is within 15-30% and
   the top flux within 15% in that extreme shell; with 8 and 40 within 3%. Real boxes extend at most a few % of R1
   above the surface, where the default is adequate; raise `n_mu` / `n_tangent` for more accuracy.
@@ -373,7 +394,7 @@ stars and red supergiants (H_p ~ 0.01-0.05 R) the box-in-a-star set-up has to be
 
 * `"box-in-star"`: the local model described above;
 * `"star-in-box"`: the whole star at the centre of a cubic box (global model, in the spirit of CO5BOLD star-in-a-box
-  models, Freytag et al. 2012, 2017);
+  models, Freytag et al. 2012; Freytag, Liljegren & Hoefner 2017);
 * `"auto"` (default): star-in-box exactly when the box-in-star box would have been limited by the curvature
   (H_p > ~0.012 R), otherwise box-in-star. The Sun and all earlier test stars stay box-in-star (bit-identical).
 
@@ -384,7 +405,8 @@ Settings (`example_3d.py`): the grid is `nx`^3 (nx = ny = nz); `global_box_half_
 the dynamical time t_dyn = sqrt(R^3 / G M) (40 t_dyn run, snapshots every 5 t_dyn).
 
 **Gravity and core.** By default (`global_self_gravity`) the gas gravitates: the monopole of the mass below r,
-g(r) = G (M_point + m_gas(<r)) r / (r^8 + r0^8)^(3/8) (r0 = core radius; G M(<r) / r^2 outside ~1.5 r0), with
+g(r) = G (M_point + m_gas(<r)) r / (r^8 + r0^8)^(3/8) (r0 = core radius; G M(<r) / r^2 outside ~1.5 r0; a smoothed
+core potential as in CO5BOLD star-in-a-box models, Freytag et al. 2012, with a functional form of this code), with
 m_gas(<r) from the gas in the box (shells of dx/4, updated every step) and the point mass M_point = M - (gas mass of
 the starting model) for the unresolved core. In the hydrostatic region the well-balanced gravity (below) gets only
 the change of the gas's gravity since the start, so the starting star still stays exactly at rest (tested: same
@@ -400,8 +422,8 @@ not affected; 0 = off, e.g. to study Mira pulsation). (`hydro_global` also has a
 `L_heat`, tested and not used by default: see below.)
 
 **Starting model** (`initial_global.py`): the 1D SPHERA atmosphere's T(r) with the gas pressure re-integrated in
-hydrostatic equilibrium; below it, a mixing-length envelope (SPHERA's Henyey MLT, Rosseland opacity rebuilt exactly
-from the bins) carrying L down to the core, with an adiabatic core. In such tenuous envelopes the convection just
+hydrostatic equilibrium; below it, a mixing-length envelope (Boehm-Vitense 1958, in SPHERA's formulation of
+Henyey, Vardya & Bodenheimer 1965; Rosseland opacity rebuilt exactly from the bins) carrying L down to the core, with an adiabatic core. In such tenuous envelopes the convection just
 below the photosphere is inefficient and the entropy rises steeply inwards (+60% for the AGB test star), and the
 envelope mass depends steeply on the mixing length (1 Msun AGB star, self-gravitating: 0.07 Msun of gas for
 alpha = 1.5, 0.47 Msun for alpha = 2.5, 0.86 Msun for alpha = 3). The mixing length is therefore chosen so that the
@@ -414,7 +436,7 @@ isothermal down to a density floor (1e-3 of the 1D model's lowest density). Cell
 rho e (27 sub-samples), and initial velocities have the MLT convective speed at each radius.
 
 **Hydrodynamics** (`hydro_global.py`): as in the box model (MUSCL-Hancock, HLLC, tabulated EOS), on a uniform cube.
-Well-balanced gravity: where the starting state is hydrostatic, the face pressure is the background P0(face) times
+Well-balanced gravity (again in the spirit of Kaeppeli & Mishra 2014): where the starting state is hydrostatic, the face pressure is the background P0(face) times
 the limited ratio P / P0(cell), and the gravity of a cell along each axis is (P0(face+) - P0(face-)) / (dx rho_0),
 so the starting star stays exactly at rest (tested: velocities ~1e-15 c_s, growing only by the physical convective
 instability). Open faces (no inflow), density and temperature floors with their mass/energy counted. Total energy
@@ -422,13 +444,13 @@ instability). Open faces (no inflow), density and temperature floors with their 
 
 **Radiative transfer** (`rt_global.py`): long characteristics along the 26 lattice directions (axes, face and space
 diagonals; or 14) through the cell centres - every cell lies on exactly one ray per direction, no interpolation.
-Weights 1/21, 4/105, 9/280 (exact up to 4th moments). Opacity exponential in space between cell centres and S
+Weights 1/21, 4/105, 9/280 (derived for this code from the moment conditions: exact up to 4th moments). Opacity exponential in space between cell centres and S
 linear in optical depth: the photosphere spans about one cell, and this is exact for its exponential stratification
 (alternatives made the star 24% too faint, or heated the upper atmosphere into a runaway). Heating is conservative:
 per ray, the flux divergence of a cell is the difference of I+ - I- between its two faces, so the gas loses
 exactly the luminosity leaving the box (tested to 1e-16) - a centred difference would skip hot one-cell plumes at
 the surface. The temperature update is implicit in each cell's own temperature with the full Planck functions
-(safeguarded Newton on a bracket, heat capacity at the current temperature - a frozen one overshoots across the
+(safeguarded Newton on a bracket, as `rtsafe` in Press et al. 2007; heat capacity at the current temperature - a frozen one overshoots across the
 hydrogen ionisation): gas whose radiative time is below the time step (hot plumes at the surface, tenuous gas)
 reaches radiative equilibrium within the step. Its coupling coefficient is the part of a cell's own emission that
 leaves the cell, 4 pi chi x escape probability (diffusion to the neighbours for cells deep inside opaque gas, but
@@ -509,37 +531,43 @@ starting envelope taken from a relaxed 3D model.
 
 At the end of every run the 3D model is averaged into a 1D model atmosphere, written next to the video as
 `<run_name>_3d_average.mod` (MARCS format) and `<run_name>_3d_average.atm` (ATLAS9 format) by the 1D code's own
-writers (`sphera.marcs_io`, `sphera.atlas9_io`), so the files have exactly the layout of the 1D SPHERA models and
+writers (`sphera.marcs_io`, `sphera.atlas9_io`; MARCS format of Gustafsson et al. 2008, ATLAS9 format of Kurucz
+1970, 1993 and Castelli & Kurucz 2003), so the files have exactly the layout of the 1D SPHERA models and
 pass their validators. The paths are printed at the end of the run and stored in `summary.json`
 (`model_1d_average`); if the export fails, the run itself is kept and the reason is printed.
 
-* **Box in a star:** the <3D>_tau average (as for the Stagger and CO5BOLD grids; Magic et al. 2013). The Rosseland
+* **Box in a star:** the <3D>_tau average (as for the Stagger and CO5BOLD grids; Magic et al. 2013b). The Rosseland
   optical depth is integrated down every column; T, P_gas, rho, kappa_Ross, height, v_z^2 and the turbulent
   pressure rho v_z^2 are averaged over surfaces of constant tau_Ross, then over the snapshots of the Teff averaging
   window (second half of the run). Teff is the 3D Teff, log g and the radius those of the run.
 * **Star in a box:** averages over spherical shells, with tau_Ross integrated radially inwards from the edge of the
   box. R = radius of <tau_Ross> = 1, Teff = (L / 4 pi sigma R^2)^(1/4), log g = log(G M / R^2).
 * Rosseland opacities from the opacity bins, calibrated against the 1D reference model's Rosseland opacity (as a
-  function of the gas pressure). Depth points of the standard grid that the box does not cover (the box top of
-  the Sun is at log tau_Ross ~ -3.3) come from the 1D reference model, joined to the 3D average at the edge
-  (the covered range is given in the header). The 3D code has no radiation pressure: P_rad and g_rad are grey
-  Eddington values. The MARCS Pturb column holds <rho v_z^2>; Vconv and Fconv/F are the rms vertical (radial)
+  function of the gas pressure). The files' depth grid is that of the 1D reference model between log tau_Ross
+  -6 and +2.5, refined to steps of 0.25 between -5 and +2. Depth points that the 3D model does not cover come from
+  the 1D reference model, joined to the 3D average at the edge (the covered range is given in the header); for the
+  Sun the 3D model covers log tau_Ross ~ -7.5 to +7.4, i.e. the whole file. The 3D code
+  has no radiation pressure: P_rad and g_rad are grey Eddington values, P_rad = (F/c)(tau + 2/3) (Mihalas 1978). The MARCS Pturb column holds <rho v_z^2>; Vconv and Fconv/F are the rms vertical (radial)
   velocity and the convective (enthalpy + kinetic) flux of the 3D model.
 * The second header line (MARCS) and the TITLE line (ATLAS9) say that the file is a 3D average, with the number of
   snapshots, their times and the log tau_Ross range covered by the 3D model.
 
-## The attached paper
+## Background
 
-The attached paper (arXiv:2511.04254) reviews the physics and numerics of 3D model atmospheres. This code follows
-its general recipe (compressible RHD + LTE RT with opacity binning, box-in-a-star geometry) with a standard,
-compact choice of methods; it is not a re-implementation of any particular production code (Stagger, CO5BOLD,
-MURaM, MURaM-ChE...).
+Bergemann & Hoppe (arXiv:2511.04254; the PDF is in the repository's top folder) review 3D (non-LTE) radiative
+transfer and its applications to stars, exoplanets and kilonovae, including the 3D radiation-hydrodynamics model
+atmospheres it builds on. This code follows the general recipe of such models (compressible RHD + LTE RT with
+opacity binning; box in a star, or star in a box) with a standard, compact choice of methods; it is not a
+re-implementation of any particular production code (Stagger: Nordlund 1982, Stein & Nordlund 1998, Magic et al.
+2013a; CO5BOLD: Freytag et al. 2012; MURaM: Voegler et al. 2005).
 
 ## Limitations of this prototype
 
-* 64^3 cells with dx = 94 km horizontally: granulation is resolved by ~10-15 cells; the intensity contrast and
-  velocities are lower than in 240^3+ simulations (numerical diffusion).
-* 4 opacity bins, 2 x 4 directions per hemisphere; scattering as absorption.
+* Default 64^3 cells with dx = 94 km horizontally (the Sun): granulation is resolved by ~10-15 cells; the
+  intensity contrast and velocities are lower than in 240^3+ simulations (numerical diffusion). 128^3 halves the
+  cell size at ~16x the cost per stellar time (8x the cells, half the time step).
+* Default 4 opacity bins and 2 x 4 directions per hemisphere (`n_opacity_bins`, `n_mu`, `n_phi`); scattering as
+  absorption.
 * Spherical radiative transfer is optional (default plane-parallel); the hydrodynamics is always Cartesian
   (cell volumes do not grow with r). No magnetic fields, LTE only.
 * Star in a box: see the results above - at 64^3 the AGB test star's envelope inflates beyond the box and the Teff
@@ -549,5 +577,125 @@ MURaM, MURaM-ChE...).
   last 30 min).
 * Closed bottom with a heating layer instead of an open, inflow/outflow boundary (see above): the lowest ~0.4 Mm
   are not realistic convection, and the deep part of the box should be taken as a buffer.
+* The top is closed for inflows: downflows at the top expand and cool, so the topmost layers (log tau_Ross below
+  about -7) are cooler than with a fully open top and partly held by the temperature floor.
 * The binned upper atmosphere is not exactly in radiative equilibrium at the 1D structure (about 4% of the flux
   is lost above z = 0 at t = 0), a known limitation of 4-bin schemes.
+
+## Physical data
+
+The 3D code takes all its microphysics from the 1D SPHERA code, unchanged:
+
+* **Abundances:** the solar mixture of Grevesse, Asplund & Sauval (2007), scaled by [M/H], [alpha/M], [C/M], [O/M]
+  and the isotopic ratios (`sphera.abundances`).
+* **Equation of state** (the (rho, e) table of `eos_table.py`): SPHERA's Saha ionisation and molecular equilibrium
+  (`sphera.eos_chemistry`) with NIST atomic partition functions (Kramida et al. 2023), ionisation energies and
+  diatomic equilibrium constants of Barklem & Collet (2016), the C2 dissociation energy of Visser et al. (2019) /
+  Aquilina et al. (2024), ExoMol polyatomic partition functions with ATcT / NIST CCCBDB atomisation energies
+  (Ruscic et al.), and Huber & Herzberg (1979) constants for minor species.
+* **Opacities** (the binned tables of `opacity_bins.py`): SPHERA's continuum, scattering and collision-induced
+  absorption, Kurucz atomic lines with their broadening, hydrogen and alkali line profiles, and ExoMol molecular
+  lines, on SPHERA's opacity-sampling wavelength grid (126 000 points at R = 20 000). The sources are listed in the
+  root `README.md` and below.
+* **1D reference model:** a SPHERA 1D model atmosphere (MARCS-like; Gustafsson et al. 2008) for the same Teff,
+  log g and composition, with Henyey, Vardya & Bodenheimer (1965) mixing-length convection.
+* **Constants:** CODATA 2018 (Tiesinga et al. 2021) for G, sigma, c, h; the nominal solar mass of IAU 2015
+  Resolution B3 (Prsa et al. 2016), as defined in `sphera.constants`.
+
+## References
+
+### Methods of the 3D code
+
+- **Abramowitz, M., & Stegun, I. A.** (1964), *Handbook of Mathematical Functions*, NBS AMS 55 — Gauss-Legendre quadrature (ray inclinations).
+- **Bergemann, M., & Hoppe, R.** (2025), arXiv:2511.04254 — *3D Non-LTE radiation transfer: theory and applications to stars, exoplanets, and kilonovae* (review; background).
+- **Boehm-Vitense, E.** (1958), *Z. Astrophys.*, 46, 108 — Mixing-length theory (envelope of the star-in-a-box starting model).
+- **Castelli, F., & Kurucz, R. L.** (2003), *IAU Symp.* 210, A20 — ATLAS9 models and file format (1D export).
+- **Chen, F., Cheung, M. C. M., Rempel, M., & Chintzoglou, G.** (2023), *ApJ* (arXiv:2301.07621) — Data-driven MURaM simulations; top boundary open for outflows and closed for inflows.
+- **Collet, R., Hayek, W., Asplund, M., Nordlund, Å., Trampedach, R., & Gudiksen, B.** (2011), *A&A*, 528, A32 — Scattering in opacity binning (scattering excluded from the optically thin part).
+- **Courant, R., Friedrichs, K., & Lewy, H.** (1928), *Math. Ann.*, 100, 32 — Courant (CFL) time-step condition.
+- **Freytag, B., Steffen, M., Ludwig, H.-G., Wedemeyer-Böhm, S., Schaffenberger, W., & Steiner, O.** (2012), *J. Comput. Phys.*, 231, 919 — CO5BOLD: box-in-a-star and star-in-a-box models, smoothed core gravity, R* definition.
+- **Freytag, B., Liljegren, S., & Höfner, S.** (2017), *A&A*, 600, A137 — Global 3D RHD models of AGB stars (star in a box).
+- **Gustafsson, B., Edvardsson, B., Eriksson, K., Jørgensen, U. G., Nordlund, Å., & Plez, B.** (2008), *A&A*, 486, 951 — MARCS models: R1 = r(tau_Ross = 1) convention, spherical rays, `.mod` format (1D export).
+- **Henyey, L., Vardya, M. S., & Bodenheimer, P.** (1965), *ApJ*, 142, 841 — Mixing-length convection with radiative losses (1D reference model, global starting envelope).
+- **Hummer, D. G., & Rybicki, G. B.** (1971), *MNRAS*, 152, 1 — Radiative transfer in spherical geometry with impact-parameter (core and tangent) rays.
+- **Käppeli, R., & Mishra, S.** (2014), *J. Comput. Phys.*, 259, 199 — Well-balanced schemes for the Euler equations with gravitation.
+- **Kurucz, R. L.** (1970), *SAO Spec. Rep.*, 309; (1993), *ATLAS9 Stellar Atmosphere Programs and 2 km/s Grid*, CD-ROM No. 13 — ATLAS model atmospheres and file format (1D export).
+- **Ludwig, H.-G.** (1992), PhD thesis, Univ. Kiel — Opacity binning; Planck/Rosseland bridging of the bin opacities.
+- **Magic, Z., Collet, R., Asplund, M., Trampedach, R., Hayek, W., Chiavassa, A., Stein, R. F., & Nordlund, Å.** (2013a), *A&A*, 557, A26 — The Stagger grid of 3D stellar atmospheres.
+- **Magic, Z., Collet, R., Hayek, W., & Asplund, M.** (2013b), *A&A*, 560, A8 — Horizontal and temporal averages of 3D models (<3D>_tau; 1D export).
+- **Mihalas, D.** (1978), *Stellar Atmospheres*, 2nd ed., Freeman — Transfer equation, diffusion approximation, Eddington-Barbier relation, geometric dilution, grey Eddington radiation pressure.
+- **Nordlund, Å.** (1982), *A&A*, 107, 1 — Solar granulation simulations: opacity binning, long characteristics on a tilted grid.
+- **Olson, G. L., & Kunasz, P. B.** (1987), *JQSRT*, 38, 325 — Integration of the formal solution with a linear source function.
+- **Press, W. H., Teukolsky, S. A., Vetterling, W. T., & Flannery, B. P.** (2007), *Numerical Recipes*, 3rd ed., CUP — Safeguarded Newton-Raphson (`rtsafe`) of the implicit radiative update; bisection.
+- **Prša, A., et al.** (2016), *AJ*, 152, 41 — IAU 2015 Resolution B3 nominal solar values.
+- **Sackur, O.** (1911), *Ann. Phys.*, 36, 958; **Tetrode, H.** (1912), *Ann. Phys.*, 38, 434 — Entropy of an ideal monatomic gas (zero point of the entropy scale).
+- **Stein, R. F., & Nordlund, Å.** (1998), *ApJ*, 499, 914 — Simulations of solar granulation (Stagger code methods).
+- **Tiesinga, E., Mohr, P. J., Newell, D. B., & Taylor, B. N.** (2021), *Rev. Mod. Phys.*, 93, 025010 — CODATA 2018 constants.
+- **Toro, E. F.** (2009), *Riemann Solvers and Numerical Methods for Fluid Dynamics*, 3rd ed., Springer — MUSCL-Hancock and HLLC schemes.
+- **Toro, E. F., Spruce, M., & Speares, W.** (1994), *Shock Waves*, 4, 25 — The HLLC Riemann solver.
+- **van Leer, B.** (1974), *J. Comput. Phys.*, 14, 361 — The van Leer slope limiter.
+- **van Leer, B.** (1979), *J. Comput. Phys.*, 32, 101 — MUSCL.
+- **van Leer, B.** (1984), *SIAM J. Sci. Stat. Comput.*, 5, 1 — The Hancock predictor step (MUSCL-Hancock).
+- **Vögler, A., Bruls, J. H. M. J., & Schüssler, M.** (2004), *A&A*, 421, 741 — Approximations for non-grey radiative transfer (opacity binning, bin opacity averages, heating rate).
+- **Vögler, A., Shelyag, S., Schüssler, M., Cattaneo, F., Emonet, T., & Linde, T.** (2005), *A&A*, 429, 335 — The MURaM code (radiative heating rate, boundaries).
+
+### Data and physics of the 1D SPHERA code (EOS, opacities, reference model)
+
+The same list as in the root `README.md`:
+
+#### Model Atmosphere Architecture, Convection & Radiative Transfer
+- **Gustafsson, B., Edvardsson, B., Eriksson, K., Jørgensen, U. G., Nordlund, Å., & Plez, B.** (2008), *A&A*, 486, 951 — MARCS grid of model atmospheres (spherical geometry, MLT parameters, $\alpha$-element set, MARCS `.mod` format).
+- **Kurucz, R. L.** (1970, 1993, 2017) — ATLAS9 model atmosphere format and `gfall08oct17.dat` atomic line list.
+- **Henyey, L., Vardya, M. S., & Bodenheimer, P.** (1965), *ApJ*, 142, 841 — Local mixing-length theory of convection with radiative losses.
+- **Magic, Z., Weiss, A., & Asplund, M.** (2015), *A&A*, 573, A89 (arXiv:1403.1062) — 3D RHD Stagger-grid mixing-length parameter ($\alpha_{\mathrm{MLT}}$) calibration for Henyey MLT across $T_{\mathrm{eff}}, \log g, [\mathrm{Fe/H}]$.
+- **Olson, G. L., Auer, L. H., & Buchler, J. R.** (1986), *JQSRT*, 35, 431 — Accelerated Lambda Iteration (ALI) diagonal operator for scattering radiative transfer.
+- **Meurant, G.** (1992), *SIAM J. Matrix Anal. Appl.*, 13, 707; **Usmani, R. A.** (1994), *Linear Algebra Appl.*, 212–213, 413 — Exact $\mathcal{O}(N_d)$ tridiagonal Green's function inversion for the VEF linearization operator.
+
+#### Abundances, Partition Functions & Molecular Chemical Equilibrium
+- **Grevesse, N., Asplund, M., & Sauval, A. J.** (2007), *Space Sci. Rev.*, 130, 105 — Solar chemical composition (GAS07).
+- **Barklem, P. S., & Collet, R.** (2016), *A&A*, 588, A96 — Diatomic equilibrium constants $K_p(T)$, molecular partition functions, and atomic ionization energies.
+- **Kramida, A., Ralchenko, Yu., Reader, J., & NIST ASD Team** (2023) — NIST Atomic Spectra Database (atomic partition functions & energy levels, as packaged in Korg.jl).
+- **Visser, B., Beck, M., Bornhauser, P., Knopp, G., Gerber, T., Abela, R., Gourlaouen, C., & Radi, P. P.** (2019), *J. Chem. Phys.*, 150, 084304; **Aquilina, N. J., et al.** (2024) — Revised $\text{C}_2$ dissociation energy ($D_0 = 6.240\text{ eV}$).
+- **Ruscic, B., et al.** — Active Thermochemical Tables (ATcT v1.228) & NIST CCCBDB 0 K polyatomic atomization energies (including $D_0(\text{C}_3) = 13.678\text{ eV}$).
+- **Huber, K. P., & Herzberg, G.** (1979), *Molecular Spectra and Molecular Structure IV: Constants of Diatomic Molecules* — Fallback spectroscopic constants for minor species.
+
+#### Hydrogen, Alkali & Atomic Line Broadening
+- **Allard, N. F., Spiegelman, F., & Kielkopf, J. F.** (2016), *A&A*, 589, A21; **Allard, N. F., Spiegelman, F., Leininger, T., & Mollière, P.** (2019), *A&A*, 628, A120 — Unified $\text{K--H}_2/\text{He}$ and $\text{Na--H}_2/\text{He}$ resonance line wings and satellite profiles (as packaged in ExoMolOP; Chubb et al. 2021).
+- **Barklem, P. S., Anstee, S. D., & O'Mara, B. J.** (1998), *PASA*, 15, 336 — Collisional broadening of metal lines (including $\text{Na I D}$ and $\text{K I}$) by neutral atomic hydrogen (ABO theory).
+- **Stehlé, C., & Hutcheon, R.** (1999), *A&AS*, 140, 93 — Model Microfield Method (MMM) Stark-broadened Lyman, Balmer, and Paschen line profiles.
+- **Tremblay, P.-E., & Bergeron, P.** (2009), *ApJ*, 696, 1755 — Unified VCS + Hummer–Mihalas Stark-broadened hydrogen line profiles (Brackett series $n = 4 \to 5\text{..}14$, via SYNSPEC 54 `tremblay.dat`).
+- **Barklem, P. S., Piskunov, N., & O'Mara, B. J.** (2000a), *A&AS*, 142, 467; **Barklem, P. S., & Aspelund-Johansson, J.** (2005), *A&A*, 435, 373 — ABO collisional broadening tables for neutral metals ($\text{Li–Ni}$) and $\text{Fe II}$ / $\text{Cr II}$ by neutral hydrogen (`barklem/public-data`).
+- **Barklem, P. S., Piskunov, N., & O'Mara, B. J.** (2000b), *A&A*, 363, 1091 — Self-broadening of Balmer lines ($\text{H}\alpha, \text{H}\beta, \text{H}\gamma$) via ABO theory.
+- **Ali, A. W., & Griem, H. R.** (1966), *Phys. Rev.*, 144, 366 — Resonance broadening of hydrogen lines.
+- **Hooper, C. F., Jr.** (1968), *Phys. Rev.*, 165, 215 — Low-frequency plasma electric microfield distributions (Debye screening contraction scaling).
+- **Griem, H. R.** (1960), *ApJ*, 132, 883; **Griem, H. R.** (1967), *ApJ*, 147, 1092 — Debye-shielded Holtsmark quasistatic and electron-impact Stark broadening (high Brackett, Pfund, and Humphreys series).
+- **Hummer, D. G., & Mihalas, D.** (1988), *ApJ*, 331, 794 — Occupation probability formalism for level dissolution and bound–free continuum merging.
+- **Humlíček, J.** (1982), *JQSRT*, 27, 437 — Fast rational $w_4$ approximation for the Voigt function.
+- **Birch, K. P., & Downs, M. J.** (1994), *Metrologia*, 31, 315 — Refractive index of standard air (air-to-vacuum wavelength conversion).
+- **Unsöld, A.** (1955), *Physik der Sternatmosphären* — Classical van der Waals broadening fallback.
+
+#### Continuous Absorption, CIA & Scattering
+- **McLaughlin, B. M., Stancil, P. C., Sadeghpour, H. R., & Forrey, R. C.** (2017), *J. Phys. B*, 50, 114001 — R-matrix $\text{H}^-$ bound–free photodetachment cross-sections.
+- **John, T. L.** (1988), *A&A*, 193, 189 — $\text{H}^-$ free–free absorption coefficients.
+- **John, T. L.** (1975), *MNRAS*, 172, 305 — $\text{H}_2^-$ free–free absorption (as tabulated in MARCS / Turbospectrum `jonabs`).
+- **John, T. L.** (1994), *MNRAS*, 269, 871 — $\text{He}^-$ free–free absorption.
+- **Nahar, S. N.** (2021), *Atoms*, 9, 73 — Hydrogen bound–free photoionization cross-sections (tabulated $n = 1\text{..}6$).
+- **Seaton, M. J.** (1959), *MNRAS*, 119, 81 — Hydrogenic bound–free Gaunt factors (used for $\text{H I}$ $n = 7\text{..}40$).
+- **Cunto, W., Mendoza, C., Ochsenbein, F., & Zeippen, C. J.** (1993), *A&A*, 275, L5 — The Opacity Project database (TOPbase) photoionization cross-sections (NIST-threshold-shifted via Korg.jl; Wheeler et al. 2023, 2024).
+- **Nahar, S. N.** — NORAD-Atomic-Data R-matrix photoionization cross-sections (`Fe I`, `C I`, `Si I`).
+- **Verner, D. A., Ferland, G. J., Korista, K. T., & Yakovlev, D. G.** (1996), *ApJ*, 465, 487 — Analytic ground-state photoionization fits (`phfit2.f`).
+- **van Hoof, P. A. M., Williams, R. J. R., Volk, K., Chatzikos, M., Ferland, G. J., Lykins, M., Porter, R. L., & Wang, Y.** (2014), *MNRAS*, 444, 420 — Exact non-relativistic free–free Gaunt factors.
+- **Stancil, P. C.** (1994), *ApJ*, 430, 360 — $\text{H}_2^+$ bound–free and free–free continuous absorption.
+- **Abel, M., Frommhold, L., Li, X., & Hunt, K. L. C.** (2011), *J. Phys. Chem. A*, 115, 6805; **Abel, M., Frommhold, L., Li, X., & Hunt, K. L. C.** (2012), *J. Chem. Phys.*, 136, 044319 — HITRAN $\text{H}_2\text{--}\text{H}_2$ and $\text{H}_2\text{--He}$ CIA.
+- **Gustafsson, M., & Frommhold, L.** (2011), *A&A*, 532, A88 — HITRAN $\text{H}_2\text{--}\text{H}$ and $\text{He--H}$ CIA.
+- **Borysow, A.** (2002), *A&A*, 390, 779 — High-temperature $\text{H}_2\text{--}\text{H}_2$ CIA tables.
+- **Colgan, J., Kilcrease, D. P., Magee, N. H., Sherrill, M. E., Abdallah, J., Hakel, P., Fontes, C. J., Guzik, J. A., & Mussack, K. A.** (2016), *ApJ*, 817, 116 — $\text{H I}$ and $\text{He I}$ Rayleigh scattering cross-sections.
+- **Dalgarno, A., & Williams, D. A.** (1962), *ApJ*, 136, 690 — $\text{H}_2$ Rayleigh scattering.
+- **Tennyson, J., et al.** (2023, 2024); **Mitev, G. B., et al.** (2025) — ExoPhoto LTE temperature-dependent UV photodissociation cross-sections (`photo-MYTHOS` $\text{OH}$, `photo-SBYT` $\text{CH}$, `photo-2kNigHt` $\text{NH}$).
+- **Heays, A. N., Bosman, A. D., & van Dishoeck, E. F.** (2017), *A&A*, 602, A105; **Hródmarsson, H. R., & van Dishoeck, E. F.** (2023), *A&A*, 675, A25 — Leiden Database for Photodissociation and Photoionization ($\text{H}_2\text{O}$).
+- **Wheeler, A. J., Abruzzo, M. W., Casey, A. R., & Ness, M. K.** (2023), *AJ*, 165, 68; **Wheeler, A. J., et al.** (2024), *AJ*, 167, 83 — Korg.jl curated public reference archives (MIT-licensed tables reused for partition functions, TOPbase/NORAD `bf`, SH99, McLaughlin $\text{H}^-$, Nahar $\text{H I}$, van Hoof, Stancil, and Borysow CIA).
+
+#### ExoMol Molecular Opacities
+- **Tennyson, J., Yurchenko, S. N., et al.** (2016, 2020, 2024), *J. Mol. Spectrosc.*, 327, 73; *JQSRT*, 255, 107228; *JQSRT*, 326, 109083 — ExoMol database and line lists (including `POKAZATEL` $\text{H}_2\text{O}$, `Toto` $\text{TiO}$, `HyVO` $\text{VO}$, `ZorrO` $\text{ZrO}$, `Li2015` $\text{CO}$, `MYTHOS` $\text{OH}$, `KTPSYT` $\text{CN}$, `MoLLIST` $\text{CH/FeH}$, `2kNigHt` $\text{NH}$, `SiOUVenIR` $\text{SiO}$, `SiGHTLY` $\text{SiH}$, `XAB` $\text{MgH/CaH}$, `8states` $\text{C}_2$, `AtLast` $\text{C}_3$, `Harris` $\text{HCN}$, `aCeTY` $\text{C}_2\text{H}_2$).
+- **Chubb, K. L., Rocchetto, M., Yurchenko, S. N., Min, M., Waldmann, I., Barstow, J. K., Mollière, P., Al-Refaie, A. F., Phillips, M. W., & Tennyson, J.** (2021), *A&A*, 646, A21 — ExoMolOP opacity cross-section database (including default $\gamma_{\mathrm{ref}} = 0.07\text{ cm}^{-1}\,\text{bar}^{-1}$, $n = 0.5$ pressure broadening and $25\text{ cm}^{-1}$ wing cutoff).
+- **Barton, E. J., Hill, C., Czurylo, M., Li, H.-Y., Hyslop, A., & Yurchenko, S. N.** (2017), *JQSRT*, 203, 490 — ExoMol `.broad` $\text{H}_2/\text{He}$ pressure-broadening diet format.

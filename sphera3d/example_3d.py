@@ -79,7 +79,7 @@ def main() -> None:
     # log tau_Ross = -8 of the 1D model (continued above its top), so the 3D model covers log tau -6.9
     # (the run prints H_p and the resulting box; Arcturus: ~2600 Mm wide). Very extended stars (H_p not small
     # compared with the radius, e.g. logg < ~0.5) get a box limited to 0.5 R wide and 0.25 R deep, with a warning.
-    nx, ny, nz = 128, 128, 128        # Number of cells in x, y, z
+    nx, ny, nz = 64, 64, 64        # Number of cells in x, y, z
     box_width_mm = None            # Horizontal box size Lx = Ly [Mm]  [Sun: 6.0]
     z_bottom_mm = None             # Bottom of the box [Mm] (below the surface)  [Sun: -2.6]
     z_top_mm = None                # Top of the box [Mm]  [Sun: 1.15 = log tau_Ross -8 of the 1D model]. None =
@@ -99,7 +99,7 @@ def main() -> None:
     # Number of rays (box in a star): 2 x n_mu x n_phi directions over the whole sphere (upwards and downwards),
     # e.g. 2 x 2 x 4 = 16; spherical adds n_tangent grazing rays. The radiative transfer cost is ~ proportional.
     # (Star in a box: global_n_rays above.)
-    n_mu = 2                     # Gauss-Legendre ray inclinations per hemisphere (spherical: at the box bottom)
+    n_mu = 2                     # Gauss-Legendre ray inclinations per hemisphere (spherical: at the surface, z = 0)
     n_phi = 8                      # Ray azimuths per inclination (spherical: must be even)
     n_tangent = 8                  # Spherical only: grazing (tangent) rays
     cfl = 0.4                      # Courant number of the explicit time step

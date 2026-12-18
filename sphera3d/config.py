@@ -105,7 +105,7 @@ class RunConfig:
     # with height, and n_tangent extra rays graze the upper layers): the geometric dilution of the radiation field
     # in extended atmospheres (giants, supergiants). For the Sun both agree; spherical costs ~2-3x more RT time.
     rt_geometry: str = "plane-parallel"
-    n_mu: int = 2                   # Gauss-Legendre inclinations per hemisphere (spherical: at the box bottom)
+    n_mu: int = 2                   # Gauss-Legendre inclinations per hemisphere (spherical: at the surface, z = 0)
     n_phi: int = 4                  # azimuths per inclination (spherical: must be even)
     n_tangent: int = 8              # spherical only: tangent rays (turning points spread evenly in height through the box)
 
