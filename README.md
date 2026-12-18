@@ -1,4 +1,4 @@
-# SPHERA — 1D Spherical / Plane-Parallel Opacity-Sampling Stellar Model Atmosphere Code
+# SPHERA — 1D/3D Spherical / Plane-Parallel Opacity-Sampling Stellar Model Atmosphere Code
 
 **SPHERA** (*Spherical Photospheric Equilibrium & Radiative-transfer Atmosphere Code*) is a Python/Numba/CUDA 1D LTE opacity-sampling (OS) stellar model atmosphere solver — spherical for giants, plane-parallel for dwarfs (automatically for $\log g \ge 4.0$) — inspired by MARCS and ATLAS9, built with modern atomic, molecular, continuum, and statistical-mechanics data.
 
