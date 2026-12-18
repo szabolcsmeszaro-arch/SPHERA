@@ -364,19 +364,6 @@ SPHERA/
     ├── atlas9_io.py                  # ATLAS9 (.atm) writer & validator
     └── marcs_io.py                   # MARCS (.mod) writer & validator
 ```
-
-### Files & Directories Kept Out of GitHub (`.gitignore`)
-Large external line lists, auto-generated caches and run outputs are not committed:
-- `gfall08oct17.dat` and `gfall08oct17_cache.npz`
-- `physics_data/` (auto-downloaded & compiled on first run)
-- `exomol_data/` (auto-downloaded & compiled on first run)
-- `atomic_cache/` (auto-generated per composition/resolution); `atomic_os_cells_<hash>/` holds on-demand per-cell tables (`SPHERA_ATOMIC_LAZY=0` builds the full grid instead); outdated folders are pruned automatically and all folders count toward `SPHERA_MAX_ATOMIC_CACHE_GB`
-- `.numba_cache/` (Numba JIT cache, one folder per version of the kernel code)
-- `.cupy_cache/` and `**/__pycache__/`
-- `original/`, `output/`, `spectra/`, `_verify_*/`, `*.atm`, `*.mod`, `*.pdf`, `*.png`, `*.zip`, `*.docx` (including the MARCS reference models used by the verification suite)
-- `verify_atmosphere.py` (local verification suite)
-- `*.log` (run logs) and `scratch/` (local scratch work)
-
 ---
 
 ## Literature References
