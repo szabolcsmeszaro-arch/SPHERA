@@ -179,6 +179,29 @@ On first run, SPHERA automatically downloads and caches:
 
 After the initial download, all subsequent runs work completely offline. `import sphera` itself downloads nothing and loads no physics data; the tables are loaded on first use.
 
+
+### 4. When Are the Opacity Caches Rebuilt?
+
+All opacity tables are cached on disk and reused across runs. A cache is rebuilt only when one of its inputs
+changes; everything else (in particular $T_{\mathrm{eff}}$ and $\log g$ within the same wavelength grid, `alpha_mlt`,
+`n_layers`, `geometry`, `mass_msun`, GPU/CPU) reuses it. "Wavelength grid" below means the resolving power `R`
+or crossing $T_{\mathrm{eff}} = 3500\text{ K}$, where the grid start moves between 130 nm and 91 nm.
+
+| Cache | Files | Rebuilt (or extended) when | Not affected by |
+|---|---|---|---|
+| **Atomic lines** | `atomic_cache/atomic_os_cells_<key>/` (one file per $(T, P)$ cell; full table `atomic_cache/atomic_os_cache_<key>.npz` with `SPHERA_ATOMIC_LAZY=0`) | **New key** (start empty) when any of these change: the composition (`M_H`, `alpha_M`, `C_M`, `O_M`), `vmicro`, the wavelength grid, `gfall08oct17.dat` (its size or modification time, so copying or touching the file also counts), or the hydrogen-line, Allard alkali, Barklem broadening or partition-function tables. **Extended**: within an existing key, cells a model needs for the first time are computed and added. | isotope ratios, molecule list, $T_{\mathrm{eff}}$ and $\log g$ (beyond the cells they need) |
+| **Molecular lines, ExoMolOP cross-sections** (H₂O, TiO, VO, C₃, HCN, C₂H₂) | `exomol_data/<mol>/os_cache_h5_v9_<grid>.npz` | the wavelength grid changes, or the downloaded `.h5`/`.pf` file changes (size or modification time) | composition, `vmicro` (not applied to these tables), isotope ratios |
+| **Molecular lines, line-list synthesis** (CO, OH, CN, CH, NH, SiO, SiH, MgH, CaH, FeH, ZrO, C₂, …) | `exomol_data/<mol>/os_cache_pb6_<grid>.npz` (`os_cache_nobroad_v4_*` with `pressure_broadening=False`); isotopologues in `exomol_data/<mol>/<isotopologue>/` | the wavelength grid or `vmicro` changes, the `.states`/`.trans`/`.pf` files change (size or modification time), the `.broad` files or the default broadening parameters change, or `pressure_broadening` is switched | composition, isotope ratios |
+| **Isotopologue blends** | `exomol_data/<mol>/os_iso_v12_<grid>_<mix>.npz` | the isotope ratios (`C12_C13`, `O16_O18`, `ti_isotopes`) change, or any of the tables above for that molecule changes; the individual isotopologue tables are reused, so only the cheap blend is redone | composition |
+| **Continuum** (41 channels) | `physics_data/cont_grid_<key>.npz` | the wavelength grid changes (it is saved only when the UV photodissociation data are complete; otherwise it is rebuilt in every run) | composition, `vmicro`, molecules, isotope ratios |
+| **Compiled physics tables** | `physics_data/compiled_*.npz` (partition functions, hydrogen-line profiles, Allard wings, Barklem broadening, UV photodissociation), `physics_data/*.cia.cache_v1.npz` (CIA), `gfall08oct17_cache.npz` (parsed line list) | the file is missing, or a SPHERA update changes its version (file name or stored build tag); the partition functions also when the molecule set changes or when `h5py` becomes available after a build without it; the parsed line list when `gfall08oct17.dat` changes (size or modification time) | model parameters |
+
+A new SPHERA version that changes how a table is computed uses a new version tag in the key or file name
+(e.g. `cont_v18`, `os_cache_pb6`, `os_iso_v12`, the atomic cache tag), so outdated caches are never reused; they are
+pruned automatically (with optional size limits via `SPHERA_MAX_ATOMIC_CACHE_GB`, `SPHERA_MAX_EXOMOL_CACHE_GB` and
+`SPHERA_MAX_CONT_CACHE_GB`). In a grid (`example_grid.py`, `reuse_tables=True`) the tables are additionally kept in
+memory between models with the same composition, `vmicro`, wavelength grid and molecule settings.
+
 ---
 
 ## Usage
