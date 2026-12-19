@@ -5,6 +5,7 @@ Atomic line opacities are read from gfall08oct17.dat; molecular opacities are
 automatically downloaded from the ExoMol database if not present locally.
 """
 
+import faulthandler
 import hashlib
 import io
 import os
@@ -103,14 +104,32 @@ def describe_environment(use_gpu: bool = True) -> List[str]:
     except ImportError:  # pragma: no cover - scipy is a hard dependency
         scipy_ver = "missing"
     lines = [f"[Setup] Python {platform.python_version()} ({sys.executable})"]
+    layer_txt = ""
+    n_threads = 0
     try:
         import numba
-        numba_txt = f"Numba {numba.__version__}: compiled CPU kernels on {numba.get_num_threads()} thread(s)"
+        n_threads = int(numba.get_num_threads())
+        numba_txt = f"Numba {numba.__version__}: compiled CPU kernels on {n_threads} thread(s)"
         has_numba = True
+        try:   # start Numba's thread pool now so the log names the threading layer actually used
+            from numba.np.ufunc.parallel import _launch_threads
+            _launch_threads()
+            layer_txt = f", threading layer '{numba.threading_layer()}'"
+        except Exception as exc:  # pragma: no cover - depends on the installed layers
+            layer_txt = f", threading layer not started ({type(exc).__name__}: {exc})"
     except ImportError:
         numba_txt = "Numba NOT installed: pure-Python kernels (very slow)"
         has_numba = False
-    lines.append(f"[Setup] NumPy {numpy.__version__} | SciPy {scipy_ver} | {numba_txt}")
+    lines.append(f"[Setup] NumPy {numpy.__version__} | SciPy {scipy_ver} | {numba_txt}{layer_txt}")
+    try:
+        n_cpu = len(os.sched_getaffinity(0))   # CPUs this process may use (Linux; respects taskset/cgroups)
+    except AttributeError:
+        n_cpu = os.cpu_count() or 0
+    if has_numba and n_cpu and n_threads > n_cpu:
+        lines.append(
+            f"[Setup] WARNING: {n_threads} Numba threads but only {n_cpu} CPUs available to this process; "
+            f"set cpu_cores <= {n_cpu}."
+        )
     if not use_gpu:
         lines.append("[Setup] Compute: CPU (use_gpu=False)")
     elif gpu_available():
@@ -249,6 +268,11 @@ def calculate_model_atmosphere(
     the host, where they would be needed during a model anyway.)
     """
     t_total_start = time.perf_counter()
+    if not faulthandler.is_enabled():
+        try:   # a crash inside compiled code (segmentation fault) then prints the Python call stack that led to it
+            faulthandler.enable()
+        except Exception:  # pragma: no cover - e.g. stderr without a file descriptor (some IDE consoles)
+            pass
     if work_dir is None:
         work_dir = SPHERA_HOME
     work_dir = os.path.abspath(work_dir)

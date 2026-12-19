@@ -141,6 +141,12 @@ Every length and time of the set-up that was chosen for the Sun is, by default (
   than 0.1% of the cells do. In the solar model the floor only holds some cells of the topmost layers (log tau_Ross
   below about -7, where downflows at the closed-for-inflow top expand and cool; at 128^3 ~10% of the top layer)
   and adds ~3e-8 of the radiated energy.
+* density floor: no cell may fall below 1% of its layer's horizontal mean density (`RHO_FLOOR_REL` in
+  `hydro.py`). At 128^3 the topmost layers (log tau_Ross < -6) carry supersonic flows (Mach up to 4), and a strong
+  downflow at the closed-for-inflow top can drain a cell to 1e-5 of the layer mean within a second; the
+  near-vacuum cell then heated beyond the tables and its radiation made its neighbours run away (128^3 Sun,
+  MUSCL, t = 1756 s). Mass is added at rest (momentum and specific internal energy kept, so the cell slows down);
+  it is reported as `mass_added_by_density_floor_fraction` in `summary.json` (~1e-11 of the box mass for the Sun).
 
 For the Sun the scale factors are 1 to within the accuracy of the 1D reference model (1.0000 +- 2e-4 for the
 default Teff 5777 K, log g 4.44; log g 4.436 gives 1.009). Values set explicitly are
@@ -613,10 +619,15 @@ re-implementation of any particular production code (Stagger: Nordlund 1982, Ste
 * The starting model is the 1D model with no convective flux; Teff first drops for ~5 min (to ~5200 K for the
   Sun) until convection is established, so the run should be long enough (default 60 min, Teff averaged over the
   last 30 min).
+* Teff is not converged with resolution. With the bottom fed from the 1D model's adiabat the Sun gives 5779-5789 K
+  at 64^3 (MUSCL or WENO5, 4 or 8 bins, 60 or 120 min) but 5738 +- 16 K at 128^3 (MUSCL, 25-50 min; WENO5
+  5710-5735 K), and the lowered top at 32^3 gives 5703-5719 K. The 1% spread is the 3D model's own uncertainty
+  for a given bottom entropy; `s_bottom` shifts it (about +6 K per +1e6 erg/g/K for the Sun, 64^3).
 * Closed bottom with a heating layer instead of an open, inflow/outflow boundary (see above): the lowest ~0.4 Mm
   are not realistic convection, and the deep part of the box should be taken as a buffer.
 * The top is closed for inflows: downflows at the top expand and cool, so the topmost layers (log tau_Ross below
-  about -7) are cooler than with a fully open top and partly held by the temperature floor.
+  about -7) are cooler than with a fully open top and partly held by the temperature floor; at 128^3 a few cells
+  of the top layers are held by the density floor (1% of the layer mean).
 * The binned upper atmosphere is not exactly in radiative equilibrium at the 1D structure (about 4% of the flux
   is lost above z = 0 at t = 0), a known limitation of 4-bin schemes.
 

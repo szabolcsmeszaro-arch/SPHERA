@@ -31,6 +31,8 @@ from typing import Any, Dict
 import numpy as np
 
 NG = 2  # ghost cells per side in z
+# relative density floor (apply_temperature_floor): no cell below this fraction of its layer's horizontal mean density
+RHO_FLOOR_REL = 1.0e-2
 
 
 def _vanleer(xp, a, b):
@@ -114,6 +116,7 @@ class Hydro3D:
         self.mz = xp.zeros((N, nx, ny))
         self.E = xp.zeros((N, nx, ny))
         self.floor_lr = self.floor_e = None                # temperature floor (set_temperature_floor)
+        self.floor_mass_added = xp.zeros(())               # mass added by the density floor, summed over columns [g/cm^2]
         # GPU + closed bottom: fused kernels (gpu_hydro.py, gpu_hydro_weno.py); use_fused = False: the array code
         from .gpu_ops import is_cupy
         self.use_fused = is_cupy(xp) and bottom == "closed"
@@ -342,7 +345,19 @@ class Hydro3D:
             return xp.zeros(())
         s = self.interior
         rho = self.rho[s]
-        e = (self.E[s] - 0.5 * (self.mx[s] ** 2 + self.my[s] ** 2 + self.mz[s] ** 2) / rho) / rho
+        m2 = self.mx[s] ** 2 + self.my[s] ** 2 + self.mz[s] ** 2
+        e = (self.E[s] - 0.5 * m2 / rho) / rho
+        # relative density floor: rho >= RHO_FLOOR_REL x the layer's mean. A strong downflow in the thin upper layers
+        # (log tau < -6) can drain a cell to near vacuum (1e-5 of the layer mean; the top is closed for inflows), which
+        # then heats beyond the tables and makes its neighbours run away (128^3 Sun at 1756 s). Mass is added at rest:
+        # momentum and specific internal energy are kept, so the cell's speed drops by rho_old / rho_new.
+        rho_min = RHO_FLOOR_REL * xp.mean(rho, axis=(1, 2), keepdims=True)
+        low = rho < rho_min
+        rho_new = xp.where(low, rho_min, rho)
+        self.floor_mass_added = self.floor_mass_added + xp.sum((rho_new - rho) * self.dz[s])
+        self.rho[s] = rho_new
+        self.E[s] = xp.where(low, 0.5 * m2 / rho_new + rho_new * e, self.E[s])
+        rho = rho_new
         de = xp.maximum(xp.interp(xp.log10(rho), self.floor_lr, self.floor_e) - e, 0.0)
         self.E[s] = self.E[s] + rho * de
         return xp.sum(rho * de * self.dz[s])

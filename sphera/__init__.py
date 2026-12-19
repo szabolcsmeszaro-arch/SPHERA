@@ -13,6 +13,11 @@ def _configure_numba_cache() -> None:
     Edits to other modules (solver, runner, I/O, GPU kernels, ...) keep the compiled cache, so only a change to
     kernel code or to what it depends on triggers a recompile. Base folder: ``SPHERA_NUMBA_CACHE_DIR`` or
     ``<repo>/.numba_cache``.
+
+    Numba < 0.56 stores the thread count (``NUMBA_NUM_THREADS``) inside each cached parallel kernel; running such a
+    kernel with more threads than it was compiled for crashes with a segmentation fault. With those versions the
+    folder name therefore also carries the thread count (``<hash>_t<threads>``), so each ``cpu_cores`` setting
+    gets its own compiled kernels.
     """
     import hashlib
     import os
@@ -49,6 +54,15 @@ def _configure_numba_cache() -> None:
             h.update(mod.encode("utf-8"))
             h.update(sources[mod])
         key = h.hexdigest()[:16]
+        try:
+            import numba
+            from numba.core import config as _nb_cfg
+
+            nb_ver = tuple(int(x) for x in re.findall(r"\d+", numba.__version__)[:2])
+            if nb_ver < (0, 56):
+                key += f"_t{int(_nb_cfg.NUMBA_NUM_THREADS)}"
+        except Exception:  # Numba missing or unusual version string: pure-Python kernels, no cache needed
+            pass
         base = os.environ.get("SPHERA_NUMBA_CACHE_DIR") or os.path.join(os.path.dirname(pkg_dir), ".numba_cache")
         cache_dir = os.path.join(base, key)
         os.makedirs(cache_dir, exist_ok=True)
@@ -61,7 +75,7 @@ def _configure_numba_cache() -> None:
         old = [
             os.path.join(base, d)
             for d in os.listdir(base)
-            if d != key and len(d) == 16 and all(c in "0123456789abcdef" for c in d)
+            if d != key and re.fullmatch(r"[0-9a-f]{16}(_t\d+)?", d)
         ]
         old.sort(key=os.path.getmtime, reverse=True)
         for path in old[2:]:

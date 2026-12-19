@@ -32,9 +32,9 @@ from sphera3d import MM, RunConfig, run_3d  # noqa: E402
 def main() -> None:
     """Configure the star, the box and the output, and run one 3D model."""
     # Stellar parameters (they also set the 1D SPHERA reference model used for the opacity binning and start)
-    teff = 5777                  # Effective temperature [K]
-    logg = 4.436                    # Surface gravity log10(g [cm/s^2]) at tau_Ross = 1
-    m_h = 0.0                     # Overall metallicity [M/H] [dex]
+    teff = 4286                  # Effective temperature [K]
+    logg = 1.66                    # Surface gravity log10(g [cm/s^2]) at tau_Ross = 1
+    m_h = -0.52                     # Overall metallicity [M/H] [dex]
     alpha_m = 0.0                  # Alpha-element enhancement [alpha/M] [dex]
     c_m = 0.0                      # Carbon abundance offset [C/M] [dex]
     o_m = None                     # Optional oxygen [O/M] [dex] (None = follows [alpha/M])
@@ -141,7 +141,7 @@ def main() -> None:
     # convective turnovers (Arcturus: ~3 weeks of stellar time, the same number of steps as the Sun's hour).
     # Star in a box: 40 global dynamical times sqrt(R^3 / G M) (snapshots every 5). A number is used as given, in s.
     t_end = None                   # Simulated stellar time [s]  [Sun: 3600]
-    run_time_factor = 2.0          # Multiplies the automatic run length (t_end = None) and snapshot interval:
+    run_time_factor = 1.0          # Multiplies the automatic run length (t_end = None) and snapshot interval:
                                    # 1.0 = default (Sun 60 min; star in a box 40 dynamical times), 2.0 = twice as long
     teff_average_fraction = 0.5    # Final Teff = time average over this last fraction of the run
     snapshot_every = None          # Simulated time between restart snapshots [s]  [Sun: 600]

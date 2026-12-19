@@ -15,7 +15,7 @@ import numpy as np
 from .backend import get_backend, sim_time_str, to_numpy, total_time_line
 from .config import MM, RT_GEOMETRY_AUTO_LOGG, RunConfig, make_z_grid
 from .eos_table import build_eos_table
-from .hydro import NG, Hydro3D
+from .hydro import NG, RHO_FLOOR_REL, Hydro3D
 from .initial import _adiabatic_extension, build_initial_stratification, top_extension, velocity_seed
 from .opacity_bins import build_binned_opacities, build_reference_model
 from .scaling import choose_model_type, resolve_setup, table_ranges
@@ -363,6 +363,12 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
             print(f"[3D] {'WARNING: ' if floor_frac > 1.0e-2 else ''}The temperature floor ({T_floor:.0f} K) added "
                   f"{100 * floor_frac:.3g}% of the radiated energy (gas cooling below the tables, e.g. in strong "
                   "expansions near the top)" + ("; the Teff is not reliable." if floor_frac > 1.0e-2 else "."))
+        # mass added by the relative density floor (cells drained below RHO_FLOOR_REL x their layer's mean), as a
+        # fraction of the box mass (this session; included in the mass drift)
+        rho_floor_frac = float(hydro.floor_mass_added) / mass0     # both summed over all columns
+        if rho_floor_frac > 1.0e-6:
+            print(f"[3D] The density floor ({RHO_FLOOR_REL:g} x the layer mean) added {rho_floor_frac:.3g} of the box "
+                  "mass (cells drained by strong downflows in the thin upper layers)")
         tt = np.asarray(hist["t"])
         sel = tt >= (1.0 - cfg.teff_average_fraction) * tt[-1]
         teff_arr = np.asarray(hist["teff"])[sel]
@@ -387,6 +393,7 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
             "rt_geometry": cfg.rt_geometry,
             "temperature_floor_K": T_floor,
             "energy_added_by_floor_fraction": floor_frac,
+            "mass_added_by_density_floor_fraction": rho_floor_frac,
             "auto_scaling": {"Hp_km": scale["Hp_cm"] / 1e5, "t_u_s": scale["t_u_s"], "f_L": scale["f_L"],
                              "f_t": scale["f_t"], "R1_Rsun": ref.R1 / 6.957e10, "automatic": scale["auto"],
                              "box_limited_by_curvature": scale["capped"], "warnings": scale["warnings"]},
