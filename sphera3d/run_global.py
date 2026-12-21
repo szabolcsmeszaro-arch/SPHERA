@@ -30,7 +30,7 @@ from .initial_global import (build_global_profile, estimate_interior, mlt_envelo
 from .opacity_bins import build_binned_opacities
 from .rt_global import GlobalRT
 from .scaling import resolve_global, table_ranges
-from .viz import FrameWriter, finish_video, input_summary, render_frame_global, video_streams
+from .viz import EXTRA_VIDEOS, FrameWriter, finish_video, input_summary, render_frame_global, video_streams
 
 SIGMA_SB = 5.670374419e-5
 L_SUN = 3.828e33
@@ -43,7 +43,9 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
                frame_index0: int, relax_dir: Optional[str] = None) -> dict:
     cfg, gi = resolve_global(cfg_user, ref)
     relax_dir = relax_dir or os.path.join(out, "png_relax")
+    extra_dir = os.path.join(out, "png_extra")
     os.makedirs(relax_dir, exist_ok=True)
+    os.makedirs(extra_dir, exist_ok=True)
     R1, GM, N, dx, half = gi["R1_cm"], gi["GM"], gi["N"], gi["dx_cm"], gi["half_cm"]
     t_dyn = gi["t_dyn_s"]
     r0 = float(cfg.core_radius) * R1
@@ -176,7 +178,13 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
     cnt_h = to_numpy(cnt)
     r_sh = (np.arange(n_sh) + 0.5) * dx
     n_full = min(n_sh, int(0.5 * N))                           # shells inside the inscribed sphere (complete)
+    r_sh_R1 = r_sh[:n_full] / R1
     i_core = int(math.ceil(r0 / dx))
+    cc_d = smp["centres"][NGG:NGG + N]
+    rI_safe = xp.maximum(rI, 1e-30)
+    xh_g = cc_d[:, None, None] / rI_safe
+    yh_g = cc_d[None, :, None] / rI_safe
+    zh_g = cc_d[None, None, :] / rI_safe
 
     total_t = cfg.t_end
     t_unit_s, t_unit = ((86400.0, "d") if total_t <= 3 * YEAR else (YEAR, "yr"))
@@ -236,12 +244,21 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
     frame = frame_index0
     t_print = time.time()
     writer = FrameWriter(cfg.frame_workers, render=render_frame_global,
-                         videos=video_streams(cfg, out, relax_pages=2, extra=False))
+                         videos=video_streams(cfg, out, relax_pages=2, extra=cfg.extra_movies_stride > 0))
     if writer.background:
         print(f"[3D] Drawing PNG frames in {writer.workers} background process(es)")
     title = f"SPHERA-3D star-in-a-box {cfg.run_name}"
     frame_subtitle = (input_summary(cfg, "star-in-box", L_tuned_lsun=L_in / L_SUN) if controlled else
                       input_summary(cfg, "star-in-box", s_bottom=float(cfg.s_bottom), s_source="set"))
+    from .viz_extra import (
+        GlobalExtraExtractor,
+        render_cutaway_global_frame,
+        render_hovmoller_global_frame,
+        render_phase_frame,
+        render_tomography_global_frame,
+    )
+    extra_ext = (GlobalExtraExtractor(xp, opa, ref, N, dx, R1, GM, r0)
+                 if cfg.extra_movies_stride > 0 else None)
     # relaxation diagnostics (relax.py): samples of the history, criteria, pages, report; run_until_relaxed stops
     from .relax import RelaxTracker, global_sample, render_relax_page
     relax_mode = bool(cfg.run_until_relaxed)
@@ -316,7 +333,34 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
         wJ = xp.exp(-tmin / 0.3)
         k_thin = chi * esc
         k_b = 4.0 * math.pi * (wJ * k_thin + (1.0 - wJ) * xp.minimum(k_thin, 2.0 / (xp.maximum(chi, 1e-300) * dx * dx)))
-        return Q, L_out, (k_b, S, cv), rho * cv * T, tmin[0]
+        return Q, L_out, (k_b, S, cv), rho * cv * T, tmin[0], chi
+
+    def shell_profiles(prims, Q_eff, L_out: float) -> dict:
+        """Radial shell luminosity & velocity profiles inside the inscribed sphere (for the global Hovmöller movie)."""
+        rho, vx, vy, vz, e, P = prims[0], prims[1], prims[2], prims[3], prims[4], prims[5]
+        vr = vx * xh_g + vy * yh_g + vz * zh_g
+        h = e + P / rho
+        mf = rho * vr
+        v2 = vx * vx + vy * vy + vz * vz
+        cnt_s = xp.maximum(cnt, 1.0)
+        rows = xp.stack([
+            xp.bincount(ir, weights=Q_eff.ravel(), minlength=n_sh),
+            xp.bincount(ir, weights=rho.ravel(), minlength=n_sh) / cnt_s,
+            xp.bincount(ir, weights=mf.ravel(), minlength=n_sh) / cnt_s,
+            xp.bincount(ir, weights=h.ravel(), minlength=n_sh) / cnt_s,
+            xp.bincount(ir, weights=(mf * h).ravel(), minlength=n_sh) / cnt_s,
+            xp.bincount(ir, weights=(0.5 * rho * v2 * vr).ravel(), minlength=n_sh) / cnt_s,
+        ])
+        host = to_numpy(rows)
+        Q_sum, rho_m, mf_m, h_m, mfh_m, kin_m = (host[i] for i in range(6))
+        qV = Q_sum * (dx ** 3)
+        above = np.concatenate([np.cumsum(qV[::-1])[::-1][1:], [0.0]])
+        L_rad = (float(L_out) + above + 0.5 * qV)[:n_full]
+        area = 4.0 * math.pi * r_sh[:n_full] ** 2
+        L_conv = area * (mfh_m[:n_full] - mf_m[:n_full] * h_m[:n_full])
+        L_kin = area * kin_m[:n_full]
+        vr_mean = mf_m[:n_full] / np.maximum(rho_m[:n_full], 1e-300)
+        return {"L_rad": L_rad, "L_conv": L_conv, "L_kin": L_kin, "vr_mean": vr_mean}
 
     def radius_teff(T_shell, L_out):
         """R* where <T>(r) = (L/(4 pi sigma r^2))^1/4, searched outwards from the core; Teff."""
@@ -339,7 +383,7 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
                 return r_sh[i - 1] + lt_shell[i - 1] / (lt_shell[i - 1] - lt_shell[i]) * dx
         return float("nan")
 
-    def submit_frame(prims, t_now):
+    def submit_frame(prims, chi, S, t_now):
         nonlocal frame
         rho, vx, vy, vz, T = prims[0], prims[1], prims[2], prims[3], prims[6]
         cc = smp["centres"][NGG:NGG + N]
@@ -356,6 +400,24 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
             for p in range(1, tracker.n_pages + 1):
                 writer.submit_with(render_relax_page, os.path.join(relax_dir, f"relax{p}_{frame:05d}.png"), p, d, t_now,
                                    title, cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, subtitle=frame_subtitle)
+        if extra_ext is not None and frame % cfg.extra_movies_stride == 0:
+            extra = extra_ext.extract(prims, chi, S)
+            teff_now = (float(hist_now["teff"][-1]) if (len(hist_now["teff"]) and math.isfinite(hist_now["teff"][-1]))
+                        else (float(hist_now["teff_c"][-1]) if len(hist_now["teff_c"]) else float("nan")))
+            writer.submit_with(render_tomography_global_frame, os.path.join(extra_dir, f"tomo_{frame:05d}.png"),
+                               t_now, extra["tomo"], extra_ext.lat, extra_ext.lon, teff_now, cfg.teff, title,
+                               cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle)
+            writer.submit_with(render_cutaway_global_frame, os.path.join(extra_dir, f"cube_{frame:05d}.png"),
+                               t_now, extra["cube"], teff_now, cfg.teff, title,
+                               cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle)
+            hov = tracker.hovmoller_data()
+            if hov is not None:
+                writer.submit_with(render_hovmoller_global_frame, os.path.join(extra_dir, f"hov_{frame:05d}.png"),
+                                   t_now, r_sh_R1, hov, L_in, r0 / R1, teff_now, cfg.teff, title,
+                                   cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle)
+            writer.submit_with(render_phase_frame, os.path.join(extra_dir, f"phase_{frame:05d}.png"),
+                               t_now, extra["phase"], teff_now, cfg.teff, title,
+                               cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle, True)
         frame += 1
 
     def record(prims, L_out_v, tau_c, extra_scalars):
@@ -389,7 +451,7 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
         while t < cfg.t_end - t_tol:
             prims_all = hydro.primitives()
             prims = [a[I] for a in prims_all]
-            Q, L_rt_v, coup, rcT, tau_c = radiation(prims)
+            Q, L_rt_v, coup, rcT, tau_c, chi = radiation(prims)
             rate = float(hydro.max_rate(prims_all))
             if not math.isfinite(rate):
                 raise FloatingPointError(f"non-finite state at step {step}, t = {t / t_unit_s:.4g} {t_unit}")
@@ -450,17 +512,19 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
                 hydro.de_core = min(max(hydro.de_core + (dt / t_ctrl) * (L_in - L_rad_s) / L_in * e_th_c,
                                         -0.5 * e_th_c), 0.5 * e_th_c)
             hist["de_core"].append(hydro.de_core / e_th_c)
-            if tracker.due(t):                        # relaxation sample (latest history entry)
-                tracker.add(t, global_sample(hist))
+            if tracker.due(t):                        # relaxation sample (latest history entry + shell profiles)
+                sh_prof = shell_profiles(prims, Q_eff, L_out) if extra_ext is not None else None
+                tracker.add(t, global_sample(hist, prof=sh_prof))
                 if relax_mode and tracker.last_eval["relaxed"]:
                     relax_stop = True
                     print(f"[3D] Relaxed at t = {sim_time_str(t)} after {tracker.n_turn:.2f} turnovers: all criteria "
                           "met over the test window; the run stops after this step")
             tracker.advance(dt)
             if t >= next_png - t_tol and next_png < cfg.t_end - t_tol:
-                submit_frame(prims, t)
+                submit_frame(prims, chi, coup[1], t)
                 k_png += 1
                 next_png = k_png * cfg.png_every
+            del chi
             hydro.step(dt, Q_eff)
             floor_added = hydro.apply_temperature_floor()
             E_out_total += L_out * dt
@@ -469,8 +533,10 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
             step += 1
             if tracker.snapshot_due(k_snap, cfg.snapshots_per_turnover) or t >= cfg.t_end - t_tol or relax_stop:
                 p = [to_numpy(a) for a in hydro.interior_primitives()]
+                ne = eos_tab.electron_density(p[0], p[4])      # n_e [cm^-3] from the EOS table (spectral synthesis)
                 np.savez(os.path.join(snap_dir, f"snap_{int(round(t)):012d}s.npz"), rho=p[0], vx=p[1], vy=p[2], vz=p[3],
                          e=p[4], T=p[6], P=p[5], t=t, step=step, x_R1=c_r1, hist=json.dumps(hist),
+                         **({} if ne is None else {"ne": ne}),
                          de_core=hydro.de_core, **tracker.state())
                 k_snap = tracker.next_snapshot_mark(cfg.snapshots_per_turnover)
             if time.time() - t_print > 30.0:
@@ -494,7 +560,7 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
         E_floor_total += float(ex[0])
         hist["Lrt_ratio"].append(float(ex[1]) / L_in)
         if (cfg.n_frames is not None and next_png >= cfg.t_end - t_tol) or relax_stop:
-            submit_frame(prims, t)
+            submit_frame(prims, rad_end[5], rad_end[2][1], t)
         # relaxation report: over the Teff averaging window (fixed run length) or over the last test window
         # (run_until_relaxed: that window then is also the averaging window of the summary and the 1D files)
         rx_ev, rx_mode = None, "fixed run length"
@@ -544,6 +610,12 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
                              cfg.video_fps, cfg.video_crf, f"relax{pg}_*.png")
             if v:
                 relax_mp4.append(v)
+        extra_mp4 = {}                               # additional time-evolving 3D diagnostic videos (viz_extra.py)
+        for key, stem, pre in EXTRA_VIDEOS:
+            v = finish_video(streamed, pre, extra_dir, os.path.join(out, f"{cfg.run_name}_{stem}.mp4"),
+                             cfg.video_fps, cfg.video_crf, f"{pre}_*.png")
+            if v:
+                extra_mp4[key] = v
         try:                                         # MARCS / ATLAS9 files of the shell-averaged 3D model
             from .export1d import export_global
             avg1d = export_global(cfg, out, snap_dir, ref, opa, abund, eos_solver, GM, prof["GM_point"], dx,
@@ -588,6 +660,7 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
             "wall_time_s": round(time.time() - t_wall0, 1), "backend": backend_desc, "video": mp4,
             "relaxation": tracker.summary(rx_ev, rx_mode) if rx_ev is not None else None,
             "relaxation_videos": relax_mp4,
+            "extra_videos": extra_mp4,
             "model_1d_average": avg1d,
             "structure_plot_1d_vs_3d": struct_png,
             "config": {k: (list(v) if isinstance(v, tuple) else v) for k, v in asdict(cfg).items()},
@@ -606,6 +679,8 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
         print(f"[3D] Video: {mp4}\n[3D] Frames: {png_dir}\n[3D] Summary: {os.path.join(out, 'summary.json')}")
         if relax_mp4:
             print(f"[3D] Relaxation pages: {relax_dir}\n[3D] Relaxation videos: " + ", ".join(relax_mp4))
+        if extra_mp4:
+            print(f"[3D] Extra diagnostic frames: {extra_dir}\n[3D] Extra videos: " + ", ".join(extra_mp4.values()))
         from .run import _print_1d_files
         _print_1d_files(avg1d)
         if struct_png:

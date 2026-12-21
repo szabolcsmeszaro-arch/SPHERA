@@ -37,12 +37,28 @@ class EOSTable:
     logP: np.ndarray      # (n_rho, n_e) log10 P_gas [dyn/cm^2]
     gamma1: np.ndarray    # (n_rho, n_e)
     s: Optional[np.ndarray] = None   # (n_rho, n_e) specific entropy [erg/g/K] (host array; NaN where unknown)
+    logne: Optional[np.ndarray] = None   # (n_rho, n_e) log10 electron density [cm^-3] (host array; for snapshots)
 
     # ------------------------------------------------------------------ device copies + lookup
     def to_device(self, xp: Any) -> "EOSTable":
         """Return a copy whose tables live on the array backend ``xp``."""
         return EOSTable(self.lrho, self.le, self.e_off, xp.asarray(self.T), xp.asarray(self.logP), xp.asarray(self.gamma1),
-                        self.s)
+                        self.s, self.logne)
+
+    # ------------------------------------------------------------------ electron density (host side)
+    def electron_density(self, rho, e):
+        """Electron number density n_e [cm^-3] at (rho, e) (NumPy, bilinear in log n_e like ``lookup``), or None if
+        the table has none (built before 2026-12-21)."""
+        if self.logne is None:
+            return None
+        rho = np.asarray(rho, dtype=np.float64)
+        e = np.asarray(e, dtype=np.float64)
+        x = np.clip((np.log10(np.maximum(rho, 1e-300)) - self.lrho[0]) / (self.lrho[1] - self.lrho[0]), 0.0, len(self.lrho) - 1.000001)
+        y = np.clip((np.log10(np.maximum(e + self.e_off, 1.0)) - self.le[0]) / (self.le[1] - self.le[0]), 0.0, len(self.le) - 1.000001)
+        i, j = x.astype(np.int64), y.astype(np.int64)
+        fx, fy = x - i, y - j
+        t = self.logne
+        return 10.0 ** ((1.0 - fx) * ((1.0 - fy) * t[i, j] + fy * t[i, j + 1]) + fx * ((1.0 - fy) * t[i + 1, j] + fy * t[i + 1, j + 1]))
 
     # ------------------------------------------------------------------ entropy (host side)
     def entropy(self, rho, e):
@@ -134,6 +150,8 @@ class EOSTable:
     def save(self, path: str) -> None:
         tmp = path + ".tmp.npz"
         extra = {} if self.s is None else {"s": self.s}
+        if self.logne is not None:
+            extra["logne"] = self.logne
         np.savez(tmp, lrho=self.lrho, le=self.le, e_off=self.e_off, T=self.T, logP=self.logP, gamma1=self.gamma1, **extra)
         os.replace(tmp, path)
 
@@ -141,7 +159,7 @@ class EOSTable:
     def load(path: str) -> "EOSTable":
         with np.load(path) as z:
             return EOSTable(z["lrho"], z["le"], float(z["e_off"]), z["T"], z["logP"], z["gamma1"],
-                            z["s"] if "s" in z.files else None)
+                            z["s"] if "s" in z.files else None, z["logne"] if "logne" in z.files else None)
 
 
 def build_eos_table(
@@ -155,7 +173,7 @@ def build_eos_table(
     from sphera.eos_chemistry import EOSSolver
 
     key_src = (np.asarray(abund.ratio_to_h, dtype=np.float64).tobytes()
-               + repr((logT_range, dlogT, logP_range, dlogP, logrho_range, n_rho, n_e, "eos3d_v6")).encode())
+               + repr((logT_range, dlogT, logP_range, dlogP, logrho_range, n_rho, n_e, "eos3d_v7")).encode())
     key = hashlib.sha1(key_src).hexdigest()[:16]
     path = os.path.join(cache_dir, f"eos3d_{key}.npz") if cache_dir else None
     if path and os.path.exists(path):
@@ -175,6 +193,7 @@ def build_eos_table(
     rho = np.array([s.rho for s in sts]).reshape(shape)
     u = np.array([s.u_spec for s in sts]).reshape(shape)
     g1 = np.array([s.gamma_1 for s in sts]).reshape(shape)
+    lne = np.log10(np.maximum(np.array([s.n_e for s in sts], dtype=np.float64).reshape(shape), 1e-300))
     ok &= np.isfinite(rho) & np.isfinite(u) & np.isfinite(g1) & (rho > 0) & (g1 > 1.0)
     s_TP = _entropy_on_TP(lT, lP, rho, u, ok, abund)
 
@@ -183,6 +202,7 @@ def build_eos_table(
     lP_tr = np.full((len(lT), n_rho), np.nan)
     u_tr = np.full((len(lT), n_rho), np.nan)
     g1_tr = np.full((len(lT), n_rho), np.nan)
+    ne_tr = np.full((len(lT), n_rho), np.nan)
     s_tr = np.full((len(lT), n_rho), np.nan)
     for it in range(len(lT)):
         m = ok[it]
@@ -190,11 +210,12 @@ def build_eos_table(
             continue
         lr = np.log10(rho[it, m])
         o = np.argsort(lr)
-        lr, lpp, uu, gg = lr[o], lP[m][o], u[it, m][o], g1[it, m][o]
+        lr, lpp, uu, gg, nn = lr[o], lP[m][o], u[it, m][o], g1[it, m][o], lne[it, m][o]
         inside = (lrho_t >= lr[0]) & (lrho_t <= lr[-1])
         lP_tr[it, inside] = np.interp(lrho_t[inside], lr, lpp)
         u_tr[it, inside] = np.interp(lrho_t[inside], lr, uu)
         g1_tr[it, inside] = np.interp(lrho_t[inside], lr, gg)
+        ne_tr[it, inside] = np.interp(lrho_t[inside], lr, nn)
         ms = np.isfinite(s_TP[it, m][o])
         if ms.sum() >= 2:
             lrs, ss = lr[ms], s_TP[it, m][o][ms]
@@ -209,6 +230,7 @@ def build_eos_table(
     T_tab = np.empty((n_rho, n_e))
     lP_tab = np.empty((n_rho, n_e))
     g1_tab = np.empty((n_rho, n_e))
+    ne_tab = np.empty((n_rho, n_e))                     # log10 n_e (snapshots: for spectral synthesis codes)
     s_tab = np.full((n_rho, n_e), np.nan)
     lT_lo, lT_hi = float(lT[0]) - 0.3, float(lT[-1]) + 0.3        # bounds of the continuation beyond the columns
     for ir in range(n_rho):
@@ -244,6 +266,7 @@ def build_eos_table(
         T_tab[ir] = 10.0 ** np.clip(lT_row, lT_lo, lT_hi)
         lP_tab[ir] = lP_row
         g1_tab[ir] = np.interp(le_t, le_c, g_c)                # Gamma_1: the column's end values beyond it
+        ne_tab[ir] = np.interp(le_t, le_c, ne_tr[m, ir])        # log n_e: likewise
         s_c = s_tr[m, ir]
         ms = np.isfinite(s_c)
         if ms.sum() >= 2:                                  # entropy: no clamping outside the known e range
@@ -256,8 +279,9 @@ def build_eos_table(
         for ir in np.where(bad)[0]:
             src = good[np.argmin(np.abs(good - ir))]
             T_tab[ir], lP_tab[ir], g1_tab[ir] = T_tab[src], lP_tab[src] + (lrho_t[ir] - lrho_t[src]), g1_tab[src]
+            ne_tab[ir] = ne_tab[src] + (lrho_t[ir] - lrho_t[src])    # n_e ~ rho at a fixed ionisation
 
-    table = EOSTable(lrho_t, le_t, e_off, T_tab, lP_tab, g1_tab, s_tab)
+    table = EOSTable(lrho_t, le_t, e_off, T_tab, lP_tab, g1_tab, s_tab, ne_tab)
     if path:
         os.makedirs(cache_dir, exist_ok=True)
         table.save(path)

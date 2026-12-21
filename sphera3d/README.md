@@ -94,16 +94,16 @@ Every run writes into `<out_root>/<run_name>/` (default `sphera3d/runs/<run_name
 | `png/frame_NNNNN.png` | Individual main-movie frames |
 | `<run_name>_relax1.mp4` … `_relax3.mp4` | Relaxation diagnostic movies (3 pages for box-in-a-star; 2 pages for star-in-a-box) |
 | `png_relax/relaxP_NNNNN.png` | Individual relaxation diagnostic pages |
-| `<run_name>_tomography.mp4` | Optical-depth tomography movie ($T$ & $v_z$ at $\log_{10}\tau_\mathrm{Ross} = -2, 0, +1, +3$; box-in-a-star) |
-| `<run_name>_cutaway3d.mp4` | 3D cutaway box + $\tau_\mathrm{Ross} = 1$ optical-surface relief movie (box-in-a-star) |
-| `<run_name>_hovmoller.mp4` | Time–height (Hovmöller) wave, convective-flux, and radial-oscillation movie (box-in-a-star) |
-| `<run_name>_T_tau_phase.mp4` | 2D $T$–$\log_{10}\tau_\mathrm{Ross}$ phase-space density movie with upflow/downflow split (box-in-a-star) |
+| `<run_name>_tomography.mp4` | Optical-depth tomography movie ($T$ & $v_z$ on 4 $\log_{10}\tau_\mathrm{Ross}$ planes for box; full-sphere Mollweide $T$ & $v_r$ maps for global) |
+| `<run_name>_cutaway3d.mp4` | 3D cutaway (box or spherical octant cutaway) + 3D $\tau_\mathrm{Ross} = 1$ optical-surface relief movie |
+| `<run_name>_hovmoller.mp4` | Time–height / time–radius (Hovmöller) wave, convective flux/luminosity, and radial-oscillation movie |
+| `<run_name>_T_tau_phase.mp4` | 2D $T$–$\log_{10}\tau_\mathrm{Ross}$ phase-space density movie with upflow/downflow (outflow/inflow) split |
 | `png_extra/{tomo,cube,hov,phase}_NNNNN.png` | Individual extra diagnostic movie frames |
 | `video_parts/*.partNNN.mp4` | Live fragmented MP4 streams written during the run and losslessly joined at the end |
 | `<run_name>_3d_average.mod` | Time- and space-averaged $\langle\mathrm{3D}\rangle$ model in MARCS format |
 | `<run_name>_3d_average.atm` | Time- and space-averaged $\langle\mathrm{3D}\rangle$ model in ATLAS9 format |
 | `<run_name>_structure_1d_vs_3d.png` | 8-panel comparison of the 1D SPHERA reference model against the $\langle\mathrm{3D}\rangle$ average |
-| `snapshots/snap_NNNNNNNs.npz` | Full 3D restart snapshots (`rho`, `vx`, `vy`, `vz`, `e`, `T`, `P`, grid, `hist`, `P_bot`, `rx_*`) |
+| `snapshots/snap_NNNNNNNs.npz` | Full 3D restart snapshots (`rho`, `vx`, `vy`, `vz`, `e`, `T`, `P`, `ne` = electron density [cm^-3] from the EOS table, grid, `hist`, `P_bot`, `rx_*`) |
 | `summary.json` | Machine-readable run summary ($T_\mathrm{eff}$, fluxes, scaling, re-centring log, relaxation status, paths, full config) |
 | `run.log` | Complete mirrored stdout log |
 
@@ -121,7 +121,7 @@ Expensive microphysics tables are built once and shared across all runs with mat
   1. **Top-left:** Vertical emergent bolometric intensity $I(\mu = 1)$ (`afmhot`) with RMS intensity contrast $\delta I_\mathrm{rms}$.
   2. **Top-middle:** Vertical slice ($y = 0$) of $\log_{10} T$ (`magma`), overlaid with the $\tau_\mathrm{Ross} = 1$ optical surface contour and velocity quiver arrows.
   3. **Top-right & bottom-right:** $T_\mathrm{eff}(t)$ (with nominal 1D $T_\mathrm{eff}$ reference) and velocity evolution ($v_\mathrm{rms}$ and surface $v_{z,\mathrm{rms}}$).
-* **Extra diagnostic movies (`viz_extra.py`):** Enabled by default (`extra_movies_stride = 1`; set `0` to disable) for box-in-a-star runs. All four movies reuse a single GPU/CPU optical-depth pass per frame and transfer only compact 2D slices/histograms to background worker processes.
+* **Extra diagnostic movies (`viz_extra.py`):** Enabled by default (`extra_movies_stride = 1`; set `0` to disable) for both box-in-a-star and global star-in-a-box runs. All four movies reuse a single GPU/CPU optical-depth pass per frame and transfer only compact 2D slices/histograms to background worker processes.
 * **Streaming encoding (`VideoStreams`):** By default (`video_streaming = True`), each movie is piped to an open `ffmpeg` H.264 process as soon as a frame finishes rendering, writing playable fragmented MP4 segments (`video_parts/*.partNNN.mp4`). At run completion—or even if interrupted—the parts are concatenated without re-encoding (`-c copy -movflags +faststart`). If streaming fails or is disabled, `ffmpeg` encodes directly from the PNGs at the end.
 
 ---

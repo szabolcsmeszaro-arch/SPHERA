@@ -589,7 +589,11 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
             if tracker.snapshot_due(k_snap, cfg.snapshots_per_turnover) or t >= cfg.t_end - 1e-9 or relax_stop:
                 p = [to_numpy(a) for a in hydro.interior_primitives()]
                 snap = os.path.join(snap_dir, f"snap_{int(round(t)):07d}s.npz")
+                # n_e [cm^-3] from the EOS table (for spectral synthesis codes; absent with a table built before
+                # 2026-12-21)
+                ne = eos_tab.electron_density(p[0], p[4])
                 np.savez(snap, rho=p[0], vx=p[1], vy=p[2], vz=p[3], e=p[4], T=p[6], P=p[5], t=t, step=step,
+                         **({} if ne is None else {"ne": ne}),
                          z=z, x=x, y=y, hist=json.dumps(hist), P_bot=np.asarray(hydro.P_bot, dtype=np.float64),
                          **tracker.state())
                 k_snap = tracker.next_snapshot_mark(cfg.snapshots_per_turnover)

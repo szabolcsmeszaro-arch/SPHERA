@@ -627,19 +627,36 @@ class RelaxTracker:
         return d
 
     def hovmoller_data(self) -> Optional[dict]:
-        """Compact copy of time-height profiles for the Hovmöller wave & flux evolution movie."""
-        if self.model != "box-in-star" or len(self.t) < 2 or not self.prof.get("F_rad"):
+        """Compact copy of time-height (box) or time-radius (global) profiles for the Hovmöller movie."""
+        if len(self.t) < 2:
+            return None
+        if self.model == "box-in-star":
+            if not self.prof.get("F_rad"):
+                return None
+            out = {
+                "t": np.asarray(self.t, dtype=np.float64),
+                "F_top": np.asarray(self.scal["F_top"], dtype=np.float64),
+                "z_tau1": np.asarray(self.scal.get("z_tau1", [np.nan] * len(self.t)), dtype=np.float64),
+                "F_rad": np.asarray(self.prof["F_rad"], dtype=np.float64),
+                "F_conv": np.asarray(self.prof["F_conv"], dtype=np.float64),
+                "F_kin": np.asarray(self.prof["F_kin"], dtype=np.float64),
+            }
+            if "vz_mean" in self.prof and len(self.prof["vz_mean"]) == len(self.t):
+                out["vz_mean"] = np.asarray(self.prof["vz_mean"], dtype=np.float64)
+            return out
+        if not self.prof.get("L_rad"):
             return None
         out = {
             "t": np.asarray(self.t, dtype=np.float64),
-            "F_top": np.asarray(self.scal["F_top"], dtype=np.float64),
-            "z_tau1": np.asarray(self.scal.get("z_tau1", [np.nan] * len(self.t)), dtype=np.float64),
-            "F_rad": np.asarray(self.prof["F_rad"], dtype=np.float64),
-            "F_conv": np.asarray(self.prof["F_conv"], dtype=np.float64),
-            "F_kin": np.asarray(self.prof["F_kin"], dtype=np.float64),
+            "L_ratio": np.asarray(self.scal.get("L_ratio", [np.nan] * len(self.t)), dtype=np.float64),
+            "R_ratio": np.asarray(self.scal.get("R_ratio", [np.nan] * len(self.t)), dtype=np.float64),
+            "Rc_ratio": np.asarray(self.scal.get("Rc_ratio", [np.nan] * len(self.t)), dtype=np.float64),
+            "L_rad": np.asarray(self.prof["L_rad"], dtype=np.float64),
+            "L_conv": np.asarray(self.prof["L_conv"], dtype=np.float64),
+            "L_kin": np.asarray(self.prof["L_kin"], dtype=np.float64),
         }
-        if "vz_mean" in self.prof and len(self.prof["vz_mean"]) == len(self.t):
-            out["vz_mean"] = np.asarray(self.prof["vz_mean"], dtype=np.float64)
+        if "vr_mean" in self.prof and len(self.prof["vr_mean"]) == len(self.t):
+            out["vr_mean"] = np.asarray(self.prof["vr_mean"], dtype=np.float64)
         return out
 
     def _flux_dev_series(self):
@@ -655,12 +672,15 @@ class RelaxTracker:
         return 3 if self.model == "box-in-star" else 2
 
 
-def global_sample(hist) -> dict:
-    """Relaxation sample of a star-in-a-box model from its latest history entry."""
+def global_sample(hist, prof: Optional[Dict[str, np.ndarray]] = None) -> dict:
+    """Relaxation sample of a star-in-a-box model from its latest history entry (and optional radial shell profiles)."""
     g = lambda k: float(hist[k][-1]) if hist.get(k) else float("nan")    # noqa: E731
-    return {"scal": {"teff": g("teff"), "teff_c": g("teff_c"), "L_ratio": g("L_ratio"), "Lcore_ratio": g("Lcore_ratio"),
-                     "R_ratio": g("R_ratio"), "Rc_ratio": g("Rc_ratio"), "vrms": g("vrms"), "mass": g("mass"),
-                     "v_turn": g("vrms")}}
+    out = {"scal": {"teff": g("teff"), "teff_c": g("teff_c"), "L_ratio": g("L_ratio"), "Lcore_ratio": g("Lcore_ratio"),
+                    "R_ratio": g("R_ratio"), "Rc_ratio": g("Rc_ratio"), "vrms": g("vrms"), "mass": g("mass"),
+                    "v_turn": g("vrms")}}
+    if prof:
+        out["prof"] = prof
+    return out
 
 
 # ====================================================================== pages

@@ -33,9 +33,9 @@ from sphera3d import MM, RunConfig, run_3d  # noqa: E402
 def main() -> None:
     """Configure the star, the box and the output, and run one 3D model."""
     # Stellar parameters (they also set the 1D SPHERA reference model used for the opacity binning and start)
-    teff = 5777                  # Effective temperature [K]
-    logg = 4.436                    # Surface gravity log10(g [cm/s^2]) at tau_Ross = 1
-    m_h = 0.0                     # Overall metallicity [M/H] [dex]
+    teff = 4286                  # Effective temperature [K]
+    logg = 1.66                    # Surface gravity log10(g [cm/s^2]) at tau_Ross = 1
+    m_h = -0.52                     # Overall metallicity [M/H] [dex]
     alpha_m = 0.0                  # Alpha-element enhancement [alpha/M] [dex]
     c_m = 0.0                      # Carbon abundance offset [C/M] [dex]
     o_m = None                     # Optional oxygen [O/M] [dex] (None = follows [alpha/M])
@@ -51,7 +51,7 @@ def main() -> None:
     # Fixed star/opacity settings
     vmicro = 1.5                   # Microturbulent velocity [km/s] (only for the line opacities of the binning)
     mass_msun = 1.0                # Stellar mass [Msun] (sets R1 and the radial gravity g(r) = G M / r^2)
-    c12_c13 = 89.0                 # Carbon isotopic ratio 12C/13C (89.0 = solar)
+    c12_c13 = 7.4                 # Carbon isotopic ratio 12C/13C (89.0 = solar)
     o16_o18 = 500.0                # Oxygen isotopic ratio 16O/18O (500.0 = solar)
     resolving_power = 20000.0      # Opacity-sampling resolution used to build the binned opacities
     n_opacity_bins = 8             # Number of opacity bins (wavelengths grouped by formation depth; edges evenly
@@ -177,7 +177,7 @@ def main() -> None:
     relax_teff_tol = 0.002         # Teff steady: no trend beyond 2 sigma or this x Teff
     relax_flux_tol = 0.05          # Total energy flux constant with depth within this fraction
     relax_frame_stride = 1         # Relaxation pages with every n-th frame (0 = none)
-    run_name = "Sun"            # Output folder name: <output_dir>/<run_name>/
+    run_name = "Arcturus"            # Output folder name: <output_dir>/<run_name>/
 
     # PNG frames and video
     n_frames = 600                 # Number of PNG frames (= video frames), evenly spaced in time from t = 0 to the

@@ -727,8 +727,17 @@ def video_streams(cfg, out: str, relax_pages: int, extra: bool = True):
 
 
 def finish_video(streamed: dict, prefix: str, png_dir: str, mp4: str, fps: int, crf: int, pattern: str) -> str:
-    """The streamed video of prefix, or (streaming off or failed) the video encoded now from the PNG frames."""
-    return streamed.get(prefix) or make_video(png_dir, mp4, fps, crf, pattern=pattern)
+    """The streamed video of prefix, or (streaming off or failed) the video encoded now from the PNG frames; '' if
+    that fails too (e.g. imageio-ffmpeg not installed): the run still writes its summary and 1D files (until
+    2026-12-21 the error ended the run there)."""
+    if streamed.get(prefix):
+        return streamed[prefix]
+    try:
+        return make_video(png_dir, mp4, fps, crf, pattern=pattern)
+    except Exception as exc:
+        print(f"[3D] WARNING: the video {os.path.basename(mp4)} could not be made ({type(exc).__name__}: {exc}); "
+              "the PNG frames are kept (pip install imageio-ffmpeg)", flush=True)
+        return ""
 
 
 def make_video(png_dir: str, mp4_path: str, fps: int = 12, crf: int = 20, pattern: str = "frame_*.png") -> str:
