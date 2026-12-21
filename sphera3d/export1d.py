@@ -48,7 +48,8 @@ def rosseland_bins(opa, T, P):
 
 
 def _reference_profiles(ref):
-    """The 1D reference model sorted by log tau_Ross (top first), with its Rosseland opacity dtau/(rho dz)."""
+    """The 1D reference model sorted by log tau_Ross (top first), with its Rosseland mass opacity (the model's own,
+    else tau |d ln tau / dz| / rho: d tau / dz of 10^lt on the log-spaced grid was 20-27% off at the ends)."""
     o = np.argsort(ref.log_tau_ross)
     lt = np.asarray(ref.log_tau_ross, dtype=np.float64)[o]
     z = np.asarray(ref.z, dtype=np.float64)[o]
@@ -56,7 +57,10 @@ def _reference_profiles(ref):
     P = np.asarray(ref.P_gas, dtype=np.float64)[o]
     rho = np.asarray(ref.rho, dtype=np.float64)[o]
     tau = 10.0 ** lt
-    kap = np.abs(np.gradient(tau, z)) / rho
+    if getattr(ref, "chi_ross", None) is not None and len(ref.chi_ross) == len(lt):
+        kap = np.asarray(ref.chi_ross, dtype=np.float64)[o]
+    else:
+        kap = tau * np.abs(np.gradient(lt * math.log(10.0), z)) / rho
     return {"lt": lt, "z": z, "T": T, "P": P, "rho": rho, "kap": kap}
 
 
@@ -101,8 +105,10 @@ def average_box(snap_files, opa, corr, g_of_z, dlt: float = 0.05) -> Dict[str, A
     for f in snap_files:
         with np.load(f, allow_pickle=False) as d:
             z = np.asarray(d["z"], dtype=np.float64)
-            T, P, rho, vz, e = (np.asarray(d[k], dtype=np.float64) for k in ("T", "P", "rho", "vz", "e"))
+            T, P, rho, vx, vy, vz, e = (np.asarray(d[k], dtype=np.float64)
+                                        for k in ("T", "P", "rho", "vx", "vy", "vz", "e"))
         nz = len(z)
+        v2c = (vx * vx + vy * vy + vz * vz).reshape(nz, -1)
         Tc = T.reshape(nz, -1)
         Pc = P.reshape(nz, -1)
         rc = rho.reshape(nz, -1)
@@ -118,7 +124,7 @@ def average_box(snap_files, opa, corr, g_of_z, dlt: float = 0.05) -> Dict[str, A
         # convective flux on planes of constant z: enthalpy flux (mass-flux corrected) + kinetic energy flux
         h = (e + P / rho).reshape(nz, -1)
         mf = rc * vc
-        Fc = np.mean(mf * h, axis=1) - np.mean(mf, axis=1) * np.mean(h, axis=1) + np.mean(0.5 * rc * vc ** 3, axis=1)
+        Fc = np.mean(mf * h, axis=1) - np.mean(mf, axis=1) * np.mean(h, axis=1) + np.mean(0.5 * rc * v2c * vc, axis=1)
         lt_plane = np.mean(lt[::-1], axis=1)                     # mean log tau of each z plane (bottom first)
         # depth range reached by at least half of the columns; each tau level is averaged over the columns that
         # reach it (near the top hot, shock-heated columns end at a larger tau than the cool ones)
@@ -133,14 +139,15 @@ def average_box(snap_files, opa, corr, g_of_z, dlt: float = 0.05) -> Dict[str, A
     for (lt, Tq, lnP, rq, kq, zq, pt, v2, lt_plane, Fc) in per_snap:
         reach = (grid[:, None] >= lt[0][None, :]) & (grid[:, None] <= lt[-1][None, :])     # (n_grid, n_col)
         w = reach / np.maximum(reach.sum(axis=1, keepdims=True), 1)
-        vals = [np.sum(_interp_columns(lt, q, grid) * w, axis=1) for q in (Tq, lnP, rq, kq, zq, pt, v2)]
+        vals = [np.sum(_interp_columns(lt, q, grid) * w, axis=1) for q in (Tq, lnP, rq, kq, zq, pt, v2, Tq * Tq)]
         o = np.argsort(lt_plane)
         vals.append(np.interp(grid, lt_plane[o], Fc[o]))
         sums = vals if sums is None else [a + b for a, b in zip(sums, vals)]
     n = float(len(per_snap))
-    T_m, lnP_m, rho_m, kap_m, z_m, pt_m, v2_m, Fc_m = (s / n for s in sums)
+    T_m, lnP_m, rho_m, kap_m, z_m, pt_m, v2_m, T2_m, Fc_m = (s / n for s in sums)
     return {"lt": grid, "T": T_m, "P": np.exp(lnP_m), "rho": rho_m, "kap": kap_m, "z": z_m, "P_turb": pt_m,
             "v_conv": np.sqrt(np.maximum(v2_m, 0.0)), "F_conv": Fc_m, "n_snap": len(per_snap),
+            "T_sd": np.sqrt(np.maximum(T2_m - T_m * T_m, 0.0)),        # horizontal + temporal rms of T
             "kind": "<3D> average over surfaces of constant tau_Ross"}
 
 
@@ -162,28 +169,33 @@ def average_global(snap_files, opa, corr, GM_of_r, dx: float, dlt: float = 0.05)
         nsh = int(r_max / dr)
         m = ish < nsh
         ish = ish[m]
-        cnt = np.maximum(np.bincount(ish, minlength=nsh).astype(np.float64), 1.0)
+        cnt_raw = np.bincount(ish, minlength=nsh).astype(np.float64)
+        cnt = np.maximum(cnt_raw, 1.0)
+        full = cnt_raw > 0          # shells holding cell centres (with dr = dx / 2 the innermost ones can be empty:
+                                    # centre radii are sqrt(odd^2 + odd^2 + odd^2) dx / 2, none in [0, 1) or [2, 3))
 
         def sh(q):
-            return np.bincount(ish, np.asarray(q).ravel()[m], minlength=nsh) / cnt
+            return (np.bincount(ish, np.asarray(q).ravel()[m], minlength=nsh) / cnt)[full]
 
         kap = _kappa(opa, corr, T, P)
-        rs = (np.arange(nsh) + 0.5) * dr
+        rs = sh(r)                                                 # mean radius of the cells of each shell
+        nsh = len(rs)
         T_s, P_s, rho_s, kr_s = sh(T), sh(P), sh(rho), sh(kap * rho)
         h = e + P / rho
         mf = rho * vr
-        Fc = sh(mf * h) - sh(mf) * sh(h) + sh(0.5 * rho * vr ** 3)
+        Fc = sh(mf * h) - sh(mf) * sh(h) + sh(0.5 * rho * (vx * vx + vy * vy + vz * vz) * vr)
         pt = sh(rho * vr * vr)
         v2 = sh(vr * vr)
+        T2 = sh(T * T)
         g_top = GM_of_r(rs[-1]) / rs[-1] ** 2
         tau = np.empty(nsh)
         tau[-1] = kr_s[-1] / max(rho_s[-1], 1e-300) * P_s[-1] / g_top
         for k in range(nsh - 2, -1, -1):
-            tau[k] = tau[k + 1] + 0.5 * (kr_s[k] + kr_s[k + 1]) * dr
+            tau[k] = tau[k + 1] + 0.5 * (kr_s[k] + kr_s[k + 1]) * (rs[k + 1] - rs[k])
         lt = np.log10(np.maximum(tau, 1e-300))
         o = np.argsort(lt)
         per_snap.append((lt[o], T_s[o], np.log(P_s[o]), rho_s[o], (kr_s / np.maximum(rho_s, 1e-300))[o], rs[o],
-                         pt[o], v2[o], Fc[o]))
+                         pt[o], v2[o], T2[o], Fc[o]))
     lo = max(float(p[0][0]) for p in per_snap)
     hi = min(float(p[0][-1]) for p in per_snap)
     grid = np.arange(math.ceil(lo / dlt) * dlt, math.floor(hi / dlt) * dlt + 1e-9, dlt)
@@ -192,9 +204,10 @@ def average_global(snap_files, opa, corr, GM_of_r, dx: float, dlt: float = 0.05)
         vals = [np.interp(grid, p[0], q) for q in p[1:]]
         sums = vals if sums is None else [a + b for a, b in zip(sums, vals)]
     n = float(len(per_snap))
-    T_m, lnP_m, rho_m, kap_m, r_m, pt_m, v2_m, Fc_m = (s / n for s in sums)
+    T_m, lnP_m, rho_m, kap_m, r_m, pt_m, v2_m, T2_m, Fc_m = (s / n for s in sums)
     return {"lt": grid, "T": T_m, "P": np.exp(lnP_m), "rho": rho_m, "kap": kap_m, "r": r_m, "P_turb": pt_m,
             "v_conv": np.sqrt(np.maximum(v2_m, 0.0)), "F_conv": Fc_m, "n_snap": len(per_snap),
+            "T_sd": np.sqrt(np.maximum(T2_m - T_m * T_m, 0.0)),        # rms of T over the shells and snapshots
             "kind": "average over spherical shells (radial tau_Ross from the box edge)"}
 
 
@@ -239,10 +252,10 @@ def build_model(avg, ref, refp, cfg, abund, eos_solver, teff: float, logg: float
     g = 10.0 ** logg
     F = SIGMA_SB * teff ** 4
     P_rad = F / C_LIGHT * (tau + 2.0 / 3.0)                      # grey Eddington
-    g_rad = kap * F / C_LIGHT
     area = (R1 / r) ** 2
     F_conv = np.clip(np.interp(lt_out, avg["lt"], avg["F_conv"], left=0.0), 0.0, None)
     F_conv = np.minimum(F_conv, F * area)
+    g_rad = kap * (F * area - F_conv) / C_LIGHT                 # radiative flux only (was the total F)
     rhox = (P + pturb) / g
     model = AtmosphereModel(
         teff=float(teff), logg=float(logg), mass_msun=float(mass_msun), abund=abund, vmicro_kms=float(cfg.vmicro),
@@ -257,7 +270,8 @@ def build_model(avg, ref, refp, cfg, abund, eos_solver, teff: float, logg: float
 
 
 def _relabel(marcs_path, atlas_path, label, model, pturb):
-    """Mark the files as a 3D average and fill the MARCS Pturb column with <rho v_z^2>."""
+    """Mark the files as a 3D average and fill the MARCS Pturb column with <rho v_z^2> (adding Pturb / g to the
+    RHOX column, which the writer computed as (Pg + Prad) / g)."""
     from scipy.interpolate import PchipInterpolator
     from sphera.solar_abundances import DEFAULT_SOLAR_MIXTURE
     stamp = datetime.now().strftime("%Y%m%d")
@@ -274,6 +288,12 @@ def _relabel(marcs_path, atlas_path, label, model, pturb):
             s = lines[i]
             lt = float(s[3:9])
             lines[i] = s[:-12] + f"{max(float(pt_of(lt)), 0.0):12.4E}"
+        k2 = next(i for i, s in enumerate(lines) if s.startswith(" k lgTauR    KappaRoss"))
+        g = 10.0 ** float(model.logg)
+        for i in range(k2 + 1, k2 + 57):
+            s = lines[i]
+            lt = float(s[3:9])
+            lines[i] = s[:-14] + f"{float(s[-14:]) + max(float(pt_of(lt)), 0.0) / g:14.6E}"
     except (StopIteration, ValueError, IndexError):
         pass
     with open(marcs_path, "w", encoding="ascii", newline="\n") as fh:
@@ -300,7 +320,8 @@ def write_average_files(out_dir: str, run_name: str, model, pturb, label: str) -
     return {"marcs": mod, "atlas9": atm}
 
 
-def export_box(cfg, out_dir, snap_dir, ref, opa, abund, eos_solver, g_of_z, teff_3d: float) -> Dict[str, Any]:
+def export_box(cfg, out_dir, snap_dir, ref, opa, abund, eos_solver, g_of_z, teff_3d: float,
+               alpha_mlt: Optional[float] = None) -> Dict[str, Any]:
     """Average a finished box-in-a-star run and write <run>_3d_average.mod / .atm."""
     refp = _reference_profiles(ref)
     corr = _kappa_correction(opa, refp)
@@ -320,11 +341,17 @@ def export_box(cfg, out_dir, snap_dir, ref, opa, abund, eos_solver, g_of_z, teff
     t0 = float(np.load(files[0])["t"]); t1 = float(np.load(files[-1])["t"])
     label = (f"<3D>_tau average, box in a star, {avg['n_snap']} snapshot(s) t={t0:.0f}-{t1:.0f} s, "
              f"3D log tau_R {avg['lt'][0]:+.2f}..{avg['lt'][-1]:+.2f}")
-    model, pturb = build_model(avg, ref, refp, cfg, abund, eos_solver, teff_3d, float(cfg.logg), R1,
-                               float(cfg.mass_msun), r_of_lt)
-    paths = write_average_files(out_dir, cfg.run_name, model, pturb, label)
+    # for the comparison plot (compare1d.py): radius and gravity of every averaged level, radius of <tau_Ross> = 1
+    avg.update(r_abs=R1 + avg["z"], R_tau1=R1 + z0, g=np.asarray(g_of_z(avg["z"]), dtype=np.float64),
+               t_window=(t0, t1))
+    try:                                   # the plot is still drawn when the files cannot be written
+        model, pturb = build_model(avg, ref, refp, cfg, abund, eos_solver, teff_3d, float(cfg.logg), R1,
+                                   float(cfg.mass_msun), r_of_lt, alpha_mlt)
+        paths = write_average_files(out_dir, cfg.run_name, model, pturb, label)
+    except Exception as exc:
+        return {"error": f"{type(exc).__name__}: {exc}", "_avg": avg}
     return {**paths, "n_snapshots": avg["n_snap"], "log_tau_3d": [float(avg["lt"][0]), float(avg["lt"][-1])],
-            "teff_K": teff_3d, "logg": float(cfg.logg), "R1_cm": R1}
+            "teff_K": teff_3d, "logg": float(cfg.logg), "R1_cm": R1, "_avg": avg}
 
 
 def export_global(cfg, out_dir, snap_dir, ref, opa, abund, eos_solver, GM: float, GM_point: float, dx: float,
@@ -352,8 +379,12 @@ def export_global(cfg, out_dir, snap_dir, ref, opa, abund, eos_solver, GM: float
     t0 = float(np.load(files[0])["t"]); t1 = float(np.load(files[-1])["t"])
     label = (f"shell average, star in a box, {avg['n_snap']} snapshot(s) t={t0 / 86400:.0f}-{t1 / 86400:.0f} d, "
              f"3D log tau_R {avg['lt'][0]:+.2f}..{avg['lt'][-1]:+.2f}")
-    model, pturb = build_model(avg, ref, refp, cfg, abund, eos_solver, teff, logg, R, float(cfg.mass_msun), r_of_lt,
-                               alpha_mlt)
-    paths = write_average_files(out_dir, cfg.run_name, model, pturb, label)
+    avg.update(r_abs=avg["r"], R_tau1=R, g=GM / avg["r"] ** 2, t_window=(t0, t1))   # for compare1d.py
+    try:                                   # the plot is still drawn when the files cannot be written
+        model, pturb = build_model(avg, ref, refp, cfg, abund, eos_solver, teff, logg, R, float(cfg.mass_msun),
+                                   r_of_lt, alpha_mlt)
+        paths = write_average_files(out_dir, cfg.run_name, model, pturb, label)
+    except Exception as exc:
+        return {"error": f"{type(exc).__name__}: {exc}", "_avg": avg}
     return {**paths, "n_snapshots": avg["n_snap"], "log_tau_3d": [float(avg["lt"][0]), float(avg["lt"][-1])],
-            "teff_K": teff, "logg": logg, "R_cm": R}
+            "teff_K": teff, "logg": logg, "R_cm": R, "_avg": avg}

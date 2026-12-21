@@ -105,10 +105,15 @@ class AtmosphereModel:
     plane_parallel: bool = False
 
 # Spherical HSE inside the iteration loop: when the first downward pass already places tau_Ross = 1 within
-# HSE_SHIFT_R0_TOL * R1 of R1, shift the radii instead of re-integrating (each extra pass costs ~300 Rosseland-mean
-# evaluations). r_0 is carried over between iterations, so the mismatch vanishes as the model converges; the final
-# structure (when recomputed after the iterations) still uses the strict 1e-6 outer iteration. 0 disables the shift.
+# HSE_SHIFT_R0_TOL * R1 of R1 (and z0/R1 < SHIFT_R0_MAX_Z0), shift the radii instead of re-integrating (each extra
+# pass costs ~300 Rosseland-mean evaluations). r_0 is carried over between iterations, so the mismatch shrinks as the
+# model converges. If the best Stage 2 state was made with the shift, the final structure is re-integrated with the
+# strict 1e-6 outer iteration (and its opacities and RT recomputed) instead of reusing that state. 0 disables the shift.
 HSE_SHIFT_R0_TOL = 1.0e-3
+# Stage 2 never declares convergence on an iteration whose HSE used the shift: it switches the shift off and confirms
+# with a strict iteration. A final structure whose strict r_0 iteration stopped at 16 passes with a mismatch above
+# HSE_R0_FINAL_TOL * R1 (g(r) off by more than ~2e-4) marks the model NOT CONVERGED; below it the model is kept.
+HSE_R0_FINAL_TOL = 1.0e-4
 def _shared_molecular_flat(tables: List[MolecularOpacityTable], with_s4: bool):
     """Pack the molecular ``ln_xsec`` tables into one contiguous float32 array for the CPU kernels, without a copy.
 
@@ -132,7 +137,7 @@ def _shared_molecular_flat(tables: List[MolecularOpacityTable], with_s4: bool):
 
     sizes = [int(mt.ln_xsec.size) for mt in tables]
     off = np.zeros(len(tables), dtype=np.int64)
-    off[1:] = np.cumsum(sizes)[:-1]
+    off[1:] = np.cumsum(sizes, dtype=np.int64)[:-1]   # int64: NumPy 1.x on Windows defaults to int32
     flat = np.empty(int(sum(sizes)), dtype=np.float32)
     for mt, o, n in zip(tables, off, sizes):
         arr = mt.ln_xsec
@@ -144,7 +149,7 @@ def _shared_molecular_flat(tables: List[MolecularOpacityTable], with_s4: bool):
     if with_s4:
         sizes_s4 = [int(mt.ln_xsec[:, :, ::4].size) for mt in tables]
         off_s4 = np.zeros(len(tables), dtype=np.int64)
-        off_s4[1:] = np.cumsum(sizes_s4)[:-1]
+        off_s4[1:] = np.cumsum(sizes_s4, dtype=np.int64)[:-1]
         flat_s4 = np.empty(int(sum(sizes_s4)), dtype=np.float32)
         for mt, o, n in zip(tables, off_s4, sizes_s4):
             flat_s4[o : o + n] = mt.ln_xsec[:, :, ::4].ravel()
@@ -952,6 +957,7 @@ def solve_model_atmosphere(
         print(f"[Solver] === {stage_name}: N_lambda={len(wl_sub):,} ===")
 
         hse_stride = stride
+        hse_shift_tol = HSE_SHIFT_R0_TOL
 
         def _ross_stage(_k: int, T_k: float, P_k: float) -> Tuple[EOSState, float]:
             return opacity_engine.rosseland_at_tp(T_k, P_k, stride=hse_stride, with_thermo=False)
@@ -1005,7 +1011,7 @@ def solve_model_atmosphere(
                 r_guess=r,
                 eos_solver=eos,
                 plane_parallel=pp,
-                shift_r0_tol=HSE_SHIFT_R0_TOL,
+                shift_r0_tol=hse_shift_tol,
             )
             P_gas = hse.P_gas
             r = hse.r
@@ -1131,6 +1137,11 @@ def solve_model_atmosphere(
                 and passes_tol
                 and eos_all_ok
             )
+            if top_converged and stride == 1 and hse.r0_shortcut:
+                # Converged, but this iteration's HSE used the r_0 shift: confirm with strict HSE before stopping
+                top_converged = False
+                hse_shift_tol = 0.0
+                print(f"    -> converged with the r0 shift (mismatch {hse.r0_rel_err:.1e} R1); confirming with strict HSE")
             if _is_better_snapshot(
                 passes_tol,
                 score,
@@ -1351,21 +1362,29 @@ def solve_model_atmosphere(
                 else:
                     undamped_dT = float("inf")
             if math.isfinite(undamped_dT) and undamped_dT < tol_dT and passes_tol and eos_all_ok:
-                if _is_better_snapshot(
-                    passes_tol,
-                    score,
-                    best_passed_tol,
-                    best_score,
-                    converged=True,
-                    best_converged=best_converged,
-                ):
-                    _record_best(True)
-                print(
-                    f"[Solver] {stage_name} converged in {eval_it} iterations "
-                    f"(undamped dT={undamped_dT:.2f} K < {tol_dT:.2f} K)!"
-                )
-                stage_converged = True
-                break
+                if stride == 1 and hse.r0_shortcut:
+                    # Converged, but this iteration's HSE used the r_0 shift: take the step and confirm with strict HSE
+                    hse_shift_tol = 0.0
+                    print(
+                        f"    -> converged with the r0 shift (mismatch {hse.r0_rel_err:.1e} R1); "
+                        "confirming with strict HSE"
+                    )
+                else:
+                    if _is_better_snapshot(
+                        passes_tol,
+                        score,
+                        best_passed_tol,
+                        best_score,
+                        converged=True,
+                        best_converged=best_converged,
+                    ):
+                        _record_best(True)
+                    print(
+                        f"[Solver] {stage_name} converged in {eval_it} iterations "
+                        f"(undamped dT={undamped_dT:.2f} K < {tol_dT:.2f} K)!"
+                    )
+                    stage_converged = True
+                    break
             T = T_new
             g_rad = g_rad_next
             last_undamped_dT = undamped_dT
@@ -1386,7 +1405,14 @@ def solve_model_atmosphere(
         g_rad = g_rad_best.copy()
         opacity_engine.clear_hse_cache()
 
-    # Final consistent HSE + EOS evaluation at converged T (reuse Stage 2 best snapshot if available)
+    # Final consistent HSE + EOS evaluation at converged T. Reuse the Stage 2 best snapshot only if its HSE was solved
+    # strictly; a snapshot made with the r_0 shift shortcut is re-integrated (g(r) would be off by up to ~2e-3).
+    if best_stage2_state is not None and best_stage2_state[0].r0_shortcut:
+        print(
+            f"[Solver] Final HSE re-integrated strictly (best Stage 2 state used the r0 shift, "
+            f"mismatch {best_stage2_state[0].r0_rel_err:.1e} R1)."
+        )
+        best_stage2_state = None
     if best_stage2_state is not None:
         (
             hse,
@@ -1475,7 +1501,14 @@ def solve_model_atmosphere(
             f"layer(s) (layers={failed_eos[:8]}, worst max_err={worst_eos_err:.3e}); "
             "marking model NOT CONVERGED."
         )
-    final_converged = bool(stage2_converged and final_passes_tol and (not failed_eos))
+    r0_failed = (not pp) and (not hse.r0_converged) and hse.r0_rel_err > HSE_R0_FINAL_TOL
+    if not pp and not hse.r0_converged:
+        print(
+            f"[Solver] {'WARNING: ' if r0_failed else ''}Final HSE: r0 iteration stopped at "
+            f"r(tau_Ross=1) - R1 = {hse.r0_rel_err:.1e} R1"
+            + ("; marking model NOT CONVERGED." if r0_failed else f" (< {HSE_R0_FINAL_TOL:.0e}, accepted).")
+        )
+    final_converged = bool(stage2_converged and final_passes_tol and (not failed_eos) and (not r0_failed))
 
     cont_grid = (opacity_engine.wl_full_nm, opacity_engine._cont_logT_grid, opacity_engine._cont_table)
     wl_500 = np.array([500.0], dtype=np.float64)

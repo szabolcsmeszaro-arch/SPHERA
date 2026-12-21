@@ -99,6 +99,33 @@ def get_gpu_info() -> str:
     return _GPU_INFO
 
 
+def gpu_memory_gb() -> Optional[Tuple[float, float]]:
+    """(free, total) device memory in GB as the CUDA driver reports it, or None without a usable GPU.
+
+    "Free" is device-wide: memory held by other programs on the same GPU (another SPHERA run, a 3D simulation, a
+    Jupyter/Spyder kernel) is already subtracted."""
+    if not _init_cuda():
+        return None
+    try:
+        free_b, total_b = _cp.cuda.runtime.memGetInfo()
+        return free_b / 1.0e9, total_b / 1.0e9
+    except Exception:
+        return None
+
+
+def gpu_pool_gb() -> float:
+    """GB held by CuPy's device memory pool (SPHERA's own GPU arrays plus freed blocks kept for reuse).
+
+    The pool keeps freed blocks until ``free_all_blocks()`` (called when a GPUOpacityEngine is built), so at the end
+    of a model this is close to the peak SPHERA needed during that model."""
+    if _cp is None:
+        return 0.0
+    try:
+        return _cp.get_default_memory_pool().total_bytes() / 1.0e9
+    except Exception:
+        return 0.0
+
+
 # ---------------------------------------------------------------------------
 # CUDA C++ RawKernel Sources (all radiative transfer & continuum in FP64)
 # ---------------------------------------------------------------------------

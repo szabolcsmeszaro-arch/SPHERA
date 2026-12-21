@@ -25,6 +25,14 @@ from typing import Any
 import numpy as np
 
 
+def _log_mean(xp, c0, c1):
+    """Mean opacity of an interval with chi exponential in space, (c1 - c0) / ln(c1 / c0) (the arithmetic mean
+    overestimates dtau by ~ln(c1/c0)^2 / 12 where the opacity changes steeply between cells)."""
+    lr = xp.log(xp.maximum(c1, 1e-300) / xp.maximum(c0, 1e-300))
+    small = xp.abs(lr) < 1.0e-4
+    return xp.where(small, 0.5 * (c0 + c1) * (1.0 - lr * lr / 24.0), (c1 - c0) / xp.where(small, 1.0, lr))
+
+
 class RadiativeTransfer3D:
     def __init__(self, xp: Any, nx: int, ny: int, nz: int, dx: float, dy: float, z: np.ndarray,
                  n_mu: int = 2, n_phi: int = 4, geometry: str = "plane-parallel", R1: float = None,
@@ -66,11 +74,16 @@ class RadiativeTransfer3D:
         self.w = np.asarray(fam_w)
         self.mu_d = xp.asarray(self.mu)[:, None, None, None]   # (n_fam, 1, 1, 1) for (fam, bin, x, y) planes
         self.w_d = xp.asarray(self.w)[:, None, None, None, None]
+        self._shifts = shifts          # per family: (x, y) shift of every level [cells] (cpu_numba.CpuRT)
         self._gather = [self._gather_plan(sx, sy) for sx, sy in shifts]
         self._ungather = [self._gather_plan(-sx, -sy) for sx, sy in shifts]
         # GPU: fused kernels (gpu_rt.py) instead of the array code below; set use_fused = False to compare
         self.use_fused = self._gpu
         self._fused = None
+        # CPU: multi-core Numba kernels (cpu_numba.py, plane-parallel and spherical rays) instead of the array code
+        from .cpu_numba import available
+        self.use_cpu_kernels = (not self._gpu) and available()
+        self._cpu = None
 
     # ------------------------------------------------------------------ periodic plane shifts (shear)
     def _gather_plan(self, sx: np.ndarray, sy: np.ndarray):
@@ -109,25 +122,31 @@ class RadiativeTransfer3D:
                 + fxt * ((1.0 - fyt) * a2[..., x1t[:, None], y0t[None, :]] + fyt * a2[..., x1t[:, None], y1t[None, :]]))
 
     # ------------------------------------------------------------------ solver
-    def solve(self, chi: Any, S: Any, tau_top_vert: Any):
+    def solve(self, chi: Any, S: Any, tau_top_vert: Any, want_jms: bool = True):
         """Return (Q_rad [erg/cm^3/s] (nz,nx,ny), net emergent flux at the top [erg/cm^2/s] (nx,ny), J - S per bin).
 
         chi: (n_bin, nz, nx, ny) extinction [1/cm] = rho * kappa_b;  S: (n_bin, nz, nx, ny) = B_b(T);
         tau_top_vert: (n_bin, nx, ny) vertical optical depth of the unresolved column above the top cell.
+        want_jms = False: the GPU paths return None for J - S and do not allocate it (n_bin x cells).
         """
+        if self.use_cpu_kernels:
+            if self._cpu is None:
+                from .cpu_numba import CpuRT
+                self._cpu = CpuRT(self)
+            return self._cpu.solve(chi, S, tau_top_vert, want_jms)
         if self._sph is not None:
-            return self._sph.solve(chi, S, tau_top_vert)
+            return self._sph.solve(chi, S, tau_top_vert, want_jms)
         if self.use_fused:
             if self._fused is None:
                 from .gpu_rt import FusedRT
                 self._fused = FusedRT(self)
-            return self._fused.solve(chi, S, tau_top_vert)
+            return self._fused.solve(chi, S, tau_top_vert, want_jms)
         xp = self.xp
         nz = self.nz
         chi_s = xp.stack([self._apply(chi, g) for g in self._gather])           # (n_fam, n_bin, nz, nx, ny)
         S_s = xp.stack([self._apply(S, g) for g in self._gather])
         tt_s = xp.stack([self._apply_top(tau_top_vert, g) for g in self._gather])  # (n_fam, n_bin, nx, ny)
-        dtau = 0.5 * (chi_s[:, :, 1:] + chi_s[:, :, :-1]) * (self.hz / self.mu_d[..., None])  # (fam, bin, nz-1, x, y)
+        dtau = _log_mean(xp, chi_s[:, :, :-1], chi_s[:, :, 1:]) * (self.hz / self.mu_d[..., None])  # (fam, bin, nz-1, x, y)
         e = xp.exp(-dtau)
         phi = xp.where(dtau > 1.0e-6, -xp.expm1(-dtau) / xp.maximum(dtau, 1.0e-300), 1.0 - 0.5 * dtau)
         dS = S_s[:, :, 1:] - S_s[:, :, :-1]
@@ -173,7 +192,16 @@ class RadiativeTransfer3D:
     def vertical_intensity(self, chi: Any, S: Any, tau_top_vert: Any):
         """Emergent intensity I(mu = 1) at the top summed over bins [erg/s/cm^2/sr] (nx, ny) - for images."""
         xp = self.xp
-        dtau = 0.5 * (chi[:, 1:] + chi[:, :-1]) * self.hz
+        if self._gpu:       # one thread per column (gpu_rt.rt_vint): no (n_bin, cells) temporaries
+            from .gpu_rt import _launch, _module
+            chi_c = xp.ascontiguousarray(chi, dtype=xp.float64)
+            S_c = xp.ascontiguousarray(S, dtype=xp.float64)
+            out = xp.empty((self.nx, self.ny), dtype=xp.float64)
+            _launch(_module().get_function("rt_vint"), self.nx * self.ny,
+                    (chi_c, S_c, xp.ascontiguousarray(self.hz.reshape(-1)), out, np.int32(chi_c.shape[0]),
+                     np.int32(self.nz), np.int32(self.nx), np.int32(self.ny)))
+            return out
+        dtau = _log_mean(xp, chi[:, :-1], chi[:, 1:]) * self.hz        # as the GPU 'interval' (chi exponential)
         e = xp.exp(-dtau)
         phi = xp.where(dtau > 1.0e-6, -xp.expm1(-dtau) / xp.maximum(dtau, 1.0e-300), 1.0 - 0.5 * dtau)
         dS = S[:, 1:] - S[:, :-1]

@@ -30,10 +30,17 @@ __device__ __forceinline__ void eos_pg(double rho, double e, EOS_ARGS, double* P
     y = fmin(fmax(y, 0.0), nye - 1.000001);
     int ii = (int)x, jj = (int)y;
     double fx = x - ii, fy = y - jj;
-    long a = (long)ii * nye + jj, b = a + nye;
+    long long a = (long long)ii * nye + jj, b = a + nye;
     double w00 = (1.0 - fx) * (1.0 - fy), w01 = (1.0 - fx) * fy, w10 = fx * (1.0 - fy), w11 = fx * fy;
     *P = pow(10.0, w00 * tlP[a] + w01 * tlP[a + 1] + w10 * tlP[b] + w11 * tlP[b + 1]);
     if (G) *G = w00 * tG[a] + w01 * tG[a + 1] + w10 * tG[b] + w11 * tG[b + 1];
+}
+
+// pressure on the closed bottom wall below a cell with face state (p, r, u = v_z, c) (hydro.wall_pressure)
+__device__ __forceinline__ double wall_pressure(double p, double r, double u, double c)
+{
+    double ps = p - r * c * u + ((u < 0.0) ? r * u * u : 0.0);
+    return fmax(ps, 0.1 * p);
 }
 
 __device__ double hse_rho(double A, double B, double e, double r, EOS_ARGS)
@@ -51,6 +58,62 @@ __device__ double hse_rho(double A, double B, double e, double r, EOS_ARGS)
     return r;
 }
 
+// np.interp for one value (xs increasing; clamped at the ends)
+__device__ double interp1(double x, const double* xs, const double* fs, int n)
+{
+    if (x <= xs[0]) return fs[0];
+    if (x >= xs[n - 1]) return fs[n - 1];
+    int lo = 0, hi = n - 1;
+    while (hi - lo > 1) { int mid = (lo + hi) / 2; if (xs[mid] <= x) lo = mid; else hi = mid; }
+    return fs[lo] + (fs[lo + 1] - fs[lo]) * (x - xs[lo]) / (xs[lo + 1] - xs[lo]);
+}
+
+// open bottom (Hydro3D.open_bottom_ghosts), pass 1, one thread per column: the bottom ghost layers' density and
+// e (total pressure P_bot - rho v_z^2 of the bottom cell; inflows on the adiabat, at rest horizontally; outflows
+// with the bottom cell's e, v_x, v_y) and the column's continued mass flux MF (inflows x damp)
+extern "C" __global__ void hyd_open_bottom(double* R, double* VX, double* VY, double* VZ, double* EE, double* MF,
+                                           const double* Pbot, const double* ein, const double* adl,
+                                           const double* ade, int nad, double damp, int nx, int ny, EOS_ARGS)
+{
+    long long c = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long pl = (long long)nx * ny;
+    if (c >= pl) return;
+    long long ib = (long long)NG * pl + c;
+    double rb = R[ib], vb = VZ[ib], eb = EE[ib];
+    bool inflow = vb > 0.0;
+    MF[c] = rb * vb * (inflow ? damp : 1.0);
+    double ram = rb * vb * vb;
+    for (int m = 1; m <= NG; ++m) {
+        long long i = (long long)(NG - m) * pl + c;
+        double Pb = Pbot[NG - m];
+        double Pw = fmax(Pb - ram, 0.5 * Pb);
+        double eg = inflow ? ein[NG - m] : eb;
+        double rg = hse_rho(Pw, 0.0, eg, rb, EOS_PASS);
+        if (nad > 0) {
+            for (int pass = 0; pass < 2; ++pass) {
+                if (inflow) eg = interp1(log10(rg), adl, ade, nad);
+                rg = hse_rho(Pw, 0.0, eg, rg, EOS_PASS);
+            }
+        }
+        R[i] = rg; EE[i] = eg;
+        VX[i] = inflow ? 0.0 : VX[ib];
+        VY[i] = inflow ? 0.0 : VY[ib];
+    }
+}
+
+// open bottom, pass 2: ghost v_z from the mass flux minus its layer mean (zero net mass flux; mean: device scalar)
+extern "C" __global__ void hyd_open_vz(const double* R, double* VZ, const double* MF, const double* mean, int nx, int ny)
+{
+    long long c = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long pl = (long long)nx * ny;
+    if (c >= pl) return;
+    double mg = MF[c] - mean[0];
+    for (int m = 1; m <= NG; ++m) {
+        long long i = (long long)(NG - m) * pl + c;
+        VZ[i] = mg / R[i];
+    }
+}
+
 __device__ __forceinline__ double vanleer(double a, double b)
 {
     return (a * b > 0.0) ? (2.0 * a * b / (a + b + 1.0e-300)) : 0.0;
@@ -59,9 +122,9 @@ __device__ __forceinline__ double vanleer(double a, double b)
 // conserved -> primitive (every cell incl. ghosts; ghosts are overwritten by hyd_ghost)
 extern "C" __global__ void hyd_prim(const double* rho, const double* mx, const double* my, const double* mz,
                                     const double* E, double* R, double* VX, double* VY, double* VZ, double* EE,
-                                    double e_floor, long n)
+                                    double e_floor, long long n)
 {
-    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     double r = fmax(rho[i], 1.0e-30);
     double vx = mx[i] / r, vy = my[i] / r, vz = mz[i] / r;
@@ -73,26 +136,29 @@ extern "C" __global__ void hyd_prim(const double* rho, const double* mx, const d
 extern "C" __global__ void hyd_ghost(double* R, double* VX, double* VY, double* VZ, double* EE,
                                      const double* g, const double* dz, int nz, int nx, int ny, EOS_ARGS)
 {
-    long c = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    long pl = (long)nx * ny;
+    long long c = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long pl = (long long)nx * ny;
     if (c >= pl) return;
     int kt = NG + nz - 1;
-    long it = (long)kt * pl + c;
+    long long it = (long long)kt * pl + c;
     bool inflow = VZ[it] < 0.0;          // open for outflows, closed (mirrored v_z) for inflows
     for (int m = 1; m <= NG; ++m) {
         int k = kt + m;
-        long i = (long)k * pl + c, im = (long)(k - 1) * pl + c, imr = (long)(kt - m + 1) * pl + c;
+        long long i = (long long)k * pl + c, im = (long long)(k - 1) * pl + c, imr = (long long)(kt - m + 1) * pl + c;
         double Pm;
         eos_pg(R[im], EE[im], EOS_PASS, &Pm, 0);
-        double A = Pm - 0.5 * R[im] * g[k - 1] * dz[k - 1];
-        R[i] = hse_rho(A, -0.5 * g[k] * dz[k], EE[it], R[im] * 0.8, EOS_PASS);
+        double hm = 0.5 * R[im] * g[k - 1] * dz[k - 1];
+        // cells thicker than the local H_p (hm > P/2): the additive HSE has no positive root -> isothermal exponential
+        bool thick = hm > 0.5 * Pm;
+        double A = thick ? Pm * exp(-(hm / Pm) * (1.0 + dz[k] / dz[k - 1])) : Pm - hm;
+        R[i] = hse_rho(A, thick ? 0.0 : -0.5 * g[k] * dz[k], EE[it], R[im] * 0.8, EOS_PASS);
         EE[i] = EE[it];
         VX[i] = VX[it]; VY[i] = VY[it]; VZ[i] = inflow ? -VZ[imr] : VZ[it];
     }
     int kb = NG;
     for (int m = 1; m <= NG; ++m) {
         int k = kb - m, km = kb + m - 1;
-        long i = (long)k * pl + c, ip = (long)(k + 1) * pl + c, imr = (long)km * pl + c;
+        long long i = (long long)k * pl + c, ip = (long long)(k + 1) * pl + c, imr = (long long)km * pl + c;
         double Pp;
         eos_pg(R[ip], EE[ip], EOS_PASS, &Pp, 0);
         double A = Pp + 0.5 * R[ip] * g[k + 1] * dz[k + 1];
@@ -102,9 +168,9 @@ extern "C" __global__ void hyd_ghost(double* R, double* VX, double* VY, double* 
     }
 }
 
-extern "C" __global__ void hyd_eos(const double* R, const double* EE, double* P, double* C2, long n, EOS_ARGS)
+extern "C" __global__ void hyd_eos(const double* R, const double* EE, double* P, double* C2, long long n, EOS_ARGS)
 {
-    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     double p, g1;
     eos_pg(R[i], EE[i], EOS_PASS, &p, &g1);
@@ -119,15 +185,15 @@ extern "C" __global__ void hyd_predict(const double* R, const double* VX, const 
                                        double* WH, double* DX, double* DY, double* DZ, double* C,
                                        double dx, double dy, double dt, int N, int nx, int ny)
 {
-    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    long pl = (long)nx * ny;
-    long ntot = (long)N * pl;
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long pl = (long long)nx * ny;
+    long long ntot = (long long)N * pl;
     if (i >= ntot) return;
     int j = i % ny;
     int ix = (i / ny) % nx;
     int k = i / pl;
-    long xm = i + (long)(((ix - 1 + nx) % nx) - ix) * ny, xp = i + (long)(((ix + 1) % nx) - ix) * ny;
-    long ym = i + (((j - 1 + ny) % ny) - j), yp = i + (((j + 1) % ny) - j);
+    long long xm = i + (long long)(((ix - 1 + nx) % nx) - ix) * ny, xp = i + (long long)(((ix + 1) % nx) - ix) * ny;
+    long long ym = i + (((j - 1 + ny) % ny) - j), yp = i + (((j + 1) % ny) - j);
     const double* W[6] = {R, VX, VY, VZ, P, EE};
     double w[6], sx[6], sy[6], sz[6];
     for (int n = 0; n < 6; ++n) {
@@ -173,7 +239,7 @@ extern "C" __global__ void hyd_predict(const double* R, const double* VX, const 
     WH[4 * ntot + i] = fmax(p_h, 1e-30);
     WH[5 * ntot + i] = e_h;
     for (int n = 0; n < 6; ++n) { DX[n * ntot + i] = sx[n]; DY[n * ntot + i] = sy[n]; DZ[n * ntot + i] = sz[n]; }
-    C[i] = sqrt(c2);
+    C[i] = c2 * r / p;                       // Gamma_1 (face sound speeds: sqrt(Gamma_1 max(p_f/r_f, p_h/r_h)))
 }
 
 __device__ void hllc(double rL, double uL, double aL, double bL, double pL, double EL, double cL,
@@ -208,7 +274,7 @@ __device__ void hllc(double rL, double uL, double aL, double bL, double pL, doub
 
 // flux through the face between cell qL (left, +0.5 slope) and qR (right, -0.5 slope) along direction dir
 // (0 = x, 1 = y, 2 = z); F in conserved order (rho, mx, my, mz, E)
-__device__ void face_flux(const double* WH, const double* D, const double* C, long qL, long qR, int dir, long ntot,
+__device__ void face_flux(const double* WH, const double* D, const double* C, long long qL, long long qR, int dir, long long ntot,
                           double* F)
 {
     double WL[6], WR[6];
@@ -216,13 +282,20 @@ __device__ void face_flux(const double* WH, const double* D, const double* C, lo
         WL[n] = WH[n * ntot + qL] + 0.5 * D[n * ntot + qL];
         WR[n] = WH[n * ntot + qR] - 0.5 * D[n * ntot + qR];
     }
+    // face positivity: density and pressure >= FACE_FLOOR x the cell's half-step value (hydro.FACE_FLOOR)
+    WL[0] = fmax(WL[0], 0.1 * WH[qL]); WR[0] = fmax(WR[0], 0.1 * WH[qR]);
+    WL[4] = fmax(WL[4], 0.1 * WH[4 * ntot + qL]); WR[4] = fmax(WR[4], 0.1 * WH[4 * ntot + qR]);
     int iu = 1 + dir, ia = (dir == 0) ? 2 : 1, ib = (dir == 2) ? 2 : 3;
     double rL = WL[0], pL = WL[4], eL = WL[5], uL = WL[iu], aL = WL[ia], bL = WL[ib];
     double rR = WR[0], pR = WR[4], eR = WR[5], uR = WR[iu], aR = WR[ia], bR = WR[ib];
     double EL = rL * (eL + 0.5 * (uL * uL + aL * aL + bL * bL));
     double ER = rR * (eR + 0.5 * (uR * uR + aR * aR + bR * bR));
     double out[5];
-    hllc(rL, uL, aL, bL, pL, EL, C[qL], rR, uR, aR, bR, pR, ER, C[qR], out);
+    // wave speeds with the face states' sound speeds (cell Gamma_1), never below the cell's half-step one
+    // (hydro.face_sound_speed; C = Gamma_1)
+    double cl = sqrt(C[qL] * fmax(pL / rL, WH[4 * ntot + qL] / WH[qL]));
+    double cr = sqrt(C[qR] * fmax(pR / rR, WH[4 * ntot + qR] / WH[qR]));
+    hllc(rL, uL, aL, bL, pL, EL, cl, rR, uR, aR, bR, pR, ER, cr, out);
     F[0] = out[0]; F[4] = out[4];
     F[iu] = out[1]; F[ia] = out[2]; F[ib] = out[3];
 }
@@ -232,16 +305,16 @@ extern "C" __global__ void hyd_update(double* rho, double* mx, double* my, doubl
                                       const double* C, const double* g, const double* dz, const double* Q,
                                       double dx, double dy, double dt, int nz, int nx, int ny, int closed_bottom)
 {
-    long t = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    long pl = (long)nx * ny;
-    if (t >= (long)nz * pl) return;
-    long ntot = (long)(nz + 2 * NG) * pl;
+    long long t = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long pl = (long long)nx * ny;
+    if (t >= (long long)nz * pl) return;
+    long long ntot = (long long)(nz + 2 * NG) * pl;
     int j = t % ny;
     int ix = (t / ny) % nx;
     int k = t / pl + NG;
-    long i = (long)k * pl + (long)ix * ny + j;
-    long xm = i + (long)(((ix - 1 + nx) % nx) - ix) * ny, xp = i + (long)(((ix + 1) % nx) - ix) * ny;
-    long ym = i + (((j - 1 + ny) % ny) - j), yp = i + (((j + 1) % ny) - j);
+    long long i = (long long)k * pl + (long long)ix * ny + j;
+    long long xm = i + (long long)(((ix - 1 + nx) % nx) - ix) * ny, xp = i + (long long)(((ix + 1) % nx) - ix) * ny;
+    long long ym = i + (((j - 1 + ny) % ny) - j), yp = i + (((j + 1) % ny) - j);
     double Fxp[5], Fxm[5], Fyp[5], Fym[5], Fzp[5], Fzm[5];
     face_flux(WH, DX, C, i, xp, 0, ntot, Fxp);
     face_flux(WH, DX, C, xm, i, 0, ntot, Fxm);
@@ -250,7 +323,10 @@ extern "C" __global__ void hyd_update(double* rho, double* mx, double* my, doubl
     face_flux(WH, DZ, C, i, i + pl, 2, ntot, Fzp);
     if (closed_bottom && k == NG) {              // wall face: no mass/energy flux, wall pressure only
         Fzm[0] = 0.0; Fzm[1] = 0.0; Fzm[2] = 0.0; Fzm[4] = 0.0;
-        Fzm[3] = WH[4 * ntot + i] - 0.5 * DZ[4 * ntot + i];
+        double pw = fmax(WH[4 * ntot + i] - 0.5 * DZ[4 * ntot + i], 0.1 * WH[4 * ntot + i]);
+        double rw = fmax(WH[i] - 0.5 * DZ[i], 0.1 * WH[i]);
+        Fzm[3] = wall_pressure(pw, rw, WH[3 * ntot + i] - 0.5 * DZ[3 * ntot + i],
+                               sqrt(C[i] * fmax(pw / rw, WH[4 * ntot + i] / WH[i])));
     } else {
         face_flux(WH, DZ, C, i - pl, i, 2, ntot, Fzm);
     }
@@ -284,8 +360,35 @@ def _launch(kernel, n, args, threads=128):
     kernel(((int(n) + threads - 1) // threads,), (threads,), args)
 
 
+def open_bottom_setup(fh, hydro, mod):
+    """Kernels and constant arguments of the open bottom (hyd_open_bottom / hyd_open_vz) for a fused-hydro object
+    fh with buffers R, VX, VY, VZ, EE and eos_args (FusedHydro, gpu_hydro_weno.FusedWeno)."""
+    import cupy as cp
+
+    fh.k_ob = mod.get_function("hyd_open_bottom")
+    fh.k_obv = mod.get_function("hyd_open_vz")
+    fh.MF = cp.empty(hydro.nx * hydro.ny)
+    has_ad = hydro.ad_lr is not None
+    adl = cp.ascontiguousarray(hydro.ad_lr if has_ad else cp.zeros(1), dtype=cp.float64)
+    ade = cp.ascontiguousarray(hydro.ad_e if has_ad else cp.zeros(1), dtype=cp.float64)
+    from .hydro import OPEN_INFLOW_DAMP
+    fh.ob_args = (cp.asarray(np.asarray(hydro.P_bot, dtype=np.float64)),
+                  cp.ascontiguousarray(hydro.e_in, dtype=cp.float64), adl, ade,
+                  np.int32(int(adl.size) if has_ad else 0), np.float64(OPEN_INFLOW_DAMP))
+
+
+def open_bottom_launch(fh, hydro):
+    """The open-bottom ghost layers on fh's buffers: 2 small kernels + one mean (no host synchronisation)."""
+    import cupy as cp
+
+    pl = hydro.nx * hydro.ny
+    nxy = (np.int32(hydro.nx), np.int32(hydro.ny))
+    _launch(fh.k_ob, pl, (fh.R, fh.VX, fh.VY, fh.VZ, fh.EE, fh.MF) + fh.ob_args + nxy + fh.eos_args)
+    _launch(fh.k_obv, pl, (fh.R, fh.VZ, fh.MF, cp.mean(fh.MF)) + nxy)
+
+
 class FusedHydro:
-    """Buffers and launches for Hydro3D.step on the GPU (closed bottom)."""
+    """Buffers and launches for Hydro3D.step on the GPU (closed or open bottom)."""
 
     def __init__(self, hydro):
         import cupy as cp
@@ -315,6 +418,8 @@ class FusedHydro:
         self.k_eos = mod.get_function("hyd_eos")
         self.k_pred = mod.get_function("hyd_predict")
         self.k_upd = mod.get_function("hyd_update")
+        if hydro.bottom == "open":
+            open_bottom_setup(self, hydro, mod)
 
     def step(self, dt, Q_rad):
         import cupy as cp
@@ -328,10 +433,12 @@ class FusedHydro:
                                      f64(h.e_floor), np.int64(ncell)))
         _launch(self.k_ghost, nx * ny, (self.R, self.VX, self.VY, self.VZ, self.EE, self.g, self.dz,
                                         i32(nz), i32(nx), i32(ny)) + self.eos_args)
+        if h.bottom == "open":              # open bottom: hyd_open_bottom / hyd_open_vz (= hydro.open_bottom_ghosts)
+            open_bottom_launch(self, h)
         _launch(self.k_eos, ncell, (self.R, self.EE, self.P, self.C2, np.int64(ncell)) + self.eos_args)
         _launch(self.k_pred, ncell, (self.R, self.VX, self.VY, self.VZ, self.P, self.EE, self.C2, self.g, self.dz,
                                      self.hz, self.WH, self.DX, self.DY, self.DZ, self.C,
                                      f64(h.dx), f64(h.dy), f64(dt), i32(N), i32(nx), i32(ny)))
         _launch(self.k_upd, nz * nx * ny, (h.rho, h.mx, h.my, h.mz, h.E, self.WH, self.DX, self.DY, self.DZ,
                                            self.C, self.g, self.dz, Q, f64(h.dx), f64(h.dy), f64(dt),
-                                           i32(nz), i32(nx), i32(ny), i32(1)))
+                                           i32(nz), i32(nx), i32(ny), i32(1 if h.bottom == "closed" else 0)))

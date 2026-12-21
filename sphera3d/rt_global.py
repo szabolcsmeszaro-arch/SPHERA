@@ -117,14 +117,14 @@ extern "C" __global__ void rtg_pair(const double* chi, const double* S, const in
                                     int nrays, int nb, int N, double* qa, double* qb, double* divf,
                                     double* tmin, double* img)
 {
-    long tid = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (tid >= (long)nb * nrays) return;
+    long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= (long long)nb * nrays) return;
     int l = tid % nrays;
     int b = tid / nrays;
-    long N3 = (long)N * N * N;
-    long base = (long)b * N3;
-    long step = ((long)ddx * N + ddy) * N + ddz;
-    long c0 = ((long)sx[l] * N + sy[l]) * N + sz[l];
+    long long N3 = (long long)N * N * N;
+    long long base = (long long)b * N3;
+    long long step = ((long long)ddx * N + ddy) * N + ddz;
+    long long c0 = ((long long)sx[l] * N + sy[l]) * N + sz[l];
     int L = len[l];
     const double* ch = chi + base;
     const double* Sb = S + base;
@@ -134,13 +134,13 @@ extern "C" __global__ void rtg_pair(const double* chi, const double* S, const in
     double dt, th;
 
     // forward (+d)
-    long c = c0;
+    long long c = c0;
     double cp = ch[c], sp = Sb[c];
     double q = -sp * exp(-0.5 * cp * ds);
     double tau = 0.5 * cp * ds;
     T[c] = fmin(T[c], tau);
     for (int k = 1; k < L; ++k) {
-        long cn = c + step;
+        long long cn = c + step;
         double cc = ch[cn], sc = Sb[cn];
         taus(cp, cc, ds, &dt, &th);
         double dS = sc - sp;
@@ -157,7 +157,7 @@ extern "C" __global__ void rtg_pair(const double* chi, const double* S, const in
     tau = 0.5 * cp * ds;
     T[c] = fmin(T[c], tau);
     for (int k = L - 2; k >= 0; --k) {
-        long cn = c - step;
+        long long cn = c - step;
         double cc = ch[cn], sc = Sb[cn];
         taus(cp, cc, ds, &dt, &th);
         double dS = sc - sp;
@@ -180,8 +180,8 @@ extern "C" __global__ void rtg_pair(const double* chi, const double* S, const in
         lo = hi;
         c += step;
     }
-    atomicAdd(img + 2 * (long)l, I_f);
-    atomicAdd(img + 2 * (long)l + 1, I_b);
+    atomicAdd(img + 2 * (long long)l, I_f);
+    atomicAdd(img + 2 * (long long)l + 1, I_b);
 }
 """
 

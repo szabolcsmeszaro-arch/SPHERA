@@ -24,7 +24,7 @@ The GPU path (gpu_hydro_weno.py) follows these expressions term by term.
 
 import math
 
-from .hydro import NG
+from .hydro import FACE_FLOOR, NG, face_sound_speed, wall_pressure
 
 MA_LIMIT = 0.1                                  # HLLC-LM: full HLLC dissipation above this Mach number
 RK3 = ((0.0, 1.0), (0.75, 0.25), (1.0 / 3.0, 2.0 / 3.0))   # (c0, c1): U <- c0 U^n + c1 (U + dt L(U))
@@ -114,6 +114,7 @@ def _euler_stage(h, dt, Q_rad):
     rho, vx, vy, vz, e = h._fill_ghosts(rho, vx, vy, vz, e)
     _, P, g1 = h.eos.lookup(xp, rho, e)
     c = xp.sqrt(g1 * P / rho)
+    pr = P / rho
     W = [rho, vx, vy, vz, P, e]
     N = rho.shape[0]
     ef = h.e_floor
@@ -128,8 +129,10 @@ def _euler_stage(h, dt, Q_rad):
             WR.append(weno5z(xp, ap2, ap1, a, am1, am2))
         WL = _fallback(xp, WL, W, ef)
         WR = _fallback(xp, WR, W, ef)
+        cL = face_sound_speed(xp, g1, WL[4], WL[0], pr)
+        cR = face_sound_speed(xp, g1, WR[4], WR[0], pr)
         WR = [xp.roll(a, -1, axis=axis) for a in WR]           # right state of face i+1/2 = cell i+1
-        return _flux_from(xp, WL, WR, c, xp.roll(c, -1, axis=axis), axis)
+        return _flux_from(xp, WL, WR, cL, xp.roll(cR, -1, axis=axis), axis)
 
     Fx = faces_xy(1)
     Fy = faces_xy(2)
@@ -137,6 +140,9 @@ def _euler_stage(h, dt, Q_rad):
     # ---- z: WENO-Z where the 5-cell stencil exists (k = 2 .. N-3), hydrostatic-deviation pressure
     rg = rho * g
     half = 0.5 * rg * dz
+    # first-order hydrostatic top-face pressure, kept positive (<= 0 where a cell is >= 2 local pressure scale heights
+    # thick: cool pockets at a coarse top)
+    P_top1 = xp.maximum(P - half, FACE_FLOOR * P)
     H = 0.5 * (rg[:-1] * dz[:-1] + rg[1:] * dz[1:])               # discrete HSE drop from level j to j+1
     K = slice(2, N - 2)
     WLz, WRz = [], []
@@ -148,7 +154,7 @@ def _euler_stage(h, dt, Q_rad):
             dp1 = P[3:N - 1] - (Pk - H[2:N - 2])
             dp2 = P[4:N] - (Pk - H[2:N - 2] - H[3:N - 1])
             zero = xp.zeros_like(Pk)
-            L = P - half
+            L = P_top1.copy()
             R = P + half
             L[K] = Pk - half[K] + weno5z(xp, dm2, dm1, zero, dp1, dp2)
             R[K] = Pk + half[K] + weno5z(xp, dp2, dp1, zero, dm1, dm2)
@@ -159,16 +165,18 @@ def _euler_stage(h, dt, Q_rad):
             R[K] = weno5z(xp, a[4:N], a[3:N - 1], a[K], a[1:N - 3], a[0:N - 4])
         WLz.append(L)
         WRz.append(R)
-    W1L = [rho, vx, vy, vz, P - half, e]                          # first-order states (hydrostatic pressure)
+    W1L = [rho, vx, vy, vz, P_top1, e]                            # first-order states (hydrostatic pressure)
     W1R = [rho, vx, vy, vz, P + half, e]
     WLz = _fallback(xp, WLz, W1L, ef)
     WRz = _fallback(xp, WRz, W1R, ef)
-    Fz = _flux_from(xp, [a[:-1] for a in WLz], [a[1:] for a in WRz], c[:-1], c[1:], 3)   # face k+1/2, k = 0..N-2
+    Fz = _flux_from(xp, [a[:-1] for a in WLz], [a[1:] for a in WRz],
+                    face_sound_speed(xp, g1[:-1], WLz[4][:-1], WLz[0][:-1], pr[:-1]),
+                    face_sound_speed(xp, g1[1:], WRz[4][1:], WRz[0][1:], pr[1:]), 3)   # face k+1/2, k = 0..N-2
     if h.bottom == "closed":                                     # wall face: no mass/energy flux, wall pressure only
         kf = NG - 1
         for n in (0, 1, 2, 4):
             Fz[n][kf] = 0.0
-        Fz[3][kf] = WRz[4][kf + 1]
+        Fz[3][kf] = wall_pressure(xp, WRz[4][kf + 1], WRz[0][kf + 1], WRz[3][kf + 1], c[kf + 1])
 
     s = h.interior
     k0, k1 = NG, NG + h.nz

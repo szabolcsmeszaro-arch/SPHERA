@@ -31,6 +31,9 @@ from typing import Dict, Tuple
 
 import numpy as np
 
+# np.trapezoid is NumPy >= 2.0; NumPy 1.x only has np.trapz (deprecated in 2.x), so pick whichever exists
+_trapezoid = getattr(np, "trapezoid", None) or np.trapz
+
 MM = 1.0e8
 
 # Solar reference values: H_p and t_u at tau_Ross = 1 of the SPHERA 1D solar model used for the default set-up
@@ -52,6 +55,10 @@ TOP_LOG_TAU = -8.0             # automatic top of the box: log10 tau_Ross of the
 SOLAR_Z_TOP_GRID = 0.55 * MM   # the solar grid the automatic dz_ratio_top keeps the surface cells of ...
 SOLAR_DZ_RATIO_TOP = 2.5       # ... (top 0.55 Mm, dz_ratio_top 2.5)
 MAX_DZ_TOP_HP = 0.75           # automatic top: cells at the top at most this many (surface) H_p high, else lower it
+PLATEAU_MAX_HP = 2.0           # automatic fine-cell plateau above z = 0 for nz > NZ_REF: at most this many H_p
+NZ_REF = 64                    # automatic dz_ratio_top for nz > NZ_REF: the surface cell keeps its size on the
+                               # NZ_REF-cell grid (Sun: 15 km = 0.1 H_p; it sets the time step) and the extra cells
+                               # first make the layers above z = 0 less stretched, down to uniform (ratio 1)
 
 
 def z_at_log_tau(ref, g: float, log_tau: float) -> float:
@@ -67,7 +74,7 @@ def z_at_log_tau(ref, g: float, log_tau: float) -> float:
     return float(ref.z[k]) + H * math.log(10.0) * (float(lt[0]) - log_tau)
 # solar set-up values that scale with t_u [s]
 SOLAR_TIMES = {
-    "t_end": 3600.0, "png_every": 30.0, "snapshot_every": 600.0,
+    "t_end": 3600.0, "png_every": 30.0,
     "radial_damping_time": 300.0, "bottom_relax_time": 60.0,
 }
 
@@ -104,7 +111,7 @@ def _auto_dz_ratio_top(z_top: float, z_top_ref: float, width: float) -> float:
     def share(top, r):
         z = np.linspace(0.0, max(top, 0.0), 4001)
         f = 1.0 + (r - 1.0) * np.tanh(z / width) ** 2
-        return float(np.trapezoid(1.0 / f, z))
+        return float(_trapezoid(1.0 / f, z))
     target = share(z_top_ref, SOLAR_DZ_RATIO_TOP)
     if z_top <= z_top_ref:
         return SOLAR_DZ_RATIO_TOP
@@ -116,6 +123,49 @@ def _auto_dz_ratio_top(z_top: float, z_top_ref: float, width: float) -> float:
         else:
             hi = mid
     return 0.5 * (lo + hi)
+
+
+def _stretch_integral(cfg, upd, ratio_top: float, plateau: float = 0.0) -> float:
+    """Integral of 1 / f over [z_bottom, z_top] of make_z_grid's stretching function: the surface cell (f = 1) is
+    this / nz."""
+    zf = np.linspace(upd["z_bottom"], upd["z_top"], 20001)
+    f = (1.0 + (cfg.dz_ratio_deep - 1.0) * np.tanh(np.maximum(-zf, 0.0) / upd["dz_width_deep"]) ** 2
+         + (ratio_top - 1.0) * np.tanh(np.maximum(zf - plateau, 0.0) / upd["dz_width_top"]) ** 2)
+    return float(np.sum(0.5 * (1.0 / f[1:] + 1.0 / f[:-1]) * np.diff(zf)))
+
+
+def _bisect(fn, lo, hi, target, increasing):
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if (fn(mid) < target) == increasing:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def _nz_grid_shape(cfg, upd, ratio_ref: float, Hp: float, plateau_set):
+    """(dz_ratio_top, dz_plateau_top) for nz > NZ_REF: the surface cell keeps its size on the NZ_REF-cell grid
+    (ratio_ref, no plateau; it sets the time step) and the extra cells are spent, in this order, on (1) a plateau
+    of surface-size cells above z = 0 up to PLATEAU_MAX_HP surface H_p (the photosphere's cooling layer and the
+    corrugated tau = 1 surface), at the reference stretching above it; (2) less stretching above the plateau, down
+    to uniform cells (ratio 1); (3) beyond that the whole grid gets finer. nz <= NZ_REF: (ratio_ref, 0). A plateau
+    set in RunConfig is kept and only the ratio is chosen."""
+    zt = upd["z_top"]
+    if cfg.nz <= NZ_REF or zt <= 0.0:
+        return ratio_ref, (0.0 if plateau_set is None else float(plateau_set))
+    target = cfg.nz * _stretch_integral(cfg, upd, ratio_ref) / NZ_REF      # = nz x the reference surface cell
+    zp_max = min(PLATEAU_MAX_HP * Hp, 0.5 * zt)
+    if plateau_set is None:
+        if _stretch_integral(cfg, upd, ratio_ref, zp_max) >= target:      # (1) plateau only
+            zp = _bisect(lambda p: _stretch_integral(cfg, upd, ratio_ref, p), 0.0, zp_max, target, True)
+            return ratio_ref, zp
+        zp = zp_max
+    else:
+        zp = float(plateau_set)
+    if _stretch_integral(cfg, upd, 1.0, zp) <= target:                     # (3) uniform above, finer everywhere
+        return 1.0, zp
+    return _bisect(lambda r: _stretch_integral(cfg, upd, r, zp), 1.0, ratio_ref, target, False), zp   # (2)
 
 
 def _top_cell(cfg, upd) -> float:
@@ -176,16 +226,22 @@ def resolve_setup(cfg, ref):
             auto.append(k)
         else:
             upd[k] = float(getattr(cfg, k))
+    relax = bool(getattr(cfg, "run_until_relaxed", False))
     for k, v in SOLAR_TIMES.items():
-        if getattr(cfg, k) is None:
-            # run length and output intervals scale with run_time_factor; relaxation/damping times do not
-            fr = float(getattr(cfg, "run_time_factor", 1.0)) if k in ("t_end", "png_every", "snapshot_every") else 1.0
+        if getattr(cfg, k) is None or (relax and k == "t_end"):
+            # run length and output intervals scale with run_time_factor (not with run_until_relaxed, which
+            # ignores t_end and run_time_factor); relaxation/damping times do not
+            fr = (1.0 if relax else float(getattr(cfg, "run_time_factor", 1.0))) \
+                if k in ("t_end", "png_every") else 1.0
             upd[k] = v * ft * fr
             auto.append(k)
         else:
             upd[k] = float(getattr(cfg, k))
+    t_run = upd["t_end"]                                  # run length (run_until_relaxed: the automatic one)
+    if relax:                                             # the loop runs until relaxed, at most up to this time
+        upd["t_end"] = float(cfg.relax_max_time_factor) * t_run
     if getattr(cfg, "n_frames", None) is not None:      # frames evenly spaced from t = 0 to t_end inclusive
-        upd["png_every"] = upd["t_end"] / (int(cfg.n_frames) - 1)
+        upd["png_every"] = t_run / (int(cfg.n_frames) - 1)
         if "png_every" in auto:
             auto.remove("png_every")
     internal = {k: v * fL for k, v in SOLAR_INTERNAL_LENGTHS.items()}
@@ -218,6 +274,10 @@ def resolve_setup(cfg, ref):
         upd["dz_ratio_top"] = _auto_dz_ratio_top(upd["z_top"], SOLAR_Z_TOP_GRID * fL, upd["dz_width_top"])
         if cfg.z_top is None:
             _limit_top_by_resolution(cfg, upd, Hp, fL, ref, g, warnings)
+        upd["dz_ratio_top"], upd["dz_plateau_top"] = _nz_grid_shape(cfg, upd, upd["dz_ratio_top"], Hp,
+                                                                     getattr(cfg, "dz_plateau_top", None))
+    elif getattr(cfg, "dz_plateau_top", None) is None:
+        upd["dz_plateau_top"] = 0.0
     internal["seed_z_full"] = max(internal["seed_z_full"], -0.5 * depth)
     if capped:
         warnings.append(
@@ -233,7 +293,7 @@ def resolve_setup(cfg, ref):
             "depth; gravity varies with r as in a sphere, but the plane-parallel radiative transfer neglects the "
             "curvature of the rays - consider rt_geometry = 'spherical'.")
     info = {"Hp_cm": Hp, "t_u_s": tu, "g_cgs": g, "f_L": fL, "f_t": ft, "R1_cm": R1, "auto": auto,
-            "internal": internal, "warnings": warnings, "capped": bool(capped)}
+            "internal": internal, "warnings": warnings, "capped": bool(capped), "t_run": t_run}
     return dataclasses.replace(cfg, **upd), info
 
 
@@ -263,13 +323,12 @@ def table_ranges(cfg, T, P, rho):
     return {"opacity_logT": opa_T, "opacity_logP": opa_P,
             "eos": {"logT_range": eos_T[:2], "dlogT": eos_T[2], "logP_range": eos_P[:2], "dlogP": eos_P[2],
                     "logrho_range": eos_r[:2], "n_rho": int(round((eos_r[1] - eos_r[0]) / eos_r[2])) + 1,
-                    "n_e": int(round(600 * (eos_T[1] - eos_T[0]) / 1.70)) + 1},
+                    "n_e": int(round(1200 * (eos_T[1] - eos_T[0]) / 1.70)) + 1},
             "planck_logT": (min(3.0, round(lT_lo - 0.05, 3)), max(5.3, round(lT_hi + 0.05, 3)))}
 
 
 # ---------------------------------------------------------------- star-in-a-box (global) model
 GLOBAL_T_END_TDYN = 40.0        # automatic run time [dynamical times t_dyn = sqrt(R1^3 / G M)]
-GLOBAL_SNAPSHOT_TDYN = 5.0
 GLOBAL_PNG_TDYN = 1.0 / 3.0     # only if n_frames is None
 
 
@@ -297,15 +356,19 @@ def resolve_global(cfg, ref):
     t_dyn = math.sqrt(R1 ** 3 / GM)
     auto = []
     upd = {}
-    fr = float(getattr(cfg, "run_time_factor", 1.0))
-    for k, f in (("t_end", GLOBAL_T_END_TDYN), ("snapshot_every", GLOBAL_SNAPSHOT_TDYN)):
-        if getattr(cfg, k) is None:
+    relax = bool(getattr(cfg, "run_until_relaxed", False))
+    fr = 1.0 if relax else float(getattr(cfg, "run_time_factor", 1.0))
+    for k, f in (("t_end", GLOBAL_T_END_TDYN),):
+        if getattr(cfg, k) is None or (relax and k == "t_end"):
             upd[k] = f * t_dyn * fr
             auto.append(k)
         else:
             upd[k] = float(getattr(cfg, k))
+    t_run = upd["t_end"]
+    if relax:
+        upd["t_end"] = float(cfg.relax_max_time_factor) * t_run
     if getattr(cfg, "n_frames", None) is not None:
-        upd["png_every"] = upd["t_end"] / (int(cfg.n_frames) - 1)
+        upd["png_every"] = t_run / (int(cfg.n_frames) - 1)
     elif cfg.png_every is None:
         upd["png_every"] = GLOBAL_PNG_TDYN * t_dyn * fr
         auto.append("png_every")
@@ -324,5 +387,5 @@ def resolve_global(cfg, ref):
         warnings.append(f"Note: the 1D atmosphere reaches {r_top_1d / R1:.2f} R1, beyond the box faces at "
                         f"{half / R1:.2f} R1 (its outer part is cut off; raise global_box_half_width to include it).")
     info = {"Hp_cm": Hp, "t_u_s": tu, "g_cgs": g, "R1_cm": R1, "GM": GM, "N": N, "half_cm": half, "dx_cm": dx,
-            "t_dyn_s": t_dyn, "auto": auto, "warnings": warnings}
+            "t_dyn_s": t_dyn, "auto": auto, "warnings": warnings, "t_run": t_run}
     return dataclasses.replace(cfg, **upd), info

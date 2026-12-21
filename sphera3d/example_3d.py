@@ -19,7 +19,8 @@ SPHERA_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # SPHE
 if SPHERA_DIR not in sys.path:
     sys.path.insert(0, SPHERA_DIR)
 
-# Set CPU thread/core count BEFORE importing sphera/numba (e.g. 4 or 8; None = all cores)
+# Set CPU thread/core count BEFORE importing sphera/numba (e.g. 4 or 8; None = all cores). Used by the 1D reference
+# model and the opacity binning, and without a GPU by the whole 3D run (Numba kernels, cpu_numba.py)
 cpu_cores = 8
 if cpu_cores is not None:
     os.environ["NUMBA_NUM_THREADS"] = str(int(cpu_cores))
@@ -94,7 +95,10 @@ def main() -> None:
     # log tau_Ross = -8 of the 1D model (continued above its top), so the 3D model covers log tau -6.9
     # (the run prints H_p and the resulting box; Arcturus: ~2600 Mm wide). Very extended stars (H_p not small
     # compared with the radius, e.g. logg < ~0.5) get a box limited to 0.5 R wide and 0.25 R deep, with a warning.
-    nx, ny, nz = 128, 128, 128        # Number of cells in x, y, z
+    nx, ny, nz = 64, 64, 64        # Number of cells in x, y, z. nz > 64: the extra vertical cells first refine the
+                                   # layers above the surface at the same surface cell (time step; ~1.5x cost at
+                                   # nz 96: the Sun's cells at +5 H_p 0.52 -> 0.16 H_p, uniform 0.094 H_p at nz 128),
+                                   # then the whole grid
     box_width_mm = None            # Horizontal box size Lx = Ly [Mm]  [Sun: 6.0]
     z_bottom_mm = None             # Bottom of the box [Mm] (below the surface)  [Sun: -2.6]
     z_top_mm = None                # Top of the box [Mm]  [Sun: 1.15 = log tau_Ross -8 of the 1D model]. None =
@@ -125,36 +129,63 @@ def main() -> None:
     #            grid), ~2-3x the hydro cost per step (the radiative transfer usually dominates anyway).
     hydro_scheme = "weno5"         # "muscl" or "weno5"
     cfl = 0.4                      # Courant number of the explicit time step
-    bottom_boundary = "closed"     # "closed" (wall + heating layer, robust) or "open" (experimental, unstable at 64^3)
-    perturbation_kms = 1.0         # rms of the random initial vertical-velocity seed [km/s]
+    bottom_boundary = "open"       # "open" (default: inflows on the adiabat, total pressure held, zero net mass flux;
+                                   # no heating layer) or "closed" (wall + heating layer)
+    perturbation_kms = 3.0         # rms of the random initial vertical-velocity seed [km/s] (larger: convection starts
+                                   # sooner, so the start-up dip of Teff is shallower and shorter)
     seed = 12345                   # Random seed of the initial perturbation
 
     # Bottom entropy: the specific entropy [erg/g/K] of the deep adiabat fed in at the bottom of the box.
-    # None = take it from the 1D model (Teff then follows the 1D model). A number = Teff is predicted by the 3D model.
-    # Each run prints the 1D model's value for comparison (Sun: ~1.677e9); +/-1% changes Teff noticeably.
+    # None = the 1D model continued below its bottom (log tau_Ross = 2) with mixing-length theory down to the box
+    # bottom (every star; the Sun: 1.873e9). A number = that value. Teff is in both cases a prediction of the 3D
+    # model; each run prints the MLT value and the old adiabatic one (Sun 1.678e9) for comparison.
     # Star in a box: None = a mixing-length envelope carrying the luminosity below the 1D model (recommended);
     # a number = an adiabatic interior of that entropy instead.
-    s_bottom = None                # e.g. 1.70e9
+    s_bottom = None                # e.g. 1.85e9
+    alpha_mlt = "magic2015"        # Mixing length alpha of the 1D reference model: "magic2015" (3D calibration of
+                                   # Magic et al. 2015: Sun 1.975, Arcturus 1.85) or a number (e.g. 1.5)
+    bottom_mlt_alpha = None        # Mixing length alpha of that continuation (None = the 1D model's alpha; larger =
+                                   # lower bottom entropy, cooler 3D model)
+    recenter_photosphere = True    # Shift the box when its photosphere (mean tau_Ross = 1) drifts more than
+                                   # recenter_tol surface pressure scale heights from z = 0 (checked every
+                                   # recenter_every s of stellar time; None = automatic run length / 12)
+    recenter_tol = 0.5
+    recenter_every = None
 
     # Run control. Times: None = automatic, the solar value (in brackets) scaled with the star's dynamical time
     # H_p / sqrt(P/rho) (the Sun: 23 s; Arcturus: ~11 000 s), so every star runs for the same number of
     # convective turnovers (Arcturus: ~3 weeks of stellar time, the same number of steps as the Sun's hour).
     # Star in a box: 40 global dynamical times sqrt(R^3 / G M) (snapshots every 5). A number is used as given, in s.
     t_end = None                   # Simulated stellar time [s]  [Sun: 3600]
-    run_time_factor = 1.0          # Multiplies the automatic run length (t_end = None) and snapshot interval:
+    run_time_factor = 1.0          # Multiplies the automatic run length (t_end = None) and frame interval:
                                    # 1.0 = default (Sun 60 min; star in a box 40 dynamical times), 2.0 = twice as long
     teff_average_fraction = 0.5    # Final Teff = time average over this last fraction of the run
-    snapshot_every = None          # Simulated time between restart snapshots [s]  [Sun: 600]
+    snapshots_per_turnover = 5.0   # Restart snapshots per convective turnover (also the snapshots the <3D> average
+                                   # and its 1D files are made of: ~8 in the 2-turnover averaging window)
     use_gpu = True                 # Set False for CPU-only mode (also falls back to the CPU if no CUDA GPU)
-    run_name = "sun_64"            # Output folder name: <output_dir>/<run_name>/
+
+    # Relaxation (relax.py). Every run ends with a relaxation report (also in summary.json) and draws relaxation
+    # pages (png_relax/relax1..3_NNNNN.png, their videos <run_name>_relax1..3.mp4) with the frames.
+    # run_until_relaxed = True: run until all criteria are met over the last relax_window_turnovers convective
+    # turnovers (box depth / v_z,rms), at most relax_max_time_factor x the automatic run length; t_end and
+    # run_time_factor are then not used. More tolerances: relax_teff_error, relax_structure_tol, relax_entropy_tol,
+    # relax_vrms_tol, relax_pmode_tol, relax_mass_tol, relax_radius_tol, relax_trend_sigma (see the README).
+    run_until_relaxed = True
+    relax_window_turnovers = 2.0   # Test window [turnovers]; the Teff average and the 1D files then use this window
+    relax_skip_turnovers = 0.5     # Turnovers before the window (start-up transient)
+    relax_max_time_factor = 20.0   # Limit of a run_until_relaxed run [x the automatic run length]
+    relax_teff_tol = 0.002         # Teff steady: no trend beyond 2 sigma or this x Teff
+    relax_flux_tol = 0.05          # Total energy flux constant with depth within this fraction
+    relax_frame_stride = 1         # Relaxation pages with every n-th frame (0 = none)
+    run_name = "Arcturus"            # Output folder name: <output_dir>/<run_name>/
 
     # PNG frames and video
-    n_frames = 1200                 # Number of PNG frames (= video frames), evenly spaced in time from t = 0 to the
+    n_frames = 600                 # Number of PNG frames (= video frames), evenly spaced in time from t = 0 to the
                                    # end of the run, both included (the video lasts n_frames / video_fps seconds)
-    frame_width = 3840             # Width of the PNG frames and of the video [px] (even number)
-    frame_height = 2160             # Height of the PNG frames and of the video [px] (even number)
-    video_fps = 60                 # Video frames per second
-    video_crf = 18                 # H.264 quality (CRF): 0 = lossless, 18 ~ visually lossless, 23 = default, 51 = worst
+    frame_width = 1920             # Width of the PNG frames and of the video [px] (even number)
+    frame_height = 1080             # Height of the PNG frames and of the video [px] (even number)
+    video_fps = 30                 # Video frames per second
+    video_crf = 20                 # H.264 quality (CRF): 0 = lossless, 18 ~ visually lossless, 23 = default, 51 = worst
     frame_workers = 2              # Background processes drawing the PNG frames (0 = draw in the main process)
 
     cfg = RunConfig(
@@ -197,10 +228,22 @@ def main() -> None:
         perturbation_kms=perturbation_kms,
         seed=seed,
         s_bottom=s_bottom,
+        alpha_mlt=alpha_mlt,
+        bottom_mlt_alpha=bottom_mlt_alpha,
+        recenter_photosphere=recenter_photosphere,
+        recenter_tol=recenter_tol,
+        recenter_every=recenter_every,
         t_end=t_end,
         run_time_factor=run_time_factor,
         teff_average_fraction=teff_average_fraction,
-        snapshot_every=snapshot_every,
+        snapshots_per_turnover=snapshots_per_turnover,
+        run_until_relaxed=run_until_relaxed,
+        relax_window_turnovers=relax_window_turnovers,
+        relax_skip_turnovers=relax_skip_turnovers,
+        relax_max_time_factor=relax_max_time_factor,
+        relax_teff_tol=relax_teff_tol,
+        relax_flux_tol=relax_flux_tol,
+        relax_frame_stride=relax_frame_stride,
         use_gpu=use_gpu,
         run_name=run_name,
         work_dir=SPHERA_DIR,
@@ -219,6 +262,10 @@ def main() -> None:
         f"[SPHERA-3D] Teff(3D) = {summary['teff_3d_K']:.1f} +/- {summary['teff_3d_std_K']:.1f} K | "
         f"{summary['frames']} frames, video: {summary['video']}"
     )
+    rx = summary.get("relaxation")
+    if rx:
+        print(f"[SPHERA-3D] Relaxation: {'relaxed' if rx['relaxed'] else 'NOT relaxed'} "
+              f"({sum(c['met'] for c in rx['criteria'].values())}/{len(rx['criteria'])} criteria met)")
 
 
 if __name__ == "__main__":

@@ -51,6 +51,9 @@ class BinnedOpacity:
 
         if is_cupy(xp):
             return kappa_lookup(self, T, P)
+        from . import cpu_numba
+        if cpu_numba.available() and np.size(T) >= cpu_numba.MIN_CELLS:
+            return cpu_numba.kappa_lookup(self, T, P)        # multi-core
         x = xp.clip((xp.log10(T) - self.lT[0]) / (self.lT[1] - self.lT[0]), 0.0, len(self.lT) - 1.000001)
         y = xp.clip((xp.log10(xp.maximum(P, 1.0e-30)) - self.lP[0]) / (self.lP[1] - self.lP[0]), 0.0, len(self.lP) - 1.000001)
         i = x.astype(xp.int32)
@@ -68,6 +71,9 @@ class BinnedOpacity:
 
         if is_cupy(xp):
             return planck_lookup(self, T)
+        from . import cpu_numba
+        if cpu_numba.available() and np.size(T) >= cpu_numba.MIN_CELLS:
+            return cpu_numba.planck_lookup(self, T)          # multi-core
         x = xp.clip((xp.log10(T) - self.lT_B[0]) / (self.lT_B[1] - self.lT_B[0]), 0.0, len(self.lT_B) - 1.000001)
         i = x.astype(xp.int32)
         f = x - i
@@ -99,20 +105,80 @@ class ReferenceModel:
     logg: float
     mass_msun: float
     chi_ross_top: float = float("nan")   # Rosseland mass opacity at the top layer [cm^2/g] (for the binning)
+    # further 1D profiles for the end-of-run comparison plot (compare1d.py); None in caches written before they
+    # were saved (the plot then derives them: chi_Ross from dtau/dz, RHOX by integration, P_rad / g_rad grey)
+    chi_ross: Optional[np.ndarray] = None
+    rhox: Optional[np.ndarray] = None
+    P_rad: Optional[np.ndarray] = None
+    g_rad: Optional[np.ndarray] = None
+    plane_parallel: Optional[bool] = None
+
+    _EXTRA = ("chi_ross", "rhox", "P_rad", "g_rad")
 
     def save(self, path: str) -> None:
+        extra = {k: np.asarray(getattr(self, k)) for k in self._EXTRA if getattr(self, k) is not None}
+        if self.plane_parallel is not None:
+            extra["plane_parallel"] = bool(self.plane_parallel)
         np.savez(path, z=self.z, T=self.T, P_gas=self.P_gas, rho=self.rho, log_tau_ross=self.log_tau_ross,
-                 R1=self.R1, teff=self.teff, logg=self.logg, mass_msun=self.mass_msun, chi_ross_top=self.chi_ross_top)
+                 R1=self.R1, teff=self.teff, logg=self.logg, mass_msun=self.mass_msun, chi_ross_top=self.chi_ross_top,
+                 **extra)
 
     @staticmethod
     def load(path: str) -> "ReferenceModel":
         with np.load(path) as z:
+            extra = {k: np.asarray(z[k]) for k in ReferenceModel._EXTRA if k in z.files}
+            if "plane_parallel" in z.files:
+                extra["plane_parallel"] = bool(z["plane_parallel"])
             return ReferenceModel(z["z"], z["T"], z["P_gas"], z["rho"], z["log_tau_ross"], float(z["R1"]),
                                   float(z["teff"]), float(z["logg"]), float(z["mass_msun"]),
-                                  float(z["chi_ross_top"]) if "chi_ross_top" in z.files else float("nan"))
+                                  float(z["chi_ross_top"]) if "chi_ross_top" in z.files else float("nan"), **extra)
 
 
 PLANCK_LOGT_DEFAULT = (3.0, 5.3)
+
+
+C2_NM_K = 1.4387769e7          # second radiation constant hc/k [nm K]
+
+
+def _planck_fraction_above(x):
+    """Fraction of sigma T^4 / pi in the Planck function at x = hc / (lambda k T) > x (lambda shorter):
+    (15 / pi^4) sum_n e^{-n x} (x^3/n + 3 x^2/n^2 + 6 x/n^3 + 6/n^4) (x >= 0.05)."""
+    x = np.asarray(x, dtype=np.float64)
+    out = np.zeros_like(x)
+    for n in range(1, 200):
+        out += np.exp(-n * x) * (x ** 3 / n + 3 * x ** 2 / n ** 2 + 6 * x / n ** 3 + 6.0 / n ** 4)
+    return (15.0 / np.pi ** 4) * out
+
+
+def _planck_fraction_below(x):
+    """Fraction of sigma T^4 / pi at x' < x (lambda longer), Rayleigh-Jeans side, x < ~1."""
+    x = np.asarray(x, dtype=np.float64)
+    return (15.0 / np.pi ** 4) * (x ** 3 / 3.0 - x ** 4 / 8.0 + x ** 5 / 60.0 - x ** 7 / 5040.0)
+
+
+def add_planck_tails(opa, wl_min_nm: float, wl_max_nm: float, share_short=None, share_long=None) -> None:
+    """Add the Planck function outside the sampled wavelengths [wl_min, wl_max] to the bins (in place), so that
+    sum_b B_b = sigma T^4 / pi: below wl_min (missing 5% of B at 21 kK, 21% at 30 kK, 57% at 50 kK for 91 nm) to the
+    bins of the shortest sampled wavelengths, above wl_max to those of the longest, in the proportions share_short /
+    share_long (default: the bins' shares of B at the highest / lowest tabulated T, where the shortest / longest
+    sampled wavelengths dominate)."""
+    if opa.info.get("planck_tails"):
+        return
+    B = np.exp(np.asarray(opa.ln_B, dtype=np.float64))
+    T = 10.0 ** np.asarray(opa.lT_B, dtype=np.float64)
+    if share_short is None:
+        share_short = B[:, -1] / B[:, -1].sum()
+    if share_long is None:
+        share_long = B[:, 0] / B[:, 0].sum()
+    Btot = 5.670374419e-5 * T ** 4 / np.pi
+    add = (np.asarray(share_short)[:, None] * (Btot * _planck_fraction_above(C2_NM_K / (wl_min_nm * T)))[None]
+           + np.asarray(share_long)[:, None] * (Btot * _planck_fraction_below(C2_NM_K / (wl_max_nm * T)))[None])
+    opa.ln_B = np.log(np.maximum(B + add, 1e-300))
+    opa.info["planck_tails"] = True
+
+
+def _wl_min_nm(teff: float) -> float:
+    return 91.0 if teff > 3500.0 else 130.0         # same wavelength grid convention as the 1D runner
 
 
 def _cache_key(cfg, opacity_logT=None, opacity_logP=None, planck_logT=PLANCK_LOGT_DEFAULT) -> str:
@@ -123,6 +189,7 @@ def _cache_key(cfg, opacity_logT=None, opacity_logP=None, planck_logT=PLANCK_LOG
     items = (cfg.teff, cfg.logg, cfg.m_h, cfg.alpha_m, cfg.c_m, cfg.o_m, cfg.vmicro, cfg.mass_msun,
              tuple(cfg.molecules), cfg.resolving_power, tuple(cfg.bin_edges), cfg.c12_c13, cfg.o16_o18,
              lT, lP, "binned_v1")
+    items = items + _alpha_item(cfg)
     if tuple(planck_logT) != PLANCK_LOGT_DEFAULT:
         items = items + (tuple(planck_logT),)
     if getattr(cfg, "solar_abundances", "gas07") != "gas07":   # default GAS07: same key as before the option
@@ -130,10 +197,18 @@ def _cache_key(cfg, opacity_logT=None, opacity_logP=None, planck_logT=PLANCK_LOG
     return hashlib.sha1(repr(items).encode()).hexdigest()[:16]
 
 
+def _alpha_item(cfg) -> tuple:
+    """Cache-key part of the 1D model's mixing length (none for 1.5, the former fixed value: those caches stay)."""
+    a = getattr(cfg, "alpha_mlt", 1.5)
+    if isinstance(a, str):
+        return ("alpha_mlt", a.strip().lower())
+    return () if float(a) == 1.5 else ("alpha_mlt", float(a))
+
+
 def _ref_key(cfg) -> str:
     """Key of the 1D reference model (stellar parameters only)."""
     items = (cfg.teff, cfg.logg, cfg.m_h, cfg.alpha_m, cfg.c_m, cfg.o_m, cfg.vmicro, cfg.mass_msun,
-             tuple(cfg.molecules), cfg.resolving_power, cfg.c12_c13, cfg.o16_o18, "reference_v1")
+             tuple(cfg.molecules), cfg.resolving_power, cfg.c12_c13, cfg.o16_o18, "reference_v1") + _alpha_item(cfg)
     if getattr(cfg, "solar_abundances", "gas07") != "gas07":   # default GAS07: same key as before the option
         items = items + (cfg.solar_abundances,)
     src = repr(items)
@@ -146,7 +221,7 @@ def _spectrum(cfg, abund, eos, on_gpu: bool) -> dict:
     from sphera.exomol_opacity import load_molecular_opacities
     from sphera.radiative_transfer import build_wavelength_grid
 
-    wl_min = 91.0 if cfg.teff > 3500.0 else 130.0  # same wavelength grid convention as the 1D runner
+    wl_min = _wl_min_nm(cfg.teff)
     wl, _ = build_wavelength_grid(wl_min_nm=wl_min, wl_max_nm=50000.0, resolving_power=cfg.resolving_power)
     gfall_path = os.path.join(cfg.work_dir, "gfall08oct17.dat")
     ensure_gfall_file(gfall_path)
@@ -166,10 +241,14 @@ def _solve_reference(cfg, abund, spec: dict, on_gpu: bool):
 
     print("[3D-OPA] Computing the SPHERA 1D reference model ...")
     model = solve_model_atmosphere(cfg.teff, cfg.logg, abund, cfg.vmicro, list(cfg.molecules), spec["wl"],
-                                   spec["atomic"], spec["mols"], mass_msun=cfg.mass_msun, use_gpu=on_gpu)
+                                   spec["atomic"], spec["mols"], mass_msun=cfg.mass_msun, use_gpu=on_gpu,
+                                   alpha_mlt=getattr(cfg, "alpha_mlt", 1.5))
     ref = ReferenceModel(np.asarray(model.r) - model.R1, np.asarray(model.T), np.asarray(model.P_gas),
                          np.asarray(model.rho), np.asarray(model.log_tau_ross), float(model.R1),
-                         cfg.teff, cfg.logg, cfg.mass_msun, float(model.chi_ross[0]))
+                         cfg.teff, cfg.logg, cfg.mass_msun, float(model.chi_ross[0]),
+                         chi_ross=np.asarray(model.chi_ross), rhox=np.asarray(model.rhox),
+                         P_rad=np.asarray(model.P_rad), g_rad=np.asarray(model.g_rad),
+                         plane_parallel=bool(getattr(model, "plane_parallel", False)))
     return ref, list(model.eos_states)
 
 
@@ -201,7 +280,11 @@ def build_binned_opacities(cfg, abund, eos, xp, on_gpu: bool, cache_dir: str, re
     key = _cache_key(cfg, lT_rng, lP_rng, planck_logT)
     opa_path = os.path.join(cache_dir, f"opacity_bins_{key}.npz")
     if os.path.exists(opa_path):
-        return BinnedOpacity.load(opa_path), ref
+        opa = BinnedOpacity.load(opa_path)
+        if not opa.info.get("planck_tails"):         # table from before the tails were added: add them once
+            add_planck_tails(opa, _wl_min_nm(cfg.teff), 50000.0)
+            opa.save(opa_path)
+        return opa, ref
 
     from sphera.radiative_transfer import compute_trapezoidal_weights_cm, planck_lambda_and_dBdT
     from sphera.solver import OpacityEngine
@@ -336,6 +419,13 @@ def build_binned_opacities(cfg, abund, eos, xp, on_gpu: bool, cache_dir: str, re
         "built_s": round(time.time() - t0, 1),
     }
     opa = BinnedOpacity(lT, lP, ln_kappa, lT_B, ln_B, edges, info)
+    # Planck function beyond the sampled wavelengths, to the bins of the shortest / longest 2% (in log lambda)
+    lw = np.log(wl)
+    end_s = lw <= lw[0] + 0.02 * (lw[-1] - lw[0])
+    end_l = lw >= lw[-1] - 0.02 * (lw[-1] - lw[0])
+    sh_s = np.bincount(bin_idx[end_s], weights=w[end_s], minlength=n_bin)
+    sh_l = np.bincount(bin_idx[end_l], weights=w[end_l], minlength=n_bin)
+    add_planck_tails(opa, float(wl[0]), float(wl[-1]), sh_s / sh_s.sum(), sh_l / sh_l.sum())
     os.makedirs(cache_dir, exist_ok=True)
     opa.save(opa_path)
     print(f"[3D-OPA] Binned opacities built in {time.time() - t0:.0f}s; wavelengths per bin {counts.tolist()}")

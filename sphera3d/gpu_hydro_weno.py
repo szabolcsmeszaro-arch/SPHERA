@@ -65,6 +65,12 @@ __device__ void hllc_lm(double rL, double uL, double aL, double bL, double pL, d
 }
 
 // face flux from the left and right primitive states (rho, vx, vy, vz, P, e) along dir (0 = x, 1 = y, 2 = z)
+// sound speed of a face state W (cell c^2 and P / rho): Gamma_1 p / rho with the cell's Gamma_1, >= the cell's
+__device__ __forceinline__ double cface(double c2, const double* W, double pr)
+{
+    return sqrt(c2 * fmax(1.0, (W[4] / W[0]) / pr));
+}
+
 __device__ void w5_face(const double* WL, const double* WR, double cL, double cR, int dir, double* F)
 {
     int iu = 1 + dir, ia = (dir == 0) ? 2 : 1, ib = (dir == 2) ? 2 : 3;
@@ -88,19 +94,19 @@ extern "C" __global__ void w5_flux_xy(const double* R, const double* VX, const d
                                       const double* P, const double* EE, const double* C2, double* F,
                                       double ef, int dir, int nz, int nx, int ny)
 {
-    long t = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    long pl = (long)nx * ny;
-    if (t >= (long)nz * pl) return;
-    long ntot = (long)(nz + 2 * NG) * pl;
+    long long t = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long pl = (long long)nx * ny;
+    if (t >= (long long)nz * pl) return;
+    long long ntot = (long long)(nz + 2 * NG) * pl;
     int j = t % ny;
     int ix = (t / ny) % nx;
     int k = t / pl + NG;
-    long base = (long)k * pl;
-    long q[6];                                   // cells i-2 .. i+3 along dir
+    long long base = (long long)k * pl;
+    long long q[6];                                   // cells i-2 .. i+3 along dir
     for (int m = 0; m < 6; ++m) {
         int o = m - 2;
-        if (dir == 0) q[m] = base + (long)(((ix + o) % nx + nx) % nx) * ny + j;
-        else          q[m] = base + (long)ix * ny + (((j + o) % ny + ny) % ny);
+        if (dir == 0) q[m] = base + (long long)(((ix + o) % nx + nx) % nx) * ny + j;
+        else          q[m] = base + (long long)ix * ny + (((j + o) % ny + ny) % ny);
     }
     const double* W[6] = {R, VX, VY, VZ, P, EE};
     double WL[6], WR[6];
@@ -112,26 +118,26 @@ extern "C" __global__ void w5_flux_xy(const double* R, const double* VX, const d
     if (w5_bad(WL, ef)) for (int n = 0; n < 6; ++n) WL[n] = W[n][q[2]];
     if (w5_bad(WR, ef)) for (int n = 0; n < 6; ++n) WR[n] = W[n][q[3]];
     double out[5];
-    w5_face(WL, WR, sqrt(C2[q[2]]), sqrt(C2[q[3]]), dir, out);
-    long i = q[2];
+    w5_face(WL, WR, cface(C2[q[2]], WL, P[q[2]] / R[q[2]]), cface(C2[q[3]], WR, P[q[3]] / R[q[3]]), dir, out);
+    long long i = q[2];
     for (int n = 0; n < 5; ++n) F[n * ntot + i] = out[n];
 }
 
-__device__ __forceinline__ double w5_H(const double* R, const double* g, const double* dz, int j, long pl, long c)
+__device__ __forceinline__ double w5_H(const double* R, const double* g, const double* dz, int j, long long pl, long long c)
 {
-    return 0.5 * (R[(long)j * pl + c] * g[j] * dz[j] + R[(long)(j + 1) * pl + c] * g[j + 1] * dz[j + 1]);
+    return 0.5 * (R[(long long)j * pl + c] * g[j] * dz[j] + R[(long long)(j + 1) * pl + c] * g[j + 1] * dz[j + 1]);
 }
 
 // one z state of cell k of column c: side = +1 (value at k+1/2) or -1 (value at k-1/2)
-__device__ void w5_state_z(const double* const* W, const double* g, const double* dz, int k, int N, long pl, long c,
+__device__ void w5_state_z(const double* const* W, const double* g, const double* dz, int k, int N, long long pl, long long c,
                            int side, double ef, double* S)
 {
     const double* R = W[0];
     const double* P = W[4];
-    long i = (long)k * pl + c;
+    long long i = (long long)k * pl + c;
     double half = 0.5 * (R[i] * g[k]) * dz[k];
     if (k >= 2 && k <= N - 3) {
-        long im2 = i - 2 * pl, im1 = i - pl, ip1 = i + pl, ip2 = i + 2 * pl;
+        long long im2 = i - 2 * pl, im1 = i - pl, ip1 = i + pl, ip2 = i + 2 * pl;
         for (int n = 0; n < 6; ++n) {
             if (n == 4) continue;
             const double* a = W[n];
@@ -150,7 +156,7 @@ __device__ void w5_state_z(const double* const* W, const double* g, const double
         if (!w5_bad(S, ef)) return;
     }
     for (int n = 0; n < 6; ++n) S[n] = W[n][i];
-    S[4] = (side > 0) ? P[i] - half : P[i] + half;
+    S[4] = (side > 0) ? fmax(P[i] - half, 0.1 * P[i]) : P[i] + half;    // positive (hydro.FACE_FLOOR)
 }
 
 // z flux through the faces k+1/2, k = NG-1 .. NG+nz-1 (closed bottom: the wall face k = NG-1)
@@ -158,24 +164,25 @@ extern "C" __global__ void w5_flux_z(const double* R, const double* VX, const do
                                      const double* P, const double* EE, const double* C2, const double* g,
                                      const double* dz, double* F, double ef, int nz, int nx, int ny, int closed_bottom)
 {
-    long t = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    long pl = (long)nx * ny;
-    if (t >= (long)(nz + 1) * pl) return;
+    long long t = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long pl = (long long)nx * ny;
+    if (t >= (long long)(nz + 1) * pl) return;
     int N = nz + 2 * NG;
-    long ntot = (long)N * pl;
-    long c = t % pl;
+    long long ntot = (long long)N * pl;
+    long long c = t % pl;
     int k = (int)(t / pl) + NG - 1;
-    long i = (long)k * pl + c;
+    long long i = (long long)k * pl + c;
     const double* W[6] = {R, VX, VY, VZ, P, EE};
     double WL[6], WR[6];
     w5_state_z(W, g, dz, k + 1, N, pl, c, -1, ef, WR);
     if (closed_bottom && k == NG - 1) {          // wall face: no mass/energy flux, wall pressure only
-        F[i] = 0.0; F[ntot + i] = 0.0; F[2 * ntot + i] = 0.0; F[3 * ntot + i] = WR[4]; F[4 * ntot + i] = 0.0;
+        F[i] = 0.0; F[ntot + i] = 0.0; F[2 * ntot + i] = 0.0; F[4 * ntot + i] = 0.0;
+        F[3 * ntot + i] = wall_pressure(WR[4], WR[0], WR[3], sqrt(C2[i + pl]));
         return;
     }
     w5_state_z(W, g, dz, k, N, pl, c, +1, ef, WL);
     double out[5];
-    w5_face(WL, WR, sqrt(C2[i]), sqrt(C2[i + pl]), 2, out);
+    w5_face(WL, WR, cface(C2[i], WL, P[i] / R[i]), cface(C2[i + pl], WR, P[i + pl] / R[i + pl]), 2, out);
     for (int n = 0; n < 5; ++n) F[n * ntot + i] = out[n];
 }
 
@@ -184,22 +191,22 @@ extern "C" __global__ void w5_update(double* rho, double* mx, double* my, double
                                      const double* R, const double* g, const double* dz, const double* Q,
                                      double dx, double dy, double dt, double c0, double c1, int nz, int nx, int ny)
 {
-    long t = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    long pl = (long)nx * ny;
-    long nint = (long)nz * pl;
+    long long t = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long pl = (long long)nx * ny;
+    long long nint = (long long)nz * pl;
     if (t >= nint) return;
-    long ntot = (long)(nz + 2 * NG) * pl;
+    long long ntot = (long long)(nz + 2 * NG) * pl;
     int j = t % ny;
     int ix = (t / ny) % nx;
     int k = t / pl + NG;
-    long i = (long)k * pl + (long)ix * ny + j;
-    long xm = i + (long)(((ix - 1 + nx) % nx) - ix) * ny;
-    long ym = i + (((j - 1 + ny) % ny) - j);
+    long long i = (long long)k * pl + (long long)ix * ny + j;
+    long long xm = i + (long long)(((ix - 1 + nx) % nx) - ix) * ny;
+    long long ym = i + (((j - 1 + ny) % ny) - j);
     double dzk = dz[k];
     double* U[5] = {rho, mx, my, mz, E};
     double tmp[5];
     for (int n = 0; n < 5; ++n) {
-        long o = n * ntot;
+        long long o = n * ntot;
         double dFx = (FX[o + i] - FX[o + xm]) / dx;
         double dFy = (FY[o + i] - FY[o + ym]) / dy;
         double dFz = (FZ[o + i] - FZ[o + i - pl]) / dzk;
@@ -257,6 +264,9 @@ class FusedHydroWeno:
         self.k_fxy = mod.get_function("w5_flux_xy")
         self.k_fz = mod.get_function("w5_flux_z")
         self.k_upd = mod.get_function("w5_update")
+        if hydro.bottom == "open":
+            from .gpu_hydro import open_bottom_setup
+            open_bottom_setup(self, hydro, mod)
 
     def step(self, dt, Q_rad):
         import cupy as cp
@@ -276,12 +286,15 @@ class FusedHydroWeno:
                                          ef, np.int64(ncell)))
             _launch(self.k_ghost, nx * ny, (self.R, self.VX, self.VY, self.VZ, self.EE, self.g, self.dz,
                                             i32(nz), i32(nx), i32(ny)) + self.eos_args)
+            if h.bottom == "open":          # open bottom: hyd_open_bottom / hyd_open_vz (= hydro.open_bottom_ghosts)
+                from .gpu_hydro import open_bottom_launch
+                open_bottom_launch(self, h)
             _launch(self.k_eos, ncell, (self.R, self.EE, self.P, self.C2, np.int64(ncell)) + self.eos_args)
             prims = (self.R, self.VX, self.VY, self.VZ, self.P, self.EE, self.C2)
             _launch(self.k_fxy, nint, prims + (self.FX, ef, i32(0), i32(nz), i32(nx), i32(ny)))
             _launch(self.k_fxy, nint, prims + (self.FY, ef, i32(1), i32(nz), i32(nx), i32(ny)))
             _launch(self.k_fz, (nz + 1) * nx * ny, prims + (self.g, self.dz, self.FZ, ef, i32(nz), i32(nx), i32(ny),
-                                                            i32(1)))
+                                                            i32(1 if h.bottom == "closed" else 0)))
             _launch(self.k_upd, nint, (h.rho, h.mx, h.my, h.mz, h.E, self.U0, self.FX, self.FY, self.FZ, self.R,
                                        self.g, self.dz, Q, f64(h.dx), f64(h.dy), f64(dt), f64(c0), f64(c1),
                                        i32(nz), i32(nx), i32(ny)))

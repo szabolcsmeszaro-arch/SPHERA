@@ -2,7 +2,7 @@
 
 import os
 from dataclasses import dataclass, field
-from typing import Optional, Sequence, Tuple
+from typing import Any, Optional, Sequence, Tuple
 
 MM = 1.0e8  # 1 Mm in cm
 
@@ -103,10 +103,19 @@ class RunConfig:
     # dz_ratio_deep / dz_ratio_top over the scale widths below / above (the photosphere needs dz <~ 0.1 H_p)
     dz_ratio_deep: float = 6.0
     # None = automatic: as large as needed for the photosphere to keep the cell size of the solar set-up with a
-    # top at 0.55 Mm and dz_ratio_top = 2.5 (the higher automatic top only gets coarser thin upper layers)
+    # top at 0.55 Mm and dz_ratio_top = 2.5 (the higher automatic top only gets coarser thin upper layers); for
+    # nz > 64 (scaling.NZ_REF) the surface cell keeps its size on the 64-cell grid (0.1 H_p: the time step stays)
+    # and the extra cells lower the ratio, i.e. refine the layers above the surface, down to uniform cells there
+    # (ratio 1: the Sun ~nz 117, giants similar); more cells then refine the whole grid. Every star alike (all
+    # lengths scale with H_p). A number = used as given
     dz_ratio_top: Optional[float] = None
     dz_width_deep: Optional[float] = None   # [0.5 Mm]
     dz_width_top: Optional[float] = None    # [0.2 Mm]
+    # height [cm] above z = 0 up to which the cells keep the surface size before the top stretching starts (the
+    # photosphere's cooling layer and the corrugated tau = 1 surface). None = automatic: 0 for nz <= 64 (too few
+    # cells), for nz > 64 the extra cells first extend it up to 2 surface H_p (the Sun: 0.3 Mm), then refine the
+    # layers above (scaling.py)
+    dz_plateau_top: Optional[float] = None
 
     # ---- radiative transfer
     # "plane-parallel": rays are straight lines in the box (fixed inclination at every height).
@@ -128,15 +137,45 @@ class RunConfig:
     #          the star-in-a-box model always uses "muscl".
     hydro_scheme: str = "muscl"
     cfl: float = 0.40
-    bottom_boundary: str = "closed"     # "closed" (wall + heating layer, robust) or "open" (inflow at fixed entropy)
+    # "open" (default; MURaM / CO5BOLD-type: total pressure P_gas + rho v_z^2 held at P_bot, the column mass,
+    # inflows on the inflow adiabat, mass flux continued with zero net mass flux; no heating layer; re-centring on
+    # the photosphere rescales P_bot with the shifted column) or "closed" (wall + bottom heating layer)
+    bottom_boundary: str = "open"
     bottom_relax_depth: Optional[float] = None  # [0.4 Mm] closed bottom: depth of the layer relaxed to the adiabat
     bottom_relax_time: Optional[float] = None   # [60 s] relaxation time at the very bottom (weight -> 0 at relax_depth)
-    # specific entropy of the deep adiabat [erg/g/K] fed in at the bottom. None = the 1D reference model's deep
-    # adiabat (Teff then follows the 1D model); a number = that adiabat (initial interior + bottom heating layer),
-    # so the resulting Teff is a prediction of the 3D model. The run prints the 1D model's value for comparison.
+    # specific entropy of the deep adiabat [erg/g/K] fed in at the bottom (box in a star). None = the entropy at the
+    # box bottom of the 1D model continued below its bottom (log tau_Ross = 2) with mixing-length theory (initial.py
+    # mlt_extension; for every star: the superadiabatic layers below the photosphere raise the entropy well above
+    # its value at log tau 2, the Sun by 0.19e9); a number = that adiabat (initial interior + bottom heating layer).
+    # Either way the resulting Teff is a prediction of the 3D model; the run prints both values for comparison.
     s_bottom: Optional[float] = None
+    # mixing-length alpha of the 1D reference model (opacity binning, starting atmosphere): "magic2015" (default:
+    # the 3D-calibrated alpha of Magic et al. 2015, Stagger grid, s_bot calibration - the Sun 1.975, Arcturus 1.85;
+    # clamped to the grid's range, Teff 4000-7000 K, log g 1.5-5), "magic2015_ds" (their entropy-jump calibration)
+    # or a number (SPHERA's former default 1.5)
+    alpha_mlt: Any = "magic2015"
+    # mixing-length alpha of that continuation (None = the 1D model's alpha_mlt). A larger alpha (more efficient
+    # convection) gives a lower deep entropy and so a cooler 3D model (the Sun: 1.5 -> 1.873e9 erg/g/K, 6027 K at
+    # 64^3; 2.0 -> 1.810e9, 5865 K)
+    bottom_mlt_alpha: Optional[float] = None
+    # re-centring of the box on the photosphere (box in a star, closed bottom): the box keeps the mass of its starting
+    # model, so if the 3D structure settles more or less extended than the 1D start (e.g. a higher bottom entropy:
+    # the Sun 64^3 with the MLT bottom entropy put tau_Ross = 1 at z = +0.45 Mm), the photosphere drifts away from
+    # z = 0 and the atmosphere above it is cut short. Every recenter_every seconds of stellar time [None = the
+    # automatic run length / 12; Sun ~300 s] the mean height of the tau_Ross = 1 surface over the last interval is
+    # measured, and if it is more than recenter_tol surface pressure scale heights from z = 0 the whole structure is
+    # shifted so that it lies at z = 0 (material shifted out of the bottom is removed, an isothermal hydrostatic
+    # continuation is added at the top, or the reverse). The relaxation test window then starts after the shift.
+    recenter_photosphere: bool = True
+    recenter_tol: float = 0.5
+    recenter_every: Optional[float] = None
     radial_damping_time: Optional[float] = None   # [300 s] damping of the horizontally averaged v_z (radial p-modes); 0 = off
-    perturbation_kms: float = 1.0   # rms of the random initial vertical-velocity seed [km/s]
+    # implicit radiative heating (box in a star, rad_update.py): True = backward Euler including the flow's heating of
+    # the last steps, Q_eff = (Q - dt lambda H) / (1 + dt lambda), which radiates exactly what the flow supplies in a
+    # steady state; False = the former Q / (1 + dt lambda), whose steady state radiates (1 + dt lambda) x more than the
+    # flow supplies where the gas radiates faster than the time step (dt lambda > 1, e.g. giant photospheres)
+    rad_energy_conserving: bool = True
+    perturbation_kms: float = 2.0   # rms of the random initial vertical-velocity seed [km/s] (1.0 before 2026-12-20)
     seed: int = 12345
 
     # ---- run control and output
@@ -147,12 +186,44 @@ class RunConfig:
     # (a restart continues the same schedule). None = use png_every instead.
     n_frames: Optional[int] = 120
     png_every: Optional[float] = None       # [30 s] simulated time between PNG frames (only if n_frames is None)
-    snapshot_every: Optional[float] = None  # [600 s] between restart snapshots (.npz)
+    # restart snapshots (.npz; also the snapshots the <3D> average and its 1D files are made of) per convective
+    # turnover (depth / v_z,rms below the surface; star in a box (R1 - core radius) / v_rms): their spacing in time
+    # follows the turnover time as convection develops. (Replaces snapshot_every [s] since 2026-12-21; the Sun's
+    # 600 s were ~2.5 per turnover, ~5 in the 2-turnover averaging window.)
+    snapshots_per_turnover: float = 4.0
     teff_average_fraction: float = 0.5   # Teff = time average over the last fraction of the run
-    # multiplies the automatic run length t_end and snapshot interval (box in a star: 156 surface time units, the
-    # Sun 60 min; star in a box: 40 dynamical times); 2.0 = twice as long. Ignored for t_end / snapshot_every set
-    # explicitly. Physical relaxation and damping times are not affected.
+    # multiplies the automatic run length t_end and frame interval (box in a star: 156 surface time units, the
+    # Sun 60 min; star in a box: 40 dynamical times); 2.0 = twice as long. Ignored for a t_end set explicitly.
+    # Physical relaxation and damping times are not affected.
     run_time_factor: float = 1.0
+    # ---- relaxation (relax.py): a report at the end of every run, and relaxation pages (relax1..3_NNNNN.png in
+    # png_relax/, <= 3 x 2 panels each, with their videos) drawn with the frames. run_until_relaxed = True: the run
+    # goes on until all relaxation criteria are met over the last relax_window_turnovers convective turnovers
+    # (after the first relax_skip_turnovers), checked at every relaxation sample, but at most relax_max_time_factor
+    # x the automatic run length; t_end and run_time_factor are then ignored (frames and snapshots keep the spacing
+    # of the automatic run length, so a longer run has more of them). Criteria (value <= allowed; "steady" =
+    # no trend within 2 sigma, or a change below the tolerance): see relax.py and the README.
+    run_until_relaxed: bool = False
+    relax_window_turnovers: float = 2.0     # length of the test window [convective turnovers D / v]
+    relax_skip_turnovers: float = 1.0       # turnovers before the window (start-up transient)
+    relax_max_time_factor: float = 10.0     # run_until_relaxed: stop anyway after this x the automatic run length
+    relax_samples: int = 400                # relaxation samples per (automatic) run length
+    relax_teff_tol: float = 0.002           # Teff steady: half-difference below this x Teff (drift across the window
+                                            # below 2 x this), or below relax_trend_sigma x its statistical error
+    relax_teff_error: float = 0.002         # error of the mean Teff over the window <= this x Teff
+    relax_flux_tol: float = 0.05            # box: |F_total(z) / F_top - 1|; star in a box: |L_out / L_core - 1|, L steady
+    relax_structure_tol: float = 0.002      # box: <T> on tau surfaces steady within this x T (halves; drift 2 x this)
+    relax_trend_sigma: float = 2.5          # noise limit [sigma] of the Teff-trend and <T>(tau) tests (the other
+                                            # steadiness tests: 2 sigma; 2.5 since 2026-12-21, before 2)
+    relax_entropy_tol: float = 0.001        # box: deep and minimum mean entropy steady within this x s (halves;
+                                            # drift 2 x this)
+    relax_vrms_tol: float = 0.05            # v_rms steady within this fraction (halves; drift 2 x this)
+    relax_pmode_tol: float = 0.03           # box: rms of the mean surface v_z (in the louder half of the window)
+                                            # <= this x surface v_z,rms (0.2 before 2026-12-21: never limiting; settled
+                                            # Sun runs 0.005-0.024, first turnover after the start 0.03-0.05)
+    relax_mass_tol: float = 0.001           # mass change over the window
+    relax_radius_tol: float = 0.01          # star in a box: R* steady within this fraction
+    relax_frame_stride: int = 1             # relaxation pages with every n-th frame (0 = none)
     frame_width: int = 1600         # [px] size of the PNG frames = size of the video (even numbers, for H.264)
     frame_height: int = 900         # [px]
     video_fps: int = 12             # frames per second of the MP4
@@ -199,6 +270,17 @@ class RunConfig:
             raise ValueError("n_frames must be >= 2 (first and last frame), or None to use png_every")
         if not float(self.run_time_factor) > 0.0:
             raise ValueError("run_time_factor must be > 0 (1.0 = the default run length)")
+        for k in ("relax_window_turnovers", "relax_max_time_factor", "relax_teff_tol", "relax_teff_error",
+                  "relax_flux_tol", "relax_structure_tol", "relax_entropy_tol", "relax_vrms_tol", "relax_pmode_tol",
+                  "relax_mass_tol", "relax_radius_tol", "relax_trend_sigma", "snapshots_per_turnover"):
+            if not float(getattr(self, k)) > 0.0:
+                raise ValueError(f"{k} must be > 0")
+        if float(self.relax_skip_turnovers) < 0.0:
+            raise ValueError("relax_skip_turnovers must be >= 0")
+        if int(self.relax_samples) < 20:
+            raise ValueError("relax_samples must be >= 20")
+        if int(self.relax_frame_stride) < 0:
+            raise ValueError("relax_frame_stride must be >= 0 (0 = no relaxation pages)")
         if int(self.frame_workers) < 0:
             raise ValueError("frame_workers must be >= 0")
         if self.model_type not in ("auto", "box-in-star", "star-in-box"):
@@ -224,7 +306,20 @@ class RunConfig:
             raise ValueError(f"rt_geometry 'spherical'{' (automatic for log g < 4.0)' if self.rt_geometry_auto else ''}"
                              f" needs an even n_phi (n_phi = {self.n_phi})")
         if self.s_bottom is not None and not (1.0e8 < float(self.s_bottom) < 1.0e11):
-            raise ValueError("s_bottom is a specific entropy in erg/g/K (e.g. 1.68e9 for the Sun); None = 1D adiabat")
+            raise ValueError("s_bottom is a specific entropy in erg/g/K (e.g. 1.87e9 for the Sun); None = 1D model "
+                             "continued with mixing-length theory")
+        if not self.recenter_tol > 0.0:
+            raise ValueError("recenter_tol must be > 0 [surface pressure scale heights]")
+        if self.recenter_every is not None and not float(self.recenter_every) > 0.0:
+            raise ValueError("recenter_every must be > 0 [s] (None = automatic)")
+        if isinstance(self.alpha_mlt, str):
+            if self.alpha_mlt.strip().lower() not in ("magic2015", "magic2015_sbot", "3d", "stagger", "magic2015_ds",
+                                                      "magic2015_ssj", "3d_ds"):
+                raise ValueError("alpha_mlt must be a number or 'magic2015' / 'magic2015_sbot' / 'magic2015_ds'")
+        elif not (isinstance(self.alpha_mlt, (int, float)) and 0.1 <= float(self.alpha_mlt) <= 10.0):
+            raise ValueError("alpha_mlt must be a mixing-length parameter (0.1-10) or 'magic2015'")
+        if self.bottom_mlt_alpha is not None and not (0.1 <= float(self.bottom_mlt_alpha) <= 10.0):
+            raise ValueError("bottom_mlt_alpha is a mixing-length parameter (0.1-10; None = the 1D model's 1.5)")
 
     @property
     def out_dir(self) -> str:
@@ -236,8 +331,9 @@ def make_z_grid(cfg: "RunConfig", z_top: float):
     import numpy as np
 
     zf = np.linspace(cfg.z_bottom, z_top, 20001)
+    zp = float(getattr(cfg, "dz_plateau_top", None) or 0.0)     # fine cells up to z = zp, then the top stretching
     f = (1.0 + (cfg.dz_ratio_deep - 1.0) * np.tanh(np.maximum(-zf, 0.0) / cfg.dz_width_deep) ** 2
-         + (cfg.dz_ratio_top - 1.0) * np.tanh(np.maximum(zf, 0.0) / cfg.dz_width_top) ** 2)
+         + (cfg.dz_ratio_top - 1.0) * np.tanh(np.maximum(zf - zp, 0.0) / cfg.dz_width_top) ** 2)
     s = np.concatenate([[0.0], np.cumsum(0.5 * (1.0 / f[1:] + 1.0 / f[:-1]) * np.diff(zf))])
     faces = np.interp(np.linspace(0.0, s[-1], cfg.nz + 1), s, zf)
     faces[0], faces[-1] = cfg.z_bottom, z_top

@@ -381,13 +381,25 @@ def sample_on_grid(prof: Dict[str, Any], xp: Any, N: int, ng: int, dx: float, n_
     rho = s_rho / n3
     e = s_rhoe / s_rho
     ln_rho0 = ln_ref + xp.log(s_bg / n3)
+    # background pressures averaged over each face (n_sub x n_sub points), consistent with the volume-averaged
+    # densities: the well-balanced gravity G_bg = (P0F+ - P0F-) / (dx rho0) is then the cell average of grad P / rho
+    # (point values at the face centres made the diagonal gravity ~10% too weak at dx = 2 H_p, ~35% at 4 H_p)
     lnP0F = []
     cf = 0.5 * (c[1:] + c[:-1])                                               # face positions along an axis
     for a in range(3):
         coords = [c, c, c]
         coords[a] = cf
         Xa, Ya, Za = coords[0][:, None, None], coords[1][None, :, None], coords[2][None, None, :]
-        lnP0F.append(xp.interp(xp.sqrt(Xa * Xa + Ya * Ya + Za * Za), r_p, lnP_p))
+        ln_c = xp.interp(xp.sqrt(Xa * Xa + Ya * Ya + Za * Za), r_p, lnP_p)    # face centre (overflow guard)
+        acc = xp.zeros_like(ln_c)
+        for o1 in offs:
+            for o2 in offs:
+                d = [0.0, 0.0, 0.0]
+                t = [b for b in range(3) if b != a]
+                d[t[0]], d[t[1]] = o1 * dx, o2 * dx
+                rr = xp.sqrt((Xa + d[0]) ** 2 + (Ya + d[1]) ** 2 + (Za + d[2]) ** 2)
+                acc += xp.exp(xp.clip(xp.interp(rr, r_p, lnP_p) - ln_c, -700.0, 700.0))
+        lnP0F.append(ln_c + xp.log(acc / float(n_sub * n_sub)))
     return {"rho": rho, "e": e, "ln_rho0": ln_rho0, "ln_P0F": lnP0F, "centres": c}
 
 

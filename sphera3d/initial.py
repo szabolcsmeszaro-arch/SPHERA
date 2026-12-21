@@ -1,10 +1,13 @@
-"""Starting model for the 3D box: SPHERA 1D reference atmosphere + adiabatic interior, in discrete hydrostatic
+"""Starting model for the 3D box: SPHERA 1D reference atmosphere + interior below it, in discrete hydrostatic
 equilibrium for the tabulated EOS, with a small random velocity field to seed convection.
 
-The adiabatic interior is either the continuation of the 1D model (default: integrated downward from its deepest
-point with the EOS nabla_ad) or, with ``s_bottom``, the adiabat of the chosen specific entropy [erg/g/K] (from the
-EOS table's entropy), joined to the 1D model at the 1D model's deepest point."""
+The interior below the 1D model (which ends at log tau_Ross = 2) is by default its mixing-length continuation
+(mlt_extension: the superadiabatic layers below the photosphere down to the deep adiabat, for dwarfs and giants
+alike), whose entropy at the bottom of the box is the inflow entropy kept by the bottom heating layer. With
+``s_bottom`` it is the adiabat of the chosen specific entropy [erg/g/K] (from the EOS table's entropy), joined to the
+1D model at the 1D model's deepest point."""
 
+import math
 from typing import Dict, Optional
 
 import numpy as np
@@ -34,6 +37,63 @@ def _adiabatic_extension(ref, eos_solver, g_of_z, z_stop, dz_step=5.0e5):
     return np.array(zs), np.array(Ts), np.array(Ps)
 
 
+def mlt_extension(ref, eos_solver, opa, g_of_z, z_stop, alpha_mlt: Optional[float] = None,
+                  step_hp: float = 0.02):
+    """Integrate T(z), P(z) downward from the bottom of the reference model with the temperature gradient of
+    mixing-length theory (Henyey et al. 1965, SPHERA's 1D implementation; alpha_mlt None = the 1D model's alpha),
+    carrying the flux sigma Teff^4 (R1 / (R1 + z))^2 of the 1D model (Rosseland opacity from the bins, exact at
+    depth). Below log tau_Ross = 2 (the 1D model's bottom) convection is still strongly superadiabatic (the Sun:
+    nabla - nabla_ad = 0.23 there), so this continuation, not an adiabat started there, gives the deep entropy the
+    1D model implies (the Sun: 1.87e9 instead of 1.68e9 erg/g/K at 2.6 Mm, ~450 K in Teff of the 3D model).
+    Returns z (descending, starting at the 1D model's bottom), T, P and the largest nabla - nabla_ad met."""
+    from sphera.convection_hse import ALPHA_MLT, henyey_mlt_point
+    from .initial_global import SIGMA_SB, rosseland_from_bins
+
+    alpha = ALPHA_MLT if alpha_mlt is None else float(alpha_mlt)
+    R1, teff = float(ref.R1), float(ref.teff)
+    order = np.argsort(ref.z)
+    zb = float(ref.z[order][0])
+    T, P = float(ref.T[order][0]), float(ref.P_gas[order][0])
+
+    def grad(z, T, P):
+        """(nabla, nabla_ad, d ln P / d(-z)) at (z, T, P)."""
+        st = eos_solver.solve(T, P, with_thermo=True)
+        g = g_of_z(z)
+        rho = st.rho
+        Hp = P / (rho * g)
+        kap = rosseland_from_bins(opa, T, P)
+        F = SIGMA_SB * teff ** 4 * (R1 / (R1 + z)) ** 2
+        n_ad = st.nabla_ad
+        n_rad = 3.0 * kap * rho * Hp * F / (16.0 * SIGMA_SB * T ** 4)
+        if n_rad <= n_ad:
+            return n_rad, n_ad, 1.0 / Hp
+        lo, hi = n_ad, n_rad                            # F_rad(nabla) + F_conv(nabla) = F on [nabla_ad, nabla_rad]
+        for _ in range(60):
+            mid = 0.5 * (lo + hi)
+            Fc, _ = henyey_mlt_point(T, P, rho, st.c_p, st.Q_thermo, n_ad, g, kap, mid, alpha_mlt=alpha)
+            if 16.0 * SIGMA_SB * T ** 4 * mid / (3.0 * kap * rho * Hp) + Fc > F:
+                hi = mid
+            else:
+                lo = mid
+        return 0.5 * (lo + hi), n_ad, 1.0 / Hp
+
+    zs, Ts, Ps = [zb], [T], [P]
+    z, lnT, lnP = zb, math.log(T), math.log(P)
+    sup_max = 0.0
+    while z > z_stop:
+        n1, na1, dl1 = grad(z, T, P)                    # d ln P / d(-z) = 1 / H_p; d ln T = nabla d ln P
+        sup_max = max(sup_max, n1 - na1)
+        h = min(step_hp / dl1, z - z_stop + 1.0)
+        Tm, Pm = math.exp(lnT + 0.5 * h * n1 * dl1), math.exp(lnP + 0.5 * h * dl1)
+        n2, _, dl2 = grad(z - 0.5 * h, Tm, Pm)
+        lnT += h * n2 * dl2
+        lnP += h * dl2
+        z -= h
+        T, P = math.exp(lnT), math.exp(lnP)
+        zs.append(z); Ts.append(T); Ps.append(P)
+    return np.array(zs), np.array(Ts), np.array(Ps), sup_max
+
+
 def adiabat_e_of_rho(eos_tab, s_target: float):
     """(log10 rho grid, e grid) of the adiabat s = s_target from the EOS table (valid densities only)."""
     e_grid = eos_tab.e_on_adiabat(s_target)
@@ -59,19 +119,28 @@ def top_extension(ref, g_of_z, z_top: float, n: int = 200):
 
 
 def build_initial_stratification(ref, eos_solver, eos_tab, z_centers, dz_cells, g_of_z,
-                                 s_bottom: Optional[float] = None, ext_step: float = 5.0e5) -> Dict[str, np.ndarray]:
+                                 s_bottom: Optional[float] = None, ext_step: float = 5.0e5,
+                                 mlt_opa=None, alpha_mlt: Optional[float] = None) -> Dict[str, np.ndarray]:
     """1D starting stratification on the cell centres plus NG bottom ghost levels.
 
+    Below the 1D model: with ``mlt_opa`` (the binned opacities) its mixing-length continuation (mlt_extension,
+    alpha_mlt None = the 1D model's alpha), else an adiabat started at its deepest point.
     Returns dict with z, T, P, rho, e for levels [ghost_bottom (NG) ..., interior (nz) ...] (bottom first),
-    'e_in' (NG,) = specific internal energy of the adiabat at the bottom ghost levels (inflow entropy),
-    's_1d' = specific entropy [erg/g/K] of the 1D model's deep adiabat at the bottom of the box (the value that
-    reproduces the default set-up) and, with ``s_bottom``, 'adiabat_lrho' / 'adiabat_e' = e(log10 rho) on the chosen
-    adiabat (used by the bottom heating layer).
+    'e_in' (NG,) = specific internal energy at the bottom ghost levels (inflow entropy),
+    's_1d' = specific entropy [erg/g/K] of this continuation of the 1D model at the bottom of the box (the default
+    inflow entropy), 's_1d_adiabatic' = that of an adiabat started at the 1D model's bottom (the former default),
+    'mlt_sup_max' = largest nabla - nabla_ad of the MLT continuation (nan without it), and, with ``s_bottom`` or
+    ``mlt_opa``, 'adiabat_lrho' / 'adiabat_e' = e(log10 rho) on the inflow adiabat (s_bottom, else s_1d; used by the
+    bottom heating layer).
     """
     dz0 = float(dz_cells[0])
     zg = np.concatenate([z_centers[0] - dz0 * np.arange(NG, 0, -1), z_centers])       # bottom ghosts + interior
     dzg = np.concatenate([np.full(NG, dz0), np.asarray(dz_cells, dtype=np.float64)])
-    za, Ta, Pa = _adiabatic_extension(ref, eos_solver, g_of_z, zg[0] - dz0, dz_step=ext_step)
+    sup_max = float("nan")
+    if mlt_opa is not None:
+        za, Ta, Pa, sup_max = mlt_extension(ref, eos_solver, mlt_opa, g_of_z, zg[0] - dz0, alpha_mlt=alpha_mlt)
+    else:
+        za, Ta, Pa = _adiabatic_extension(ref, eos_solver, g_of_z, zg[0] - dz0, dz_step=ext_step)
     zt, Tt, Pt, _ = top_extension(ref, g_of_z, float(zg[-1]) + float(dzg[-1]))     # above the 1D model: isothermal
     order = np.argsort(ref.z)
     z_all = np.concatenate([za[::-1][:-1], ref.z[order], zt])
@@ -89,7 +158,13 @@ def build_initial_stratification(ref, eos_solver, eos_tab, z_centers, dz_cells, 
     rho = np.empty(n)
     P = np.empty(n)
 
-    s_1d = float(eos_tab.entropy(rho0[NG], e[NG])) if getattr(eos_tab, "s", None) is not None else float("nan")
+    has_s = getattr(eos_tab, "s", None) is not None
+    s_1d = float(eos_tab.entropy(rho0[NG], e[NG])) if has_s else float("nan")
+    s_1d_ad = float("nan")
+    if has_s:                                          # an adiabat started at the 1D model's deepest point
+        kb = int(np.argmin(ref.z))
+        st_b = eos_solver.solve(float(ref.T[kb]), float(ref.P_gas[kb]), with_thermo=False)
+        s_1d_ad = float(eos_tab.entropy(np.array([st_b.rho]), np.array([st_b.u_spec]))[0])
     deep = np.zeros(n, dtype=bool)
     if s_bottom is not None:
         lr_ad, e_ad = adiabat_e_of_rho(eos_tab, float(s_bottom))
@@ -143,9 +218,14 @@ def build_initial_stratification(ref, eos_solver, eos_tab, z_centers, dz_cells, 
         rho[k] = solve_rho(target, e[k], rho0[k])
         P[k] = p_tab(rho[k], e[k])
     T_tab, _, _ = eos_tab.lookup(np, rho, e)
-    out = {"z": zg, "T": T_tab, "P": P, "rho": rho, "e": e, "e_in": e[:NG].copy(), "T_target": T_t, "s_1d": s_1d}
+    if has_s and s_bottom is None:          # the inflow entropy of the discrete-HSE starting state (not of rho0)
+        s_1d = float(eos_tab.entropy(rho[NG:NG + 1], e[NG:NG + 1])[0])
+    out = {"z": zg, "T": T_tab, "P": P, "rho": rho, "e": e, "e_in": e[:NG].copy(), "T_target": T_t, "s_1d": s_1d,
+           "s_1d_adiabatic": s_1d_ad, "mlt_sup_max": sup_max}
     if s_bottom is not None:
         out["adiabat_lrho"], out["adiabat_e"] = lr_ad, e_ad
+    elif mlt_opa is not None and np.isfinite(s_1d):   # the bottom heating layer keeps the continuation's entropy
+        out["adiabat_lrho"], out["adiabat_e"] = adiabat_e_of_rho(eos_tab, s_1d)
     return out
 
 

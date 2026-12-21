@@ -349,6 +349,16 @@ class HSEStructure:
     R1: float
     r0_converged: bool = True
     plane_parallel: bool = False
+    r0_shortcut: bool = False     # True: r was shifted after one pass (shift_r0_tol) instead of iterated to 1e-6
+    r0_rel_err: float = 0.0       # |R1 - r(tau_Ross = 1)| / R1 before the final shift (g(r) is consistent to ~2x this)
+
+
+# The r_0 shift shortcut is used only for compact atmospheres. The shifted r_0 is carried into the next solver
+# iteration undamped; the fixed-point gain of that step is about 2 (z0/R1) / (1 + 0.5 z0/R1), which reaches 1
+# (oscillation instead of contraction) at z0/R1 = 2/3. Below 0.5 the gain is < 0.8 (a 2900 K, log g = -0.5 giant
+# reaches z0/R1 = 0.47 and converges with the shift); more extended atmospheres
+# always use the damped outer iteration.
+SHIFT_R0_MAX_Z0 = 0.5
 
 
 def _log_mean_pos(a: float, b: float) -> float:
@@ -388,8 +398,10 @@ def integrate_spherical_hse(
     n_corr: maximum number of corrector steps per layer; corr_tol > 0 stops the corrector early once the relative
     change of P and r falls below it (0 = always n_corr steps).
     shift_r0_tol > 0 (spherical): if the first downward pass misses r(tau_Ross = 1) = R1 by less than
-    shift_r0_tol * R1, shift r instead of re-integrating (g(r) is then consistent to that level; the solver carries
-    r_0 over between iterations, so the mismatch vanishes as the model converges). 0 = always iterate to 1e-6.
+    shift_r0_tol * R1 and z0/R1 < SHIFT_R0_MAX_Z0, shift r instead of re-integrating. g(r) is then consistent only
+    to ~2 * shift_r0_tol, so the result is flagged (r0_shortcut=True, r0_converged=False) and must not be used as a
+    final model; the solver carries r_0 over between iterations, so the mismatch shrinks as the model converges.
+    0 = always iterate to 1e-6.
     """
     Nd = len(T)
     mass_g = mass_msun * M_SUN
@@ -414,6 +426,7 @@ def integrate_spherical_hse(
     r0_prev: Optional[float] = None
     err_prev: Optional[float] = None
     r0_converged = False
+    r0_shortcut = False
     last_rel_err_r = 0.0
     a_top = 0.0
 
@@ -478,13 +491,15 @@ def integrate_spherical_hse(
         r_ref = float(r[tau_ref_idx]) if tau_ref_idx is not None else float(np.interp(0.0, log10_tau, r))
         err_r = R1 - r_ref
         last_rel_err_r = abs(err_r) / max(R1, 1.0)
-        if pp or last_rel_err_r < 1.0e-6 or (_outer == 0 and last_rel_err_r < shift_r0_tol):
+        z0_rel = max((r0_cur - r_ref) / R1, 0.0)
+        strict_ok = pp or last_rel_err_r < 1.0e-6
+        if strict_ok or (_outer == 0 and last_rel_err_r < shift_r0_tol and z0_rel < SHIFT_R0_MAX_Z0):
             # Plane-parallel: the structure does not depend on r_0, so one shift places tau_Ross = 1 at R1
             r += err_r
-            r0_converged = True
+            r0_converged = strict_ok
+            r0_shortcut = not strict_ok
             break
 
-        z0_rel = max((r0_cur - r_ref) / R1, 0.0)
         dr0_damp = err_r / (1.0 + 2.0 * z0_rel)
         if r0_prev is not None and err_prev is not None and abs(err_r - err_prev) > 1.0e-12 * R1:
             slope = (r0_cur - r0_prev) / (err_r - err_prev)
@@ -504,7 +519,7 @@ def integrate_spherical_hse(
         if _outer < 15:
             r[0] = max(r0_cur + dr0, R1 * (1.0 + 1.0e-7))
 
-    if not r0_converged:
+    if not r0_converged and not r0_shortcut:
         print(
             f"[HSE] WARNING: Outer radius r0 iteration did not converge in 16 iterations "
             f"(rel err = {last_rel_err_r:.3e})."
@@ -538,4 +553,6 @@ def integrate_spherical_hse(
         R1=R1,
         r0_converged=r0_converged,
         plane_parallel=pp,
+        r0_shortcut=r0_shortcut,
+        r0_rel_err=0.0 if pp else last_rel_err_r,
     )

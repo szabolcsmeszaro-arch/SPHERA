@@ -1,0 +1,1567 @@
+"""Multi-core CPU kernels (Numba) for the 3D code: the CPU counterpart of the fused CUDA kernels.
+
+Without a GPU the 3D code used to run as NumPy array code, which uses one CPU core whatever ``cpu_cores`` says
+(NumPy runs element-wise array operations on one thread). The kernels here follow the CUDA kernels of
+gpu_hydro.py, gpu_hydro_weno.py, gpu_rt.py and gpu_ops.py line by line - the same expressions in the same order -
+but as Numba ``prange`` loops, so they use the ``cpu_cores`` threads (NUMBA_NUM_THREADS) and need no large
+temporary arrays. Results agree with the NumPy and GPU paths to rounding.
+
+  hydrodynamics (closed bottom)  primitives, hydrostatic ghost cells, EOS; MUSCL-Hancock predictor + HLLC update;
+                                 WENO5-Z + HLLC-LM fluxes in x, y, z and the SSP-RK3 update
+  radiative transfer             box in a star, plane-parallel and spherical rays: the sweeps along every ray
+                                 family, the heating rate (J - S / div F blend), the emergent flux
+  table lookups                  EOS (T, P, Gamma_1), bin opacities, bin Planck functions, the implicit
+                                 radiative-relaxation rate
+
+Parallel loops run over rows (k, ix) or (bin, ix) of the grid with the innermost loop along y (contiguous in
+memory); per-row scratch arrays are allocated once per row. A star in a box (hydro_global.py, rt_global.py) and the
+open bottom boundary still use the NumPy array code.
+
+``available()`` says whether Numba can be used; set the environment variable SPHERA3D_NUMBA=0 to switch the
+kernels off (NumPy array code, e.g. to compare)."""
+
+import math
+import os
+
+import numpy as np
+
+try:
+    from numba import njit, prange
+
+    _HAVE_NUMBA = True
+except Exception:  # pragma: no cover - Numba is a dependency of the 1D code
+    _HAVE_NUMBA = False
+
+NG = 2
+FACE_FLOOR = 0.1   # as hydro.FACE_FLOOR: face density / pressure >= this x the cell's value
+MA_LIMIT = 0.1
+PI = math.pi
+# below this many cells a NumPy lookup is used (Numba's thread start-up costs more than it saves)
+MIN_CELLS = 4096
+
+
+def available() -> bool:
+    return _HAVE_NUMBA and os.environ.get("SPHERA3D_NUMBA", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def n_threads() -> int:
+    """Threads the Numba kernels use (NUMBA_NUM_THREADS, set from cpu_cores in example_3d.py)."""
+    try:
+        import numba
+
+        return int(numba.get_num_threads())
+    except Exception:
+        return 1
+
+
+def cpu_threads_line(hydro_ok: bool, rt_ok: bool) -> str:
+    """Report line on the CPU code path of a run without GPU."""
+    if hydro_ok and rt_ok:
+        return (f"[3D] CPU: multi-core Numba kernels (hydrodynamics, radiative transfer, table lookups) on "
+                f"{n_threads()} thread(s) (cpu_cores)")
+    if not available():
+        why = ("Numba switched off (SPHERA3D_NUMBA=0)" if _HAVE_NUMBA else "Numba not installed")
+        return f"[3D] CPU: NumPy array code on one core ({why})"
+    parts = [n for n, ok in (("hydrodynamics", hydro_ok), ("radiative transfer", rt_ok)) if not ok]
+    return (f"[3D] CPU: Numba kernels on {n_threads()} thread(s); NumPy array code (one core) for the "
+            f"{' and the '.join(parts)} (open bottom boundary)")
+
+
+def _flat(a):
+    """Contiguous 1-D view (a copy only if a is not contiguous)."""
+    return np.ascontiguousarray(a, dtype=np.float64).reshape(-1)
+
+
+if _HAVE_NUMBA:
+    jit = njit(cache=True, fastmath=False, error_model="numpy")
+    pjit = njit(parallel=True, cache=True, fastmath=False, error_model="numpy")
+    ijit = njit(cache=True, fastmath=False, error_model="numpy", inline="always")
+
+    # ================================================================== table lookups
+    @ijit
+    def _eos_w(rho, e, x0, dxi, y0, dyi, e_off, nxe, nye):
+        x = (math.log10(max(rho, 1.0e-300)) - x0) * dxi
+        y = (math.log10(max(e + e_off, 1.0)) - y0) * dyi
+        x = min(max(x, 0.0), nxe - 1.000001)
+        y = min(max(y, 0.0), nye - 1.000001)
+        ii = int(x)
+        jj = int(y)
+        fx = x - ii
+        fy = y - jj
+        a = ii * nye + jj
+        return a, a + nye, (1.0 - fx) * (1.0 - fy), (1.0 - fx) * fy, fx * (1.0 - fy), fx * fy
+
+    @ijit
+    def _eos_pg(rho, e, tlP, tG, x0, dxi, y0, dyi, e_off, nxe, nye):
+        a, b, w00, w01, w10, w11 = _eos_w(rho, e, x0, dxi, y0, dyi, e_off, nxe, nye)
+        P = 10.0 ** (w00 * tlP[a] + w01 * tlP[a + 1] + w10 * tlP[b] + w11 * tlP[b + 1])
+        G = w00 * tG[a] + w01 * tG[a + 1] + w10 * tG[b] + w11 * tG[b + 1]
+        return P, G
+
+    @ijit
+    def _eos_p(rho, e, tlP, x0, dxi, y0, dyi, e_off, nxe, nye):
+        a, b, w00, w01, w10, w11 = _eos_w(rho, e, x0, dxi, y0, dyi, e_off, nxe, nye)
+        return 10.0 ** (w00 * tlP[a] + w01 * tlP[a + 1] + w10 * tlP[b] + w11 * tlP[b + 1])
+
+    @pjit
+    def k_eos_lookup(rho, e, tT, tlP, tG, x0, dxi, y0, dyi, e_off, nxe, nye, T, P, G):
+        for i in prange(rho.size):
+            a, b, w00, w01, w10, w11 = _eos_w(rho[i], e[i], x0, dxi, y0, dyi, e_off, nxe, nye)
+            T[i] = w00 * tT[a] + w01 * tT[a + 1] + w10 * tT[b] + w11 * tT[b + 1]
+            P[i] = 10.0 ** (w00 * tlP[a] + w01 * tlP[a + 1] + w10 * tlP[b] + w11 * tlP[b + 1])
+            G[i] = w00 * tG[a] + w01 * tG[a + 1] + w10 * tG[b] + w11 * tG[b + 1]
+
+    @pjit
+    def k_kappa(T, P, tab, x0, dxi, y0, dyi, out):
+        """out[b, q] = exp(bilinear ln kappa_b at (log T_q, log P_q)); tab (n_bin, nT, nP)."""
+        nb, nT, nP = tab.shape
+        npts = T.size
+        nrow = (npts + 255) // 256
+        for r in prange(nrow):
+            q0 = r * 256
+            q1 = min(q0 + 256, npts)
+            for q in range(q0, q1):
+                x = (math.log10(T[q]) - x0) * dxi
+                y = (math.log10(max(P[q], 1.0e-30)) - y0) * dyi
+                x = min(max(x, 0.0), nT - 1.000001)
+                y = min(max(y, 0.0), nP - 1.000001)
+                ii = int(x)
+                jj = int(y)
+                fx = x - ii
+                fy = y - jj
+                for b in range(nb):
+                    out[b, q] = math.exp((1.0 - fx) * ((1.0 - fy) * tab[b, ii, jj] + fy * tab[b, ii, jj + 1])
+                                         + fx * ((1.0 - fy) * tab[b, ii + 1, jj] + fy * tab[b, ii + 1, jj + 1]))
+
+    @pjit
+    def k_planck(T, tab, x0, dxi, out):
+        nb, nTB = tab.shape
+        npts = T.size
+        nrow = (npts + 255) // 256
+        for r in prange(nrow):
+            q0 = r * 256
+            q1 = min(q0 + 256, npts)
+            for q in range(q0, q1):
+                x = (math.log10(T[q]) - x0) * dxi
+                x = min(max(x, 0.0), nTB - 1.000001)
+                ii = int(x)
+                f = x - ii
+                for b in range(nb):
+                    out[b, q] = math.exp((1.0 - f) * tab[b, ii] + f * tab[b, ii + 1])
+
+    @ijit
+    def _radlam_col(col, T, chi, S, dz, tab, x0, dxi, plane, cxy, tau, out):
+        """sum_b k_b dB_b/dT of every cell of column col (gpu_ops 'radlam'), from the top down: k_b = chi_b esc_b
+        (esc = (1 - exp(-dtau)) / dtau, dtau = chi_b dz), below the surface (optical depth above tau_a, weight
+        1 - exp(-tau_a / 0.3)) at most the diffusion rate (2 / (3 chi_b)) (1/dx^2 + 1/dy^2 + 1/dz^2) = cxy + ...;
+        tau: (n_bin,) scratch. chi, S: (n_bin, cells)."""
+        nb, nTB = tab.shape
+        nz = dz.size
+        for b in range(nb):
+            tau[b] = 0.0
+        for k in range(nz - 1, -1, -1):
+            i = k * plane + col
+            Ti = T[i]
+            dT = 1.0e-3 * Ti
+            x = (math.log10(Ti + dT) - x0) * dxi
+            x = min(max(x, 0.0), nTB - 1.000001)
+            ii = int(x)
+            f = x - ii
+            dzk = dz[k]
+            cdiff = (2.0 / 3.0) * (cxy + 1.0 / (dzk * dzk))
+            acc = 0.0
+            for b in range(nb):
+                B2 = math.exp((1.0 - f) * tab[b, ii] + f * tab[b, ii + 1])
+                dBdT = (B2 - S[b, i]) / dT
+                ch = chi[b, i]
+                dtau = ch * dzk
+                esc = (-math.expm1(-dtau) / max(dtau, 1.0e-300)) if dtau > 1.0e-6 else 1.0
+                kth = ch * esc
+                kdf = cdiff / max(ch, 1.0e-300)
+                w = math.exp(-tau[b] / 0.3)
+                acc += dBdT * (w * kth + (1.0 - w) * min(kth, kdf))
+                tau[b] += dtau
+            out[i] = acc
+
+    @pjit
+    def k_radlam(T, chi, S, dz, tab, x0, dxi, plane, cxy, out):
+        """sum_b k_b dB_b/dT per cell (gpu_ops 'radlam'; _radlam_col), one column per iteration."""
+        nb = tab.shape[0]
+        for col in prange(plane):
+            tau = np.empty(nb)
+            _radlam_col(col, T, chi, S, dz, tab, x0, dxi, plane, cxy, tau, out)
+
+    # ================================================================== hydrodynamics: common
+    @ijit
+    def _hse_rho(A, B, e, r, tlP, x0, dxi, y0, dyi, e_off, nxe, nye):
+        for _ in range(6):
+            P0 = _eos_p(r, e, tlP, x0, dxi, y0, dyi, e_off, nxe, nye)
+            P1 = _eos_p(r * 1.001, e, tlP, x0, dxi, y0, dyi, e_off, nxe, nye)
+            dPdr = (P1 - P0) / (0.001 * r)
+            f = P0 - A - B * r
+            den = dPdr - B
+            dr = -f / (den if abs(den) > 1e-300 else 1e-300)
+            r = r * min(max(1.0 + dr / r, 0.5), 2.0)
+        return r
+
+    @pjit
+    def k_open_bottom(W, MF, Pbot, ein, adl, ade, nad, damp, nx, ny, tlP, x0, dxi, y0, dyi, e_off, nxe, nye):
+        """Open bottom, pass 1 (gpu_hydro 'hyd_open_bottom' = hydro.open_bottom_ghosts), one column per iteration:
+        ghost density and e (total pressure held, inflows on the adiabat), v_x, v_y and the mass flux MF."""
+        pl = nx * ny
+        for c in prange(pl):
+            ib = NG * pl + c
+            rb = W[0, ib]
+            vb = W[3, ib]
+            eb = W[5, ib]
+            inflow = vb > 0.0
+            MF[c] = rb * vb * (damp if inflow else 1.0)
+            ram = rb * vb * vb
+            for m in range(1, NG + 1):
+                i = (NG - m) * pl + c
+                Pb = Pbot[NG - m]
+                Pw = max(Pb - ram, 0.5 * Pb)
+                eg = ein[NG - m] if inflow else eb
+                rg = _hse_rho(Pw, 0.0, eg, rb, tlP, x0, dxi, y0, dyi, e_off, nxe, nye)
+                if nad > 0:
+                    for _ in range(2):
+                        if inflow:
+                            eg = _interp1(math.log10(rg), adl, ade)
+                        rg = _hse_rho(Pw, 0.0, eg, rg, tlP, x0, dxi, y0, dyi, e_off, nxe, nye)
+                W[0, i] = rg
+                W[5, i] = eg
+                W[1, i] = 0.0 if inflow else W[1, ib]
+                W[2, i] = 0.0 if inflow else W[2, ib]
+
+    @pjit
+    def k_open_vz(W, MF, mean, nx, ny):
+        """Open bottom, pass 2: ghost v_z = (MF - its layer mean) / rho (gpu_hydro 'hyd_open_vz')."""
+        pl = nx * ny
+        for c in prange(pl):
+            mg = MF[c] - mean
+            for m in range(1, NG + 1):
+                i = (NG - m) * pl + c
+                W[3, i] = mg / W[0, i]
+
+    @pjit
+    def k_prim(rho, mx, my, mz, E, W, e_floor):
+        """Conserved -> primitive (every cell incl. ghosts). W: (6, cells) = rho, vx, vy, vz, P (not set), e."""
+        n = rho.size
+        nrow = (n + 511) // 512
+        for r_ in prange(nrow):
+            i0 = r_ * 512
+            i1 = min(i0 + 512, n)
+            for i in range(i0, i1):
+                r = max(rho[i], 1.0e-30)
+                vx = mx[i] / r
+                vy = my[i] / r
+                vz = mz[i] / r
+                W[0, i] = r
+                W[1, i] = vx
+                W[2, i] = vy
+                W[3, i] = vz
+                W[5, i] = max(E[i] / r - 0.5 * (vx * vx + vy * vy + vz * vz), e_floor)
+
+    @pjit
+    def k_ghost(W, g, dz, nz, nx, ny, tlP, x0, dxi, y0, dyi, e_off, nxe, nye):
+        """Top (HSE at the top cell's e, velocities copied, v_z mirrored for inflows) and closed-bottom (HSE,
+        mirrored v_z) ghost cells, one column per iteration (gpu_hydro 'hyd_ghost')."""
+        pl = nx * ny
+        kt = NG + nz - 1
+        for c in prange(pl):
+            it = kt * pl + c
+            inflow = W[3, it] < 0.0
+            for m in range(1, NG + 1):
+                k = kt + m
+                i = k * pl + c
+                im = (k - 1) * pl + c
+                imr = (kt - m + 1) * pl + c
+                Pm = _eos_p(W[0, im], W[5, im], tlP, x0, dxi, y0, dyi, e_off, nxe, nye)
+                hm = 0.5 * W[0, im] * g[k - 1] * dz[k - 1]
+                if hm > 0.5 * Pm:        # cells thicker than the local H_p: isothermal exponential (as hydro.py)
+                    A = Pm * math.exp(-(hm / Pm) * (1.0 + dz[k] / dz[k - 1]))
+                    B = 0.0
+                else:
+                    A = Pm - hm
+                    B = -0.5 * g[k] * dz[k]
+                W[0, i] = _hse_rho(A, B, W[5, it], W[0, im] * 0.8, tlP, x0, dxi, y0, dyi, e_off, nxe, nye)
+                W[5, i] = W[5, it]
+                W[1, i] = W[1, it]
+                W[2, i] = W[2, it]
+                W[3, i] = -W[3, imr] if inflow else W[3, it]
+            kb = NG
+            for m in range(1, NG + 1):
+                k = kb - m
+                km = kb + m - 1
+                i = k * pl + c
+                ip = (k + 1) * pl + c
+                imr = km * pl + c
+                Pp = _eos_p(W[0, ip], W[5, ip], tlP, x0, dxi, y0, dyi, e_off, nxe, nye)
+                A = Pp + 0.5 * W[0, ip] * g[k + 1] * dz[k + 1]
+                W[0, i] = _hse_rho(A, 0.5 * g[k] * dz[k], W[5, imr], W[0, ip] * 1.1, tlP, x0, dxi, y0, dyi, e_off,
+                                   nxe, nye)
+                W[5, i] = W[5, imr]
+                W[1, i] = W[1, imr]
+                W[2, i] = W[2, imr]
+                W[3, i] = -W[3, imr]
+
+    @pjit
+    def k_eos_pc2(W, C2, tlP, tG, x0, dxi, y0, dyi, e_off, nxe, nye):
+        """P (into W[4]) and c_s^2 of every cell."""
+        n = C2.size
+        nrow = (n + 511) // 512
+        for r_ in prange(nrow):
+            i0 = r_ * 512
+            i1 = min(i0 + 512, n)
+            for i in range(i0, i1):
+                p, g1 = _eos_pg(W[0, i], W[5, i], tlP, tG, x0, dxi, y0, dyi, e_off, nxe, nye)
+                W[4, i] = p
+                C2[i] = g1 * p / W[0, i]
+
+    @ijit
+    def _vanleer(a, b):
+        return (2.0 * a * b / (a + b + 1.0e-300)) if a * b > 0.0 else 0.0
+
+    @ijit
+    def _hllc(rL, uL, aL, bL, pL, EL, cL, rR, uR, aR, bR, pR, ER, cR):
+        SL = min(uL - cL, uR - cR)
+        SR = max(uL + cL, uR + cR)
+        dL = rL * (SL - uL)
+        dR = rR * (SR - uR)
+        den = dL - dR
+        Ss = (pR - pL + uL * dL - uR * dR) / (den if abs(den) > 1e-300 else 1e-300)
+        if SL >= 0.0:
+            return rL * uL, rL * uL * uL + pL, rL * uL * aL, rL * uL * bL, (EL + pL) * uL
+        if Ss >= 0.0:
+            f = dL / (SL - Ss)
+            return (rL * uL + SL * (f - rL),
+                    rL * uL * uL + pL + SL * (f * Ss - rL * uL),
+                    rL * uL * aL + SL * (f * aL - rL * aL),
+                    rL * uL * bL + SL * (f * bL - rL * bL),
+                    (EL + pL) * uL + SL * (f * (EL / rL + (Ss - uL) * (Ss + pL / dL)) - EL))
+        if SR > 0.0:
+            f = dR / (SR - Ss)
+            return (rR * uR + SR * (f - rR),
+                    rR * uR * uR + pR + SR * (f * Ss - rR * uR),
+                    rR * uR * aR + SR * (f * aR - rR * aR),
+                    rR * uR * bR + SR * (f * bR - rR * bR),
+                    (ER + pR) * uR + SR * (f * (ER / rR + (Ss - uR) * (Ss + pR / dR)) - ER))
+        return rR * uR, rR * uR * uR + pR, rR * uR * aR, rR * uR * bR, (ER + pR) * uR
+
+    @ijit
+    def _hllc_lm(rL, uL, aL, bL, pL, EL, cL, rR, uR, aR, bR, pR, ER, cR):
+        SL = min(uL - cL, uR - cR)
+        SR = max(uL + cL, uR + cR)
+        dL = rL * (SL - uL)
+        dR = rR * (SR - uR)
+        den = dL - dR
+        Ss = (pR - pL + uL * dL - uR * dR) / (den if abs(den) > 1e-300 else 1e-300)
+        FL0, FL1, FL2, FL3, FL4 = rL * uL, rL * uL * uL + pL, rL * uL * aL, rL * uL * bL, (EL + pL) * uL
+        FR0, FR1, FR2, FR3, FR4 = rR * uR, rR * uR * uR + pR, rR * uR * aR, rR * uR * bR, (ER + pR) * uR
+        if SL >= 0.0:
+            return FL0, FL1, FL2, FL3, FL4
+        if SR <= 0.0:
+            return FR0, FR1, FR2, FR3, FR4
+        UL0, UL1, UL2, UL3, UL4 = rL, rL * uL, rL * aL, rL * bL, EL
+        UR0, UR1, UR2, UR3, UR4 = rR, rR * uR, rR * aR, rR * bR, ER
+        fL = dL / (SL - Ss)
+        fR = dR / (SR - Ss)
+        A0, A1, A2, A3, A4 = fL, fL * Ss, fL * aL, fL * bL, fL * (EL / rL + (Ss - uL) * (Ss + pL / dL))
+        B0, B1, B2, B3, B4 = fR, fR * Ss, fR * aR, fR * bR, fR * (ER / rR + (Ss - uR) * (Ss + pR / dR))
+        Ma = max(abs(uL) / cL, abs(uR) / cR)
+        phi = math.sin(min(1.0, Ma / MA_LIMIT) * (0.5 * 3.141592653589793))
+        aSs = abs(Ss)
+        o0 = 0.5 * (FL0 + FR0) + 0.5 * (phi * SL * (A0 - UL0) + aSs * (A0 - B0) + phi * SR * (B0 - UR0))
+        o1 = 0.5 * (FL1 + FR1) + 0.5 * (phi * SL * (A1 - UL1) + aSs * (A1 - B1) + phi * SR * (B1 - UR1))
+        o2 = 0.5 * (FL2 + FR2) + 0.5 * (phi * SL * (A2 - UL2) + aSs * (A2 - B2) + phi * SR * (B2 - UR2))
+        o3 = 0.5 * (FL3 + FR3) + 0.5 * (phi * SL * (A3 - UL3) + aSs * (A3 - B3) + phi * SR * (B3 - UR3))
+        o4 = 0.5 * (FL4 + FR4) + 0.5 * (phi * SL * (A4 - UL4) + aSs * (A4 - B4) + phi * SR * (B4 - UR4))
+        return o0, o1, o2, o3, o4
+
+    @ijit
+    def _face(WL, WR, cL, cR, d, lm):
+        """Flux (conserved order rho, mx, my, mz, E) from primitive face states WL, WR (6,) along d (0 x, 1 y, 2 z)."""
+        iu = 1 + d
+        ia = 2 if d == 0 else 1
+        ib = 2 if d == 2 else 3
+        rL, pL, eL, uL, aL, bL = WL[0], WL[4], WL[5], WL[iu], WL[ia], WL[ib]
+        rR, pR, eR, uR, aR, bR = WR[0], WR[4], WR[5], WR[iu], WR[ia], WR[ib]
+        EL = rL * (eL + 0.5 * (uL * uL + aL * aL + bL * bL))
+        ER = rR * (eR + 0.5 * (uR * uR + aR * aR + bR * bR))
+        if lm:
+            o0, o1, o2, o3, o4 = _hllc_lm(rL, uL, aL, bL, pL, EL, cL, rR, uR, aR, bR, pR, ER, cR)
+        else:
+            o0, o1, o2, o3, o4 = _hllc(rL, uL, aL, bL, pL, EL, cL, rR, uR, aR, bR, pR, ER, cR)
+        # momentum components back in (x, y, z) order
+        if d == 0:
+            return o0, o1, o2, o3, o4
+        if d == 1:
+            return o0, o2, o1, o3, o4
+        return o0, o2, o3, o1, o4
+
+    # ================================================================== MUSCL-Hancock + HLLC
+    @pjit
+    def k_muscl_predict(W, C2, g, dz, hz, WH, DX, DY, DZ, C, dx, dy, dt, N, nx, ny):
+        """Van Leer slopes and the half-step predictor of every cell (gpu_hydro 'hyd_predict')."""
+        pl = nx * ny
+        for row in prange(N * nx):
+            k = row // nx
+            ix = row % nx
+            xm_ = (ix - 1 + nx) % nx
+            xp_ = (ix + 1) % nx
+            w = np.empty(6)
+            sx = np.empty(6)
+            sy = np.empty(6)
+            sz = np.empty(6)
+            adv = np.empty(6)
+            for j in range(ny):
+                i = k * pl + ix * ny + j
+                xm = k * pl + xm_ * ny + j
+                xq = k * pl + xp_ * ny + j
+                ym = k * pl + ix * ny + (j - 1 + ny) % ny
+                yq = k * pl + ix * ny + (j + 1) % ny
+                for n in range(6):
+                    a0 = W[n, i]
+                    w[n] = a0
+                    sx[n] = _vanleer(a0 - W[n, xm], W[n, xq] - a0)
+                    sy[n] = _vanleer(a0 - W[n, ym], W[n, yq] - a0)
+                    if k == 0 or k == N - 1:
+                        sz[n] = 0.0
+                    else:
+                        dlo = (a0 - W[n, i - pl]) / hz[k - 1]
+                        dhi = (W[n, i + pl] - a0) / hz[k]
+                        sz[n] = _vanleer(dlo, dhi) * dz[k]
+                rg = W[0, i] * g[k]
+                if k == 0 or k == N - 1:
+                    sz[4] = -rg * dz[k]
+                else:
+                    rgm = W[0, i - pl] * g[k - 1]
+                    rgp = W[0, i + pl] * g[k + 1]
+                    dev_b = ((W[4, i] - W[4, i - pl]) + 0.5 * (rg * dz[k] + rgm * dz[k - 1])) / hz[k - 1]
+                    dev_f = ((W[4, i + pl] - W[4, i]) + 0.5 * (rgp * dz[k + 1] + rg * dz[k])) / hz[k]
+                    sz[4] = -rg * dz[k] + _vanleer(dev_b, dev_f) * dz[k]
+                r, ux, uy, uz, p, ee, c2 = w[0], w[1], w[2], w[3], w[4], w[5], C2[i]
+                dzk = dz[k]
+                divv = sx[1] / dx + sy[2] / dy + sz[3] / dzk
+                for n in range(6):
+                    adv[n] = ux * sx[n] / dx + uy * sy[n] / dy + uz * sz[n] / dzk
+                h = 0.5 * dt
+                WH[0, i] = max(r - h * (adv[0] + r * divv), 1e-30)
+                WH[1, i] = ux - h * (adv[1] + sx[4] / (r * dx))
+                WH[2, i] = uy - h * (adv[2] + sy[4] / (r * dy))
+                WH[3, i] = uz - h * (adv[3] + sz[4] / (r * dzk) + g[k])
+                WH[4, i] = max(p - h * (adv[4] + r * c2 * divv), 1e-30)
+                WH[5, i] = ee - h * (adv[5] + (p / r) * divv)
+                for n in range(6):
+                    DX[n, i] = sx[n]
+                    DY[n, i] = sy[n]
+                    DZ[n, i] = sz[n]
+                C[i] = c2 * r / p                # Gamma_1 (as gpu_hydro 'hyd_predict')
+
+    @ijit
+    def _cface(c2, Wf, pr):
+        """Sound speed of a face state (gpu_hydro_weno 'cface')."""
+        return math.sqrt(c2 * max(1.0, (Wf[4] / Wf[0]) / pr))
+
+    @ijit
+    def _wall_p(p, r, u, c):
+        """Closed-bottom wall pressure (hydro.wall_pressure)."""
+        ps = p - r * c * u + (r * u * u if u < 0.0 else 0.0)
+        return max(ps, FACE_FLOOR * p)
+
+    @ijit
+    def _muscl_face(WH, D, C, qL, qR, d, WL, WR):
+        for n in range(6):
+            WL[n] = WH[n, qL] + 0.5 * D[n, qL]
+            WR[n] = WH[n, qR] - 0.5 * D[n, qR]
+        for n in (0, 4):                                 # face positivity (hydro.FACE_FLOOR)
+            WL[n] = max(WL[n], FACE_FLOOR * WH[n, qL])
+            WR[n] = max(WR[n], FACE_FLOOR * WH[n, qR])
+        cl = math.sqrt(C[qL] * max(WL[4] / WL[0], WH[4, qL] / WH[0, qL]))   # hydro.face_sound_speed (C = Gamma_1)
+        cr = math.sqrt(C[qR] * max(WR[4] / WR[0], WH[4, qR] / WH[0, qR]))
+        return _face(WL, WR, cl, cr, d, False)
+
+    @pjit
+    def k_muscl_update(rho, mx, my, mz, E, WH, DX, DY, DZ, C, g, dz, Q, dx, dy, dt, nz, nx, ny, closed):
+        """HLLC fluxes through the 6 faces of every interior cell, update, gravity, Q_rad (gpu_hydro 'hyd_update';
+        closed bottom)."""
+        pl = nx * ny
+        for row in prange(nz * nx):
+            k = row // nx + NG
+            ix = row % nx
+            xm_ = (ix - 1 + nx) % nx
+            xp_ = (ix + 1) % nx
+            WL = np.empty(6)
+            WR = np.empty(6)
+            for j in range(ny):
+                i = k * pl + ix * ny + j
+                t = (k - NG) * pl + ix * ny + j
+                xm = k * pl + xm_ * ny + j
+                xq = k * pl + xp_ * ny + j
+                ym = k * pl + ix * ny + (j - 1 + ny) % ny
+                yq = k * pl + ix * ny + (j + 1) % ny
+                fxp = _muscl_face(WH, DX, C, i, xq, 0, WL, WR)
+                fxm = _muscl_face(WH, DX, C, xm, i, 0, WL, WR)
+                fyp = _muscl_face(WH, DY, C, i, yq, 1, WL, WR)
+                fym = _muscl_face(WH, DY, C, ym, i, 1, WL, WR)
+                fzp = _muscl_face(WH, DZ, C, i, i + pl, 2, WL, WR)
+                if closed and k == NG:            # wall face: no mass/energy flux, wall pressure only
+                    pw = max(WH[4, i] - 0.5 * DZ[4, i], FACE_FLOOR * WH[4, i])
+                    rw = max(WH[0, i] - 0.5 * DZ[0, i], FACE_FLOOR * WH[0, i])
+                    fzm = (0.0, 0.0, 0.0, _wall_p(pw, rw, WH[3, i] - 0.5 * DZ[3, i],
+                                                  math.sqrt(C[i] * max(pw / rw, WH[4, i] / WH[0, i]))), 0.0)
+                else:
+                    fzm = _muscl_face(WH, DZ, C, i - pl, i, 2, WL, WR)
+                dzk = dz[k]
+                rho[i] = rho[i] - dt * ((fxp[0] - fxm[0]) / dx + (fyp[0] - fym[0]) / dy + (fzp[0] - fzm[0]) / dzk)
+                mx[i] = mx[i] - dt * ((fxp[1] - fxm[1]) / dx + (fyp[1] - fym[1]) / dy + (fzp[1] - fzm[1]) / dzk)
+                my[i] = my[i] - dt * ((fxp[2] - fxm[2]) / dx + (fyp[2] - fym[2]) / dy + (fzp[2] - fzm[2]) / dzk)
+                mz[i] = mz[i] - dt * ((fxp[3] - fxm[3]) / dx + (fyp[3] - fym[3]) / dy + (fzp[3] - fzm[3]) / dzk)
+                E[i] = E[i] - dt * ((fxp[4] - fxm[4]) / dx + (fyp[4] - fym[4]) / dy + (fzp[4] - fzm[4]) / dzk)
+                mz[i] = mz[i] - dt * WH[0, i] * g[k]
+                E[i] = E[i] - dt * g[k] * 0.5 * (fzp[0] + fzm[0]) + dt * Q[t]
+                rho[i] = max(rho[i], 1e-30)
+
+    # ================================================================== WENO5-Z + HLLC-LM
+    @ijit
+    def _w5z(a, b, c, d, e):
+        q0 = (2.0 * a - 7.0 * b + 11.0 * c) / 6.0
+        q1 = (-b + 5.0 * c + 2.0 * d) / 6.0
+        q2 = (2.0 * c + 5.0 * d - e) / 6.0
+        s0 = a - 2.0 * b + c
+        t0 = a - 4.0 * b + 3.0 * c
+        s1 = b - 2.0 * c + d
+        t1 = b - d
+        s2 = c - 2.0 * d + e
+        t2 = 3.0 * c - 4.0 * d + e
+        b0 = 13.0 / 12.0 * (s0 * s0) + 0.25 * (t0 * t0)
+        b1 = 13.0 / 12.0 * (s1 * s1) + 0.25 * (t1 * t1)
+        b2 = 13.0 / 12.0 * (s2 * s2) + 0.25 * (t2 * t2)
+        eps = 1.0e-40 + 2.0e-13 * (a * a + b * b + c * c + d * d + e * e)
+        t5 = abs(b0 - b2)
+        r0 = t5 / (b0 + eps)
+        r1 = t5 / (b1 + eps)
+        r2 = t5 / (b2 + eps)
+        w0 = 0.1 * (1.0 + r0 * r0)
+        w1 = 0.6 * (1.0 + r1 * r1)
+        w2 = 0.3 * (1.0 + r2 * r2)
+        return (w0 * q0 + w1 * q1 + w2 * q2) / (w0 + w1 + w2)
+
+    @ijit
+    def _w5_bad(S, ef):
+        return (S[0] <= 0.0) or (S[4] <= 0.0) or (S[5] <= ef)
+
+    @pjit
+    def k_w5_flux_xy(W, C2, F, ef, d, nz, nx, ny):
+        """Flux through the + face (x: d = 0, y: d = 1) of every interior cell (gpu_hydro_weno 'w5_flux_xy')."""
+        pl = nx * ny
+        for row in prange(nz * nx):
+            k = row // nx + NG
+            ix = row % nx
+            base = k * pl
+            q = np.empty(6, dtype=np.int64)
+            WL = np.empty(6)
+            WR = np.empty(6)
+            for j in range(ny):
+                for m in range(6):
+                    o = m - 2
+                    if d == 0:
+                        q[m] = base + ((ix + o) % nx) * ny + j
+                    else:
+                        q[m] = base + ix * ny + (j + o) % ny
+                for n in range(6):
+                    WL[n] = _w5z(W[n, q[0]], W[n, q[1]], W[n, q[2]], W[n, q[3]], W[n, q[4]])
+                    WR[n] = _w5z(W[n, q[5]], W[n, q[4]], W[n, q[3]], W[n, q[2]], W[n, q[1]])
+                if _w5_bad(WL, ef):
+                    for n in range(6):
+                        WL[n] = W[n, q[2]]
+                if _w5_bad(WR, ef):
+                    for n in range(6):
+                        WR[n] = W[n, q[3]]
+                o0, o1, o2, o3, o4 = _face(WL, WR, _cface(C2[q[2]], WL, W[4, q[2]] / W[0, q[2]]),
+                                           _cface(C2[q[3]], WR, W[4, q[3]] / W[0, q[3]]), d, True)
+                i = q[2]
+                F[0, i] = o0
+                F[1, i] = o1
+                F[2, i] = o2
+                F[3, i] = o3
+                F[4, i] = o4
+
+    @ijit
+    def _w5_H(W, g, dz, j, pl, c):
+        return 0.5 * (W[0, j * pl + c] * g[j] * dz[j] + W[0, (j + 1) * pl + c] * g[j + 1] * dz[j + 1])
+
+    @ijit
+    def _w5_state_z(W, g, dz, k, N, pl, c, side, ef, S):
+        """z state of cell k of column c at k+1/2 (side = +1) or k-1/2 (side = -1) (gpu_hydro_weno 'w5_state_z')."""
+        i = k * pl + c
+        half = 0.5 * (W[0, i] * g[k]) * dz[k]
+        if k >= 2 and k <= N - 3:
+            im2 = i - 2 * pl
+            im1 = i - pl
+            ip1 = i + pl
+            ip2 = i + 2 * pl
+            for n in range(6):
+                if n == 4:
+                    continue
+                if side > 0:
+                    S[n] = _w5z(W[n, im2], W[n, im1], W[n, i], W[n, ip1], W[n, ip2])
+                else:
+                    S[n] = _w5z(W[n, ip2], W[n, ip1], W[n, i], W[n, im1], W[n, im2])
+            Pk = W[4, i]
+            Hm2 = _w5_H(W, g, dz, k - 2, pl, c)
+            Hm1 = _w5_H(W, g, dz, k - 1, pl, c)
+            H0 = _w5_H(W, g, dz, k, pl, c)
+            Hp1 = _w5_H(W, g, dz, k + 1, pl, c)
+            dm2 = W[4, im2] - (Pk + Hm1 + Hm2)
+            dm1 = W[4, im1] - (Pk + Hm1)
+            dp1 = W[4, ip1] - (Pk - H0)
+            dp2 = W[4, ip2] - (Pk - H0 - Hp1)
+            if side > 0:
+                S[4] = Pk - half + _w5z(dm2, dm1, 0.0, dp1, dp2)
+            else:
+                S[4] = Pk + half + _w5z(dp2, dp1, 0.0, dm1, dm2)
+            if not _w5_bad(S, ef):
+                return
+        for n in range(6):
+            S[n] = W[n, i]
+        S[4] = max(W[4, i] - half, FACE_FLOOR * W[4, i]) if side > 0 else W[4, i] + half
+
+    @pjit
+    def k_w5_flux_z(W, C2, g, dz, F, ef, nz, nx, ny, closed):
+        """z flux through the faces k+1/2, k = NG-1 .. NG+nz-1; the closed-bottom wall face k = NG-1."""
+        pl = nx * ny
+        N = nz + 2 * NG
+        for row in prange((nz + 1) * nx):
+            k = row // nx + NG - 1
+            ix = row % nx
+            WL = np.empty(6)
+            WR = np.empty(6)
+            for j in range(ny):
+                c = ix * ny + j
+                i = k * pl + c
+                _w5_state_z(W, g, dz, k + 1, N, pl, c, -1, ef, WR)
+                if closed and k == NG - 1:   # wall face: no mass/energy flux, wall pressure only
+                    F[0, i] = 0.0
+                    F[1, i] = 0.0
+                    F[2, i] = 0.0
+                    F[3, i] = _wall_p(WR[4], WR[0], WR[3], math.sqrt(C2[i + pl]))
+                    F[4, i] = 0.0
+                    continue
+                _w5_state_z(W, g, dz, k, N, pl, c, 1, ef, WL)
+                o0, o1, o2, o3, o4 = _face(WL, WR, _cface(C2[i], WL, W[4, i] / W[0, i]),
+                                           _cface(C2[i + pl], WR, W[4, i + pl] / W[0, i + pl]), 2, True)
+                F[0, i] = o0
+                F[1, i] = o1
+                F[2, i] = o2
+                F[3, i] = o3
+                F[4, i] = o4
+
+    @pjit
+    def k_w5_update(rho, mx, my, mz, E, U0, FX, FY, FZ, W, g, dz, Q, dx, dy, dt, c0, c1, nz, nx, ny):
+        """Flux divergence, gravity, Q_rad and the Runge-Kutta combination (gpu_hydro_weno 'w5_update')."""
+        pl = nx * ny
+        for row in prange(nz * nx):
+            k = row // nx + NG
+            ix = row % nx
+            xm_ = (ix - 1 + nx) % nx
+            for j in range(ny):
+                i = k * pl + ix * ny + j
+                t = (k - NG) * pl + ix * ny + j
+                xm = k * pl + xm_ * ny + j
+                ym = k * pl + ix * ny + (j - 1 + ny) % ny
+                dzk = dz[k]
+                t0 = rho[i] - dt * ((FX[0, i] - FX[0, xm]) / dx + (FY[0, i] - FY[0, ym]) / dy
+                                    + (FZ[0, i] - FZ[0, i - pl]) / dzk)
+                t1 = mx[i] - dt * ((FX[1, i] - FX[1, xm]) / dx + (FY[1, i] - FY[1, ym]) / dy
+                                   + (FZ[1, i] - FZ[1, i - pl]) / dzk)
+                t2 = my[i] - dt * ((FX[2, i] - FX[2, xm]) / dx + (FY[2, i] - FY[2, ym]) / dy
+                                   + (FZ[2, i] - FZ[2, i - pl]) / dzk)
+                t3 = mz[i] - dt * ((FX[3, i] - FX[3, xm]) / dx + (FY[3, i] - FY[3, ym]) / dy
+                                   + (FZ[3, i] - FZ[3, i - pl]) / dzk)
+                t4 = E[i] - dt * ((FX[4, i] - FX[4, xm]) / dx + (FY[4, i] - FY[4, ym]) / dy
+                                  + (FZ[4, i] - FZ[4, i - pl]) / dzk)
+                t3 = t3 - dt * W[0, i] * g[k]
+                t4 = t4 - dt * g[k] * 0.5 * (FZ[0, i] + FZ[0, i - pl]) + dt * Q[t]
+                rho[i] = max(c0 * U0[0, t] + c1 * t0, 1e-30)
+                mx[i] = c0 * U0[1, t] + c1 * t1
+                my[i] = c0 * U0[2, t] + c1 * t2
+                mz[i] = c0 * U0[3, t] + c1 * t3
+                E[i] = c0 * U0[4, t] + c1 * t4
+
+    @pjit
+    def k_copy_interior(rho, mx, my, mz, E, U0, i0):
+        n = U0.shape[1]
+        nrow = (n + 511) // 512
+        for r in prange(nrow):
+            a = r * 512
+            b = min(a + 512, n)
+            for t in range(a, b):
+                U0[0, t] = rho[i0 + t]
+                U0[1, t] = mx[i0 + t]
+                U0[2, t] = my[i0 + t]
+                U0[3, t] = mz[i0 + t]
+                U0[4, t] = E[i0 + t]
+
+    @pjit
+    def k_chi_S(rho, T, P, ktab, kx0, kdxi, ky0, kdyi, Btab, bx0, bdxi, chi, S):
+        """chi_b = rho kappa_b(T, P) and S_b = B_b(T) of every cell in one pass (as kappa_lookup x rho and
+        planck_lookup); chi, S: (n_bin, cells)."""
+        nb, nT, nP = ktab.shape
+        nTB = Btab.shape[1]
+        npts = T.size
+        nrow = (npts + 255) // 256
+        for r in prange(nrow):
+            q0 = r * 256
+            q1 = min(q0 + 256, npts)
+            for q in range(q0, q1):
+                lT = math.log10(T[q])
+                x = min(max((lT - kx0) * kdxi, 0.0), nT - 1.000001)
+                y = min(max((math.log10(max(P[q], 1.0e-30)) - ky0) * kdyi, 0.0), nP - 1.000001)
+                ii = int(x)
+                jj = int(y)
+                fx = x - ii
+                fy = y - jj
+                xb = min(max((lT - bx0) * bdxi, 0.0), nTB - 1.000001)
+                ib = int(xb)
+                fb = xb - ib
+                rq = rho[q]
+                for b in range(nb):
+                    kap = math.exp((1.0 - fx) * ((1.0 - fy) * ktab[b, ii, jj] + fy * ktab[b, ii, jj + 1])
+                                   + fx * ((1.0 - fy) * ktab[b, ii + 1, jj] + fy * ktab[b, ii + 1, jj + 1]))
+                    chi[b, q] = kap * rq
+                    S[b, q] = math.exp((1.0 - fb) * Btab[b, ib] + fb * Btab[b, ib + 1])
+
+    @pjit
+    def k_lambda(T, chi, S, dz, Btab, x0, dxi, plane, cxy, rho, e, tT, ex0, edxi, ey0, edyi, e_off, nxe, nye, lam):
+        """Implicit radiative-relaxation rate of run.py in one pass: lam = 4 pi sum_b k_b dB_b/dT / (rho c_v)
+        (k_b: _radlam_col), with c_v = de / (T(rho, e + de) - T), de = 1e-3 (e + e_off) (EOS table, as
+        eos_lookup)."""
+        nb = Btab.shape[0]
+        nz = dz.size
+        for col in prange(plane):
+            tau = np.empty(nb)
+            _radlam_col(col, T, chi, S, dz, Btab, x0, dxi, plane, cxy, tau, lam)
+            for k in range(nz):
+                i = k * plane + col
+                de = 1.0e-3 * (e[i] + e_off)
+                a, bb, w00, w01, w10, w11 = _eos_w(rho[i], e[i] + de, ex0, edxi, ey0, edyi, e_off, nxe, nye)
+                T2 = w00 * tT[a] + w01 * tT[a + 1] + w10 * tT[bb] + w11 * tT[bb + 1]
+                cv = de / max(T2 - T[i], 1e-6)
+                lam[i] = 4.0 * 3.141592653589793 * lam[i] / (rho[i] * cv)
+
+    @pjit
+    def k_step_diag(rho, vx, vy, vz, T, E, dz, T_lo, T_hi, nz, pl, out):
+        """Per interior layer k: out[k] = (sum dm v^2, sum dm, cells at the table edges, non-finite E cells),
+        dm = rho dz; rho ... T, E: interior cells (flat, layer-major)."""
+        for k in prange(nz):
+            o = k * pl
+            dzk = dz[k]
+            ke2 = 0.0
+            m = 0.0
+            ne = 0.0
+            nf = 0.0
+            for c in range(pl):
+                i = o + c
+                dm = rho[i] * dzk
+                ke2 += dm * (vx[i] * vx[i] + vy[i] * vy[i] + vz[i] * vz[i])
+                m += dm
+                if T[i] <= T_lo or T[i] >= T_hi:
+                    ne += 1.0
+                if not math.isfinite(E[i]):
+                    nf += 1.0
+            out[k, 0] = ke2
+            out[k, 1] = m
+            out[k, 2] = ne
+            out[k, 3] = nf
+
+    @pjit
+    def k_q_eff(Q, lam, T, dt, T_floor, T_ceil):
+        """Q <- Q / (1 + dt lam), no cooling below T_floor, no heating above T_ceil (in place)."""
+        n = Q.size
+        nrow = (n + 511) // 512
+        for r in prange(nrow):
+            i0 = r * 512
+            i1 = min(i0 + 512, n)
+            for i in range(i0, i1):
+                q = Q[i] / (1.0 + dt * lam[i])
+                if T[i] < T_floor:
+                    q = max(q, 0.0)
+                elif T[i] > T_ceil:
+                    q = min(q, 0.0)
+                Q[i] = q
+
+    @pjit
+    def k_rad_after_step(rho, mx, my, mz, E, e0, Q, lam, T, dt, T_floor, T_ceil):
+        """Energy-consistent radiative energy after the hydro step (rad_update.py), interior cells (flat):
+        H = rho (e - e0) / dt (e0: specific internal energy at the start of the step), Q <- Q_eff =
+        (Q - dt lam H) / (1 + dt lam) with the table-edge safety, E += dt Q_eff."""
+        n = Q.size
+        nrow = (n + 511) // 512
+        for r in prange(nrow):
+            i0 = r * 512
+            i1 = min(i0 + 512, n)
+            for i in range(i0, i1):
+                re = E[i] - 0.5 * (mx[i] * mx[i] + my[i] * my[i] + mz[i] * mz[i]) / rho[i]
+                H = (re - rho[i] * e0[i]) / dt
+                a = dt * lam[i]
+                q = (Q[i] - a * H) / (1.0 + a)
+                if T[i] < T_floor:
+                    q = max(q, 0.0)
+                elif T[i] > T_ceil:
+                    q = min(q, 0.0)
+                Q[i] = q
+                E[i] = E[i] + dt * q
+
+    # ================================================================== per-step hydro helpers (Hydro3D)
+    @ijit
+    def _interp1(x, xp, fp):
+        """np.interp for one value (xp increasing; clamped at the ends)."""
+        n = xp.size
+        if x <= xp[0]:
+            return fp[0]
+        if x >= xp[n - 1]:
+            return fp[n - 1]
+        lo = 0
+        hi = n - 1
+        while hi - lo > 1:                     # xp[lo] <= x < xp[hi]
+            mid = (lo + hi) // 2
+            if xp[mid] <= x:
+                lo = mid
+            else:
+                hi = mid
+        slope = (fp[lo + 1] - fp[lo]) / (xp[lo + 1] - xp[lo])
+        return slope * (x - xp[lo]) + fp[lo]
+
+    @pjit
+    def k_primitives(rho, mx, my, mz, E, e_floor, tT, tlP, tG, x0, dxi, y0, dyi, e_off, nxe, nye,
+                     R, VX, VY, VZ, EE, P, T, G):
+        """Hydro3D.primitives: rho, v, e (floored) and T, P, Gamma_1 of every cell (flat arrays)."""
+        n = rho.size
+        nrow = (n + 511) // 512
+        for r_ in prange(nrow):
+            i0 = r_ * 512
+            i1 = min(i0 + 512, n)
+            for i in range(i0, i1):
+                r = max(rho[i], 1.0e-30)
+                vx = mx[i] / r
+                vy = my[i] / r
+                vz = mz[i] / r
+                e = max(E[i] / r - 0.5 * (vx * vx + vy * vy + vz * vz), e_floor)
+                R[i] = r
+                VX[i] = vx
+                VY[i] = vy
+                VZ[i] = vz
+                EE[i] = e
+                a, b, w00, w01, w10, w11 = _eos_w(r, e, x0, dxi, y0, dyi, e_off, nxe, nye)
+                T[i] = w00 * tT[a] + w01 * tT[a + 1] + w10 * tT[b] + w11 * tT[b + 1]
+                P[i] = 10.0 ** (w00 * tlP[a] + w01 * tlP[a + 1] + w10 * tlP[b] + w11 * tlP[b + 1])
+                G[i] = w00 * tG[a] + w01 * tG[a + 1] + w10 * tG[b] + w11 * tG[b + 1]
+
+    @pjit
+    def k_max_rate(R, VX, VY, VZ, P, G, dz, dx, dy, k0, nz, nx, ny, rowmax):
+        """Per interior row (k, ix): max over y of sum_i (|v_i| + c_s) / dx_i (Hydro3D.max_rate)."""
+        pl = nx * ny
+        for row in prange(nz * nx):
+            k = row // nx + k0
+            ix = row % nx
+            m = -1.0
+            for j in range(ny):
+                i = k * pl + ix * ny + j
+                c = math.sqrt(G[i] * P[i] / R[i])
+                rate = (abs(VX[i]) + c) / dx + (abs(VY[i]) + c) / dy + (abs(VZ[i]) + c) / dz[k]
+                if rate > m or rate != rate:   # NaN propagates (the run loop checks it)
+                    m = rate
+            rowmax[row] = m
+
+    @pjit
+    def k_temperature_floor(rho, mx, my, mz, E, dzi, flr, fle, k0, nz, pl, mass, energy):
+        """Hydro3D.apply_temperature_floor, one interior layer per iteration: density floor (1e-2 x the layer mean,
+        mass added at rest) then e >= e_min(rho); per-layer added mass and energy [per unit area]."""
+        for kk in prange(nz):
+            o = (kk + k0) * pl
+            acc = 0.0
+            for c in range(pl):
+                acc += rho[o + c]
+            rho_min = 1.0e-2 * (acc / pl)
+            dzk = dzi[kk]
+            dm = 0.0
+            de_sum = 0.0
+            for c in range(pl):
+                i = o + c
+                r = rho[i]
+                m2 = mx[i] * mx[i] + my[i] * my[i] + mz[i] * mz[i]
+                e = (E[i] - 0.5 * m2 / r) / r
+                if r < rho_min:
+                    dm += (rho_min - r) * dzk
+                    r = rho_min
+                    rho[i] = r
+                    E[i] = 0.5 * m2 / r + r * e
+                de = max(_interp1(math.log10(r), flr, fle) - e, 0.0)
+                E[i] = E[i] + r * de
+                de_sum += r * de * dzk
+            mass[kk] = dm
+            energy[kk] = de_sum
+
+    @pjit
+    def k_relax_bottom(rho, mx, my, mz, E, w, dt_over_t, adl, ade, e_relax, use_adiabat, k0, nz, pl):
+        """Hydro3D.relax_bottom: e -> target at rate w(z) / relax_time (target on the adiabat at the cell's density,
+        or e_relax(z))."""
+        for kk in prange(nz):
+            f = min(w[kk] * dt_over_t, 1.0)
+            if f == 0.0:
+                continue
+            o = (kk + k0) * pl
+            for c in range(pl):
+                i = o + c
+                r = rho[i]
+                ke = 0.5 * (mx[i] * mx[i] + my[i] * my[i] + mz[i] * mz[i]) / r
+                e = E[i] / r - ke / r
+                if use_adiabat:
+                    target = _interp1(math.log10(r), adl, ade)
+                else:
+                    target = e_relax[kk]
+                E[i] = E[i] + r * f * (target - e)
+
+    @pjit
+    def k_damp_radial(rho, mz, E, fdamp, k0, nz, pl):
+        """Hydro3D._damp_radial: damp the horizontally averaged v_z of every layer (internal energy kept)."""
+        for kk in prange(nz):
+            o = (kk + k0) * pl
+            smz = 0.0
+            sr = 0.0
+            for c in range(pl):
+                smz += mz[o + c]
+                sr += rho[o + c]
+            vmean = smz / sr
+            for c in range(pl):
+                i = o + c
+                rr = rho[i]
+                ke_old = 0.5 * mz[i] * mz[i] / rr
+                mz[i] = mz[i] + (-fdamp * rr * vmean)
+                E[i] = E[i] + (0.5 * mz[i] * mz[i] / rr - ke_old)
+
+    # ================================================================== radiative transfer
+    @ijit
+    def _wrap(i, o, n):
+        """(i + o) mod n and its right neighbour for 0 <= i, o < n (offsets pre-wrapped by _shift_parts)."""
+        a = i + o
+        if a >= n:
+            a -= n
+        b = a + 1
+        if b == n:
+            b = 0
+        return a, b
+
+    @ijit
+    def _shs(a, b, k, ix, iy, ox, oy, fx, fy, nx, ny):
+        """Periodic bilinear sample of plane a[b, k] at (ix + ox + fx, iy + oy + fy); 0 <= ox < nx, 0 <= oy < ny."""
+        x0, x1 = _wrap(ix, ox, nx)
+        y0, y1 = _wrap(iy, oy, ny)
+        return ((1.0 - fx) * ((1.0 - fy) * a[b, k, x0, y0] + fy * a[b, k, x0, y1])
+                + fx * ((1.0 - fy) * a[b, k, x1, y0] + fy * a[b, k, x1, y1]))
+
+    @ijit
+    def _shs3(a, b, ix, iy, ox, oy, fx, fy, nx, ny):
+        x0, x1 = _wrap(ix, ox, nx)
+        y0, y1 = _wrap(iy, oy, ny)
+        return ((1.0 - fx) * ((1.0 - fy) * a[b, x0, y0] + fy * a[b, x0, y1])
+                + fx * ((1.0 - fy) * a[b, x1, y0] + fy * a[b, x1, y1]))
+
+    @ijit
+    def _interval(c0, c1, h, mu):
+        """exp(-dtau), phi = (1 - exp(-dtau)) / dtau and dtau of one ray interval (FP64), with one transcendental
+        call: for dtau > 0.5, 1 - exp(-dtau) has no cancellation; below, exp(-dtau) = 1 + expm1(-dtau) has none.
+        Equal to the GPU kernel's exp / expm1 pair to rounding."""
+        lr = math.log(max(c1, 1.0e-300) / max(c0, 1.0e-300))    # chi exponential in space (gpu_rt 'interval')
+        if abs(lr) < 1.0e-4:
+            dt = 0.5 * (c1 + c0) * (h / mu) * (1.0 - lr * lr / 24.0)
+        else:
+            dt = (c1 - c0) * (h / mu) / lr
+        if dt > 0.5:
+            e = math.exp(-dt)
+            return e, (1.0 - e) / dt, dt
+        em1 = math.expm1(-dt)
+        phi = (-em1 / max(dt, 1.0e-300)) if dt > 1.0e-6 else (1.0 - 0.5 * dt)
+        return 1.0 + em1, phi, dt
+
+    @pjit
+    def k_rt_tau_wj(chi, ttop, hz, tau_blend, wJ):
+        """wJ = exp(-tau_v / tau_blend) with tau_v the vertical optical depth of every bin from the top."""
+        nb, nz, nx, ny = chi.shape
+        for row in prange(nb * nx):
+            b = row // nx
+            ix = row % nx
+            acc = np.zeros(ny)
+            for j in range(ny):
+                wJ[b, nz - 1, ix, j] = math.exp(-ttop[b, ix, j] / tau_blend)
+            for k in range(nz - 2, -1, -1):
+                for j in range(ny):
+                    acc[j] += 0.5 * (chi[b, k + 1, ix, j] + chi[b, k, ix, j]) * hz[k]
+                    wJ[b, k, ix, j] = math.exp(-(ttop[b, ix, j] + acc[j]) / tau_blend)
+
+    @pjit
+    def k_rt_sweep(chi, S, ttop, ox, oy, fx, fy, m, hz, z2, qs, qd, fluxb):
+        """One plane-parallel ray family (gpu_rt 'rt_sweep'): per (bin, column of the sheared frame) the upward and
+        downward sweeps of q = I - S; qs <- q_up + q_dn, qd <- d(q_up - q_dn)/dz; fluxb <- mu (I_out - I_in).
+        q_up, exp(-dtau) and dS phi of the intervals stay in per-row scratch arrays (cache), so the full-size
+        arrays are written once each."""
+        nb, nz, nx, ny = chi.shape
+        for row in prange(nb * nx):
+            b = row // nx
+            ix = row % nx
+            QU = np.empty((nz, ny))          # q_up, later q_up - q_dn
+            EE = np.empty((nz, ny))          # exp(-dtau) of interval k (k, k+1)
+            AB = np.empty((nz, ny))          # (S_{k+1} - S_k) phi_k
+            cc = np.empty(ny)
+            sc = np.empty(ny)
+            q = np.empty(ny)
+            for j in range(ny):
+                cp_ = _shs(chi, b, 0, ix, j, ox[0], oy[0], fx[0], fy[0], nx, ny)
+                sp_ = _shs(S, b, 0, ix, j, ox[0], oy[0], fx[0], fy[0], nx, ny)
+                c1 = _shs(chi, b, 1, ix, j, ox[1], oy[1], fx[1], fy[1], nx, ny)
+                s1 = _shs(S, b, 1, ix, j, ox[1], oy[1], fx[1], fy[1], nx, ny)
+                e, phi, dtau = _interval(cp_, c1, hz[0], m)
+                qq = -(s1 - sp_) / max(dtau, 1.0e-300)            # diffusion at the bottom
+                QU[0, j] = qq
+                a = (s1 - sp_) * phi
+                EE[0, j] = e
+                AB[0, j] = a
+                qq = qq * e - a
+                QU[1, j] = qq
+                q[j] = qq
+                cc[j] = c1
+                sc[j] = s1
+            for k in range(2, nz):
+                for j in range(ny):
+                    cp_ = cc[j]
+                    sp_ = sc[j]
+                    ck = _shs(chi, b, k, ix, j, ox[k], oy[k], fx[k], fy[k], nx, ny)
+                    sk = _shs(S, b, k, ix, j, ox[k], oy[k], fx[k], fy[k], nx, ny)
+                    e, phi, dtau = _interval(cp_, ck, hz[k - 1], m)
+                    a = (sk - sp_) * phi
+                    EE[k - 1, j] = e
+                    AB[k - 1, j] = a
+                    q[j] = q[j] * e - a
+                    QU[k, j] = q[j]
+                    cc[j] = ck
+                    sc[j] = sk
+            kt = nz - 1
+            for j in range(ny):
+                s_top = sc[j]
+                tt = _shs3(ttop, b, ix, j, ox[kt], oy[kt], fx[kt], fy[kt], nx, ny)
+                ext = math.exp(-tt / m)
+                fluxb[b, ix, j] = m * ((q[j] + s_top) - s_top * (1.0 - ext))
+                qdn = -s_top * ext
+                qup = QU[kt, j]
+                qs[b, kt, ix, j] = qup + qdn
+                QU[kt, j] = qup - qdn
+                q[j] = qdn
+            for k in range(nz - 2, -1, -1):
+                for j in range(ny):
+                    qdn = q[j] * EE[k, j] + AB[k, j]
+                    qup = QU[k, j]
+                    qs[b, k, ix, j] = qup + qdn
+                    QU[k, j] = qup - qdn
+                    q[j] = qdn
+            # column derivative of q_up - q_dn (2nd order on the stretched grid; one-sided at the ends)
+            for j in range(ny):
+                qd[b, 0, ix, j] = (QU[1, j] - QU[0, j]) / hz[0]
+                qd[b, nz - 1, ix, j] = (QU[nz - 1, j] - QU[nz - 2, j]) / hz[nz - 2]
+            for k in range(1, nz - 1):
+                for j in range(ny):
+                    qd[b, k, ix, j] = (QU[k + 1, j] - QU[k - 1, j]) / z2[k - 1]
+
+    @pjit
+    def k_rt_heat(chi, wJ, qs, qd, uox, uoy, ufx, ufy, wf, wmuf, Q, jms, want_jms):
+        """Add one family's heating (un-sheared): Q += 4 pi sum_b [wJ chi w J-S - (1 - wJ) w mu dq/dz]."""
+        nb, nz, nx, ny = chi.shape
+        for row in prange(nz * nx):
+            k = row // nx
+            ix = row % nx
+            for j in range(ny):
+                qtot = 0.0
+                for b in range(nb):
+                    js = wf * _shs(qs, b, k, ix, j, uox[k], uoy[k], ufx[k], ufy[k], nx, ny)
+                    dv = wmuf * _shs(qd, b, k, ix, j, uox[k], uoy[k], ufx[k], ufy[k], nx, ny)
+                    wj = wJ[b, k, ix, j]
+                    qtot += wj * chi[b, k, ix, j] * js - (1.0 - wj) * dv
+                    if want_jms:
+                        jms[b, k, ix, j] += js
+                Q[k, ix, j] += 4.0 * 3.141592653589793 * qtot
+
+    @pjit
+    def k_rt_flux(fluxb, uox, uoy, ufx, ufy, wf, flux):
+        """flux += w_f un-sheared 4 pi sum_b fluxb (top level offsets uox ... are scalars here)."""
+        nb, nx, ny = fluxb.shape
+        for ix in prange(nx):
+            for j in range(ny):
+                x0 = (ix + uox) % nx
+                y0 = (j + uoy) % ny
+                x1 = (x0 + 1) % nx
+                y1 = (y0 + 1) % ny
+                acc = 0.0
+                for b in range(nb):
+                    acc += ((1.0 - ufx) * ((1.0 - ufy) * fluxb[b, x0, y0] + ufy * fluxb[b, x0, y1])
+                            + ufx * ((1.0 - ufy) * fluxb[b, x1, y0] + ufy * fluxb[b, x1, y1]))
+                flux[ix, j] += wf * (4.0 * 3.141592653589793 * acc)
+
+    # ---------------------------------------------------------------- spherical rays (rt_spherical.py)
+    @pjit
+    def k_rts_sweep(chi, S, ttop, uox, uoy, ufx, ufy, dox, doy, dfx, dfy, s, k0, core, mutop,
+                    QU, QD, DU, DD, FO, FI):
+        """One spherical ray family (gpu_rt 'rts_sweep'): downward sweep on the down-going half, upward sweep on the
+        up-going half; QU/QD = q, DU/DD = dI/ds (s increasing upward); FO/FI = outgoing / incoming I at the top.
+        One row (bin, ix) of ray columns per iteration, levels outer and y inner (contiguous); the intensities stay
+        in per-row scratch arrays. Levels below the family's turning level k0 are not written (zero weight: the
+        heating kernel skips them)."""
+        nb, nz, nx, ny = chi.shape
+        kt = nz - 1
+        for row in prange(nb * nx):
+            b = row // nx
+            ix = row % nx
+            IU = np.empty((nz, ny))          # I on the up-going half
+            ID = np.empty((nz, ny))          # I on the down-going half
+            ch = np.empty(ny)
+            sh = np.empty(ny)
+            q = np.empty(ny)
+            # downward sweep
+            for j in range(ny):
+                c_hi = _shs(chi, b, kt, ix, j, dox[kt], doy[kt], dfx[kt], dfy[kt], nx, ny)
+                s_hi = _shs(S, b, kt, ix, j, dox[kt], doy[kt], dfx[kt], dfy[kt], nx, ny)
+                tt = _shs3(ttop, b, ix, j, dox[kt], doy[kt], dfx[kt], dfy[kt], nx, ny)
+                ext = math.exp(-tt / mutop)
+                qq = -s_hi * ext
+                QD[b, kt, ix, j] = qq
+                ID[kt, j] = qq + s_hi
+                FI[b, ix, j] = s_hi * (1.0 - ext)
+                q[j] = qq
+                ch[j] = c_hi
+                sh[j] = s_hi
+            for k in range(nz - 2, k0 - 1, -1):
+                ds = s[k + 1] - s[k]
+                for j in range(ny):
+                    c_lo = _shs(chi, b, k, ix, j, dox[k], doy[k], dfx[k], dfy[k], nx, ny)
+                    s_lo = _shs(S, b, k, ix, j, dox[k], doy[k], dfx[k], dfy[k], nx, ny)
+                    e, phi, dtau = _interval(c_lo, ch[j], ds, 1.0)
+                    qq = q[j] * e + (sh[j] - s_lo) * phi
+                    QD[b, k, ix, j] = qq
+                    ID[k, j] = qq + s_lo
+                    q[j] = qq
+                    ch[j] = c_lo
+                    sh[j] = s_lo
+            # upward sweep (ch, sh now: previous level on the up-going half)
+            for j in range(ny):
+                c_prev = _shs(chi, b, k0, ix, j, uox[k0], uoy[k0], ufx[k0], ufy[k0], nx, ny)
+                s_prev = _shs(S, b, k0, ix, j, uox[k0], uoy[k0], ufx[k0], ufy[k0], nx, ny)
+                if core:
+                    c1 = _shs(chi, b, 1, ix, j, uox[1], uoy[1], ufx[1], ufy[1], nx, ny)
+                    s1 = _shs(S, b, 1, ix, j, uox[1], uoy[1], ufx[1], ufy[1], nx, ny)
+                    e, phi, dtau = _interval(c_prev, c1, s[1] - s[0], 1.0)
+                    qq = -(s1 - s_prev) / max(dtau, 1.0e-300)          # diffusion at the bottom
+                else:
+                    qq = ID[k0, j] - s_prev                              # turning point: I_up = I_dn
+                QU[b, k0, ix, j] = qq
+                IU[k0, j] = qq + s_prev
+                q[j] = qq
+                ch[j] = c_prev
+                sh[j] = s_prev
+            for k in range(k0 + 1, nz):
+                ds = s[k] - s[k - 1]
+                for j in range(ny):
+                    c_k = _shs(chi, b, k, ix, j, uox[k], uoy[k], ufx[k], ufy[k], nx, ny)
+                    s_k = _shs(S, b, k, ix, j, uox[k], uoy[k], ufx[k], ufy[k], nx, ny)
+                    e, phi, dtau = _interval(ch[j], c_k, ds, 1.0)
+                    qq = q[j] * e - (s_k - sh[j]) * phi
+                    QU[b, k, ix, j] = qq
+                    IU[k, j] = qq + s_k
+                    q[j] = qq
+                    ch[j] = c_k
+                    sh[j] = s_k
+            for j in range(ny):
+                FO[b, ix, j] = q[j] + sh[j]
+            # dI/ds along both halves (s increasing upward; one-sided at the ends)
+            d0 = s[k0 + 1] - s[k0]
+            d1 = s[nz - 1] - s[nz - 2]
+            for j in range(ny):
+                DU[b, k0, ix, j] = (IU[k0 + 1, j] - IU[k0, j]) / d0
+                DD[b, k0, ix, j] = (ID[k0 + 1, j] - ID[k0, j]) / d0
+                DU[b, nz - 1, ix, j] = (IU[nz - 1, j] - IU[nz - 2, j]) / d1
+                DD[b, nz - 1, ix, j] = (ID[nz - 1, j] - ID[nz - 2, j]) / d1
+            for k in range(k0 + 1, nz - 1):
+                dk = s[k + 1] - s[k - 1]
+                for j in range(ny):
+                    DU[b, k, ix, j] = (IU[k + 1, j] - IU[k - 1, j]) / dk
+                    DD[b, k, ix, j] = (ID[k + 1, j] - ID[k - 1, j]) / dk
+
+    @pjit
+    def k_rts_heat(chi, wJ, QU, QD, DU, DD, xuox, xuoy, xufx, xufy, xdox, xdoy, xdfx, xdfy, w, Q, jms, want_jms):
+        """Add one spherical family's heating, both halves back in the box frame (gpu_rt 'rts_heat'); w: (nz,)."""
+        nb, nz, nx, ny = chi.shape
+        for row in prange(nz * nx):
+            k = row // nx
+            ix = row % nx
+            wf = w[k]
+            if wf == 0.0:
+                continue
+            for j in range(ny):
+                qtot = 0.0
+                for b in range(nb):
+                    js = wf * (_shs(QU, b, k, ix, j, xuox[k], xuoy[k], xufx[k], xufy[k], nx, ny)
+                               + _shs(QD, b, k, ix, j, xdox[k], xdoy[k], xdfx[k], xdfy[k], nx, ny))
+                    dv = wf * (_shs(DU, b, k, ix, j, xuox[k], xuoy[k], xufx[k], xufy[k], nx, ny)
+                               - _shs(DD, b, k, ix, j, xdox[k], xdoy[k], xdfx[k], xdfy[k], nx, ny))
+                    wj = wJ[b, k, ix, j]
+                    qtot += wj * chi[b, k, ix, j] * js - (1.0 - wj) * dv
+                    if want_jms:
+                        jms[b, k, ix, j] += js
+                Q[k, ix, j] += 4.0 * 3.141592653589793 * qtot
+
+    @pjit
+    def k_rts_flux(FO, FI, xuox, xuoy, xufx, xufy, xdox, xdoy, xdfx, xdfy, wmt, flux):
+        """flux += wmt (un-sheared sum_b FO - un-sheared sum_b FI) at the top level (scalar offsets)."""
+        nb, nx, ny = FO.shape
+        for ix in prange(nx):
+            for j in range(ny):
+                xo0 = (ix + xuox) % nx
+                yo0 = (j + xuoy) % ny
+                xo1 = (xo0 + 1) % nx
+                yo1 = (yo0 + 1) % ny
+                xi0 = (ix + xdox) % nx
+                yi0 = (j + xdoy) % ny
+                xi1 = (xi0 + 1) % nx
+                yi1 = (yi0 + 1) % ny
+                fo = 0.0
+                fi = 0.0
+                for b in range(nb):
+                    fo += ((1.0 - xufx) * ((1.0 - xufy) * FO[b, xo0, yo0] + xufy * FO[b, xo0, yo1])
+                           + xufx * ((1.0 - xufy) * FO[b, xo1, yo0] + xufy * FO[b, xo1, yo1]))
+                    fi += ((1.0 - xdfx) * ((1.0 - xdfy) * FI[b, xi0, yi0] + xdfy * FI[b, xi0, yi1])
+                           + xdfx * ((1.0 - xdfy) * FI[b, xi1, yi0] + xdfy * FI[b, xi1, yi1]))
+                flux[ix, j] += wmt * (fo - fi)
+
+
+# ====================================================================== host-side wrappers
+def eos_lookup(table, rho, e):
+    """(T, P, Gamma_1) of the EOS table at (rho, e) (any equal shapes after broadcasting)."""
+    rho, e = np.broadcast_arrays(np.asarray(rho, dtype=np.float64), np.asarray(e, dtype=np.float64))
+    shape = rho.shape
+    r, ee = _flat(rho), _flat(e)
+    T, P, G = np.empty(r.size), np.empty(r.size), np.empty(r.size)
+    lr, le = table.lrho, table.le
+    k_eos_lookup(r, ee, _flat(table.T), _flat(table.logP), _flat(table.gamma1), float(lr[0]),
+                 1.0 / float(lr[1] - lr[0]), float(le[0]), 1.0 / float(le[1] - le[0]), float(table.e_off),
+                 int(len(lr)), int(len(le)), T, P, G)
+    return T.reshape(shape), P.reshape(shape), G.reshape(shape)
+
+
+def kappa_lookup(opa, T, P):
+    T, P = np.broadcast_arrays(np.asarray(T, dtype=np.float64), np.asarray(P, dtype=np.float64))
+    shape = T.shape
+    tab = np.ascontiguousarray(opa.ln_kappa, dtype=np.float64)
+    out = np.empty((tab.shape[0], T.size))
+    k_kappa(_flat(T), _flat(P), tab, float(opa.lT[0]), 1.0 / float(opa.lT[1] - opa.lT[0]),
+            float(opa.lP[0]), 1.0 / float(opa.lP[1] - opa.lP[0]), out)
+    return out.reshape((tab.shape[0],) + shape)
+
+
+def planck_lookup(opa, T):
+    T = np.asarray(T, dtype=np.float64)
+    tab = np.ascontiguousarray(opa.ln_B, dtype=np.float64)
+    out = np.empty((tab.shape[0], T.size))
+    k_planck(_flat(T), tab, float(opa.lT_B[0]), 1.0 / float(opa.lT_B[1] - opa.lT_B[0]), out)
+    return out.reshape((tab.shape[0],) + T.shape)
+
+
+def radiative_lambda_sum(opa, chi, S, T, dz, dx, dy):
+    """As gpu_ops.radiative_lambda_sum: chi, S (n_bin, nz, nx, ny); T (nz, nx, ny); dz cell heights (nz,)."""
+    T = np.ascontiguousarray(T, dtype=np.float64)
+    nb = int(chi.shape[0])
+    chi2 = np.ascontiguousarray(chi, dtype=np.float64).reshape(nb, -1)
+    S2 = np.ascontiguousarray(S, dtype=np.float64).reshape(nb, -1)
+    out = np.empty(T.size)
+    k_radlam(T.reshape(-1), chi2, S2, _flat(dz), np.ascontiguousarray(opa.ln_B, dtype=np.float64),
+             float(opa.lT_B[0]), 1.0 / float(opa.lT_B[1] - opa.lT_B[0]), int(T.shape[-1] * T.shape[-2]),
+             1.0 / (dx * dx) + 1.0 / (dy * dy), out)
+    return out.reshape(T.shape)
+
+
+def _eos_args(eos):
+    lr, le = eos.lrho, eos.le
+    tabs = (_flat(eos.logP), _flat(eos.gamma1))
+    return tabs, (float(lr[0]), 1.0 / float(lr[1] - lr[0]), float(le[0]), 1.0 / float(le[1] - le[0]),
+                  float(eos.e_off), int(len(lr)), int(len(le)))
+
+
+class CpuHydro:
+    """Work arrays and kernel calls of Hydro3D.step on the CPU (closed or open bottom), MUSCL-Hancock or WENO5-Z."""
+
+    def __init__(self, hydro):
+        from .hydro_weno import RK3
+
+        h = hydro
+        self.h = h
+        self.rk = RK3
+        self.N = h.nz + 2 * NG
+        self.ntot = self.N * h.nx * h.ny
+        self.W = np.empty((6, self.ntot))
+        self.C2 = np.empty(self.ntot)
+        self.g = np.ascontiguousarray(h.g_np, dtype=np.float64)
+        self.dz = np.ascontiguousarray(h.dz_np, dtype=np.float64)
+        self.hz = np.ascontiguousarray(0.5 * (h.dz_np[1:] + h.dz_np[:-1]), dtype=np.float64)
+        (self.tlP, self.tG), self.ea = _eos_args(h.eos)
+        if h.bottom == "open":
+            from .hydro import OPEN_INFLOW_DAMP
+            has_ad = h.ad_lr is not None
+            self.MF = np.empty(h.nx * h.ny)
+            self.ob_args = (np.asarray(h.P_bot, dtype=np.float64), np.ascontiguousarray(h.e_in, dtype=np.float64),
+                            np.ascontiguousarray(h.ad_lr if has_ad else np.zeros(1), dtype=np.float64),
+                            np.ascontiguousarray(h.ad_e if has_ad else np.zeros(1), dtype=np.float64),
+                            int(len(h.ad_lr)) if has_ad else 0, float(OPEN_INFLOW_DAMP))
+        if h.scheme == "weno5":
+            self.FX = np.zeros((5, self.ntot))
+            self.FY = np.zeros((5, self.ntot))
+            self.FZ = np.zeros((5, self.ntot))
+            self.U0 = np.empty((5, h.nz * h.nx * h.ny))
+        else:
+            self.WH = np.empty((6, self.ntot))
+            self.DX = np.empty((6, self.ntot))
+            self.DY = np.empty((6, self.ntot))
+            self.DZ = np.empty((6, self.ntot))
+            self.C = np.empty(self.ntot)
+
+    def _cons(self):
+        h = self.h
+        return tuple(a.reshape(-1) for a in (h.rho, h.mx, h.my, h.mz, h.E))
+
+    def _prims(self):
+        h = self.h
+        rho, mx, my, mz, E = self._cons()
+        k_prim(rho, mx, my, mz, E, self.W, float(h.e_floor))
+        k_ghost(self.W, self.g, self.dz, h.nz, h.nx, h.ny, self.tlP, *self.ea)
+        if h.bottom == "open":                  # open bottom (= hydro.open_bottom_ghosts, gpu_hydro 'hyd_open_bottom')
+            k_open_bottom(self.W, self.MF, *self.ob_args, h.nx, h.ny, self.tlP, *self.ea)
+            k_open_vz(self.W, self.MF, float(np.mean(self.MF)), h.nx, h.ny)
+        k_eos_pc2(self.W, self.C2, self.tlP, self.tG, *self.ea)
+
+    def step(self, dt, Q_rad):
+        h = self.h
+        for a in (h.rho, h.mx, h.my, h.mz, h.E):
+            if not a.flags.c_contiguous:
+                raise ValueError("Hydro3D state arrays must be C-contiguous")
+        Q = _flat(Q_rad)
+        rho, mx, my, mz, E = self._cons()
+        dt = float(dt)
+        if h.scheme == "weno5":
+            k_copy_interior(rho, mx, my, mz, E, self.U0, NG * h.nx * h.ny)
+            ef = float(h.e_floor)
+            for c0, c1 in self.rk:
+                self._prims()
+                k_w5_flux_xy(self.W, self.C2, self.FX, ef, 0, h.nz, h.nx, h.ny)
+                k_w5_flux_xy(self.W, self.C2, self.FY, ef, 1, h.nz, h.nx, h.ny)
+                k_w5_flux_z(self.W, self.C2, self.g, self.dz, self.FZ, ef, h.nz, h.nx, h.ny, h.bottom == "closed")
+                k_w5_update(rho, mx, my, mz, E, self.U0, self.FX, self.FY, self.FZ, self.W, self.g, self.dz, Q,
+                            float(h.dx), float(h.dy), dt, float(c0), float(c1), h.nz, h.nx, h.ny)
+        else:
+            self._prims()
+            k_muscl_predict(self.W, self.C2, self.g, self.dz, self.hz, self.WH, self.DX, self.DY, self.DZ, self.C,
+                            float(h.dx), float(h.dy), dt, self.N, h.nx, h.ny)
+            k_muscl_update(rho, mx, my, mz, E, self.WH, self.DX, self.DY, self.DZ, self.C, self.g, self.dz, Q,
+                           float(h.dx), float(h.dy), dt, h.nz, h.nx, h.ny, h.bottom == "closed")
+
+
+def hydro_primitives(h, reuse=False):
+    """Hydro3D.primitives on the CPU cores: (rho, vx, vy, vz, e, P, T, Gamma_1), each (N, nx, ny). reuse = True:
+    write into arrays kept on h (overwritten by the next reuse call; for the main loop, which is done with them by
+    then) instead of 8 new arrays per step."""
+    shape = h.rho.shape
+    n = h.rho.size
+    buf = getattr(h, "_prim_buf", None) if reuse else None
+    if reuse and (buf is None or buf[0].size != n):
+        buf = [np.empty(n) for _ in range(8)]
+        h._prim_buf = buf
+    out = buf if reuse else [np.empty(n) for _ in range(8)]   # rho, vx, vy, vz, e, P, T, g1
+    eos = h.eos
+    lr, le = eos.lrho, eos.le
+    k_primitives(h.rho.reshape(-1), h.mx.reshape(-1), h.my.reshape(-1), h.mz.reshape(-1), h.E.reshape(-1),
+                 float(h.e_floor), _flat(eos.T), _flat(eos.logP), _flat(eos.gamma1), float(lr[0]),
+                 1.0 / float(lr[1] - lr[0]), float(le[0]), 1.0 / float(le[1] - le[0]), float(eos.e_off),
+                 int(len(lr)), int(len(le)), *out)
+    return tuple(a.reshape(shape) for a in out)
+
+
+class RadiationCPU:
+    """Per-step radiation inputs of run.py on the CPU cores, in arrays kept between steps (chi and S of the last
+    call are overwritten by the next one)."""
+
+    def __init__(self, opa, eos, dz, dx, dy):
+        self.opa, self.eos = opa, eos
+        self.dz = np.ascontiguousarray(dz, dtype=np.float64).reshape(-1)
+        self.cxy = 1.0 / (dx * dx) + 1.0 / (dy * dy)
+        self.ktab = np.ascontiguousarray(opa.ln_kappa, dtype=np.float64)
+        self.Btab = np.ascontiguousarray(opa.ln_B, dtype=np.float64)
+        self.chi = self.S = self.lam = None
+
+    def chi_S(self, rho, T, P):
+        """chi = rho kappa_b (n_bin, *T.shape) and S = B_b(T)."""
+        opa = self.opa
+        nb = self.ktab.shape[0]
+        shape = (nb,) + tuple(T.shape)
+        if self.chi is None or self.chi.shape != shape:
+            self.chi, self.S = np.empty(shape), np.empty(shape)
+        k_chi_S(_flat(rho), _flat(T), _flat(P), self.ktab, float(opa.lT[0]), 1.0 / float(opa.lT[1] - opa.lT[0]),
+                float(opa.lP[0]), 1.0 / float(opa.lP[1] - opa.lP[0]), self.Btab, float(opa.lT_B[0]),
+                1.0 / float(opa.lT_B[1] - opa.lT_B[0]), self.chi.reshape(nb, -1), self.S.reshape(nb, -1))
+        return self.chi, self.S
+
+    def lam_rate(self, chi, S, T, rho, e):
+        """4 pi sum_b k_b dB_b/dT / (rho c_v) (the implicit relaxation rate of run.py; k_b: _radlam_col)."""
+        opa, eos = self.opa, self.eos
+        if self.lam is None or self.lam.shape != T.shape:
+            self.lam = np.empty(T.shape)
+        nb = chi.shape[0]
+        lr, le = eos.lrho, eos.le
+        k_lambda(_flat(T), chi.reshape(nb, -1), S.reshape(nb, -1), self.dz, self.Btab, float(opa.lT_B[0]),
+                 1.0 / float(opa.lT_B[1] - opa.lT_B[0]), int(T.shape[-1] * T.shape[-2]), self.cxy, _flat(rho), _flat(e),
+                 _flat(eos.T), float(lr[0]), 1.0 / float(lr[1] - lr[0]), float(le[0]), 1.0 / float(le[1] - le[0]),
+                 float(eos.e_off), int(len(lr)), int(len(le)), self.lam.reshape(-1))
+        return self.lam
+
+
+def step_diagnostics(rho, vx, vy, vz, T, E_int, dz, T_lo, T_hi):
+    """(sum dm v^2, sum dm, cells at the table edges, all E finite) over the interior (arrays (nz, nx, ny))."""
+    nz = T.shape[0]
+    out = np.empty((nz, 4))
+    k_step_diag(_flat(rho), _flat(vx), _flat(vy), _flat(vz), _flat(T), _flat(E_int),
+                np.ascontiguousarray(dz, dtype=np.float64).reshape(-1), float(T_lo), float(T_hi), nz,
+                int(T.shape[1] * T.shape[2]), out)
+    tot = out.sum(axis=0)
+    return float(tot[0]), float(tot[1]), float(tot[2]), tot[3] == 0.0
+
+
+def effective_heating(Q, lam, T, dt, T_floor, T_ceil):
+    """Q / (1 + dt lam) with the table-edge safety, in place in Q (returned)."""
+    k_q_eff(Q.reshape(-1), _flat(lam), _flat(T), float(dt), float(T_floor), float(T_ceil))
+    return Q
+
+
+def hydro_max_rate(h, prims):
+    """Hydro3D.max_rate on the CPU cores (0-d array)."""
+    rho, vx, vy, vz, e, P, T, g1 = prims
+    if rho.shape[0] != h.nz + 2 * NG:
+        return None
+    rowmax = np.empty(h.nz * h.nx)
+    k_max_rate(_flat(rho), _flat(vx), _flat(vy), _flat(vz), _flat(P), _flat(g1),
+               np.ascontiguousarray(h.dz_np, dtype=np.float64), float(h.dx), float(h.dy), NG, h.nz, h.nx, h.ny,
+               rowmax)
+    return np.asarray(np.max(rowmax))
+
+
+def hydro_temperature_floor(h):
+    """Hydro3D.apply_temperature_floor on the CPU cores; returns the added energy [erg/cm^2] (0-d array) and adds
+    the floor's mass to h.floor_mass_added."""
+    mass = np.empty(h.nz)
+    energy = np.empty(h.nz)
+    dzi = np.ascontiguousarray(h.dz_np[NG:NG + h.nz], dtype=np.float64)
+    k_temperature_floor(h.rho.reshape(-1), h.mx.reshape(-1), h.my.reshape(-1), h.mz.reshape(-1), h.E.reshape(-1),
+                        dzi, np.ascontiguousarray(h.floor_lr, dtype=np.float64),
+                        np.ascontiguousarray(h.floor_e, dtype=np.float64), NG, h.nz, h.nx * h.ny, mass, energy)
+    h.floor_mass_added = h.floor_mass_added + np.sum(mass)
+    return np.asarray(np.sum(energy))
+
+
+def hydro_relax_bottom(h, dt):
+    w = np.ascontiguousarray(np.asarray(h.relax_w).reshape(-1), dtype=np.float64)
+    if h.ad_lr is not None:
+        adl = np.ascontiguousarray(h.ad_lr, dtype=np.float64)
+        ade = np.ascontiguousarray(h.ad_e, dtype=np.float64)
+        er = np.zeros(1)
+    else:
+        adl = ade = np.zeros(2)
+        er = np.ascontiguousarray(np.asarray(h.e_relax).reshape(-1), dtype=np.float64)
+    k_relax_bottom(h.rho.reshape(-1), h.mx.reshape(-1), h.my.reshape(-1), h.mz.reshape(-1), h.E.reshape(-1), w,
+                   float(dt) / h.relax_time, adl, ade, er, h.ad_lr is not None, NG, h.nz, h.nx * h.ny)
+
+
+def hydro_damp_radial(h, dt):
+    k_damp_radial(h.rho.reshape(-1), h.mz.reshape(-1), h.E.reshape(-1), min(float(dt) / h.tau_damp, 1.0), NG, h.nz,
+                  h.nx * h.ny)
+
+
+def _shift_parts(sx, sy, nx, ny):
+    """Integer offsets (wrapped into [0, n), as the kernels expect) and fractions of a per-level shift."""
+    ox, oy = np.floor(sx), np.floor(sy)
+    return (np.ascontiguousarray(ox.astype(np.int64) % nx), np.ascontiguousarray(oy.astype(np.int64) % ny),
+            np.ascontiguousarray(sx - ox, dtype=np.float64), np.ascontiguousarray(sy - oy, dtype=np.float64))
+
+
+class CpuRT:
+    """RadiativeTransfer3D.solve on the CPU for a box in a star: plane-parallel (rt.py) or spherical
+    (rt_spherical.py) rays. Ray families are processed one at a time (work arrays of n_bin x cells each); the
+    heating, J - S and the emergent flux are accumulated family by family, as on the GPU."""
+
+    def __init__(self, rt):
+        self.rt = rt
+        self.sph = rt._sph
+        self.hz = np.ascontiguousarray(np.asarray(rt.hz).reshape(-1), dtype=np.float64)
+        self.z2 = np.ascontiguousarray(np.asarray(rt.z2).reshape(-1), dtype=np.float64) if rt.nz > 2 else np.zeros(1)
+        self.bufs = None
+        nx, ny = rt.nx, rt.ny
+        if self.sph is None:
+            self.fam = []
+            for f in range(rt.n_fam):
+                sx, sy = rt._shifts[f]
+                self.fam.append((_shift_parts(sx, sy, nx, ny), _shift_parts(-sx, -sy, nx, ny), float(rt.mu[f]),
+                                 float(rt.w[f])))
+        else:
+            R = self.sph.rays
+            self.fam = []
+            for f in range(self.sph.n_fam):
+                gu = _shift_parts(R["sxu"][f], R["syu"][f], nx, ny)
+                gd = _shift_parts(R["sxd"][f], R["syd"][f], nx, ny)
+                xu = _shift_parts(-R["sxu"][f], -R["syu"][f], nx, ny)
+                xd = _shift_parts(-R["sxd"][f], -R["syd"][f], nx, ny)
+                self.fam.append(dict(gu=gu, gd=gd, xu=xu, xd=xd, s=np.ascontiguousarray(R["s"][f], dtype=np.float64),
+                                     k0=int(R["k0"][f]), core=bool(R["core"][f]), mu_top=float(R["mu_top"][f]),
+                                     w=np.ascontiguousarray(R["w"][f], dtype=np.float64),
+                                     wmt=float(4.0 * math.pi * R["w"][f][-1] * R["mu_top"][f])))
+
+    def _work(self, shape, n):
+        if self.bufs is None or self.bufs[0] != (shape, n):
+            self.bufs = ((shape, n), [np.empty(shape) for _ in range(n)])
+        return self.bufs[1]
+
+    def solve(self, chi, S, tau_top_vert, want_jms=True):
+        rt = self.rt
+        chi = np.ascontiguousarray(chi, dtype=np.float64)
+        S = np.ascontiguousarray(S, dtype=np.float64)
+        ttop = np.ascontiguousarray(tau_top_vert, dtype=np.float64)
+        nb, nz, nx, ny = chi.shape
+        tau_blend = float(self.sph.tau_blend if self.sph is not None else rt.tau_blend)
+        if self.sph is None:
+            qs, qd, wJ = self._work(chi.shape, 3)
+        else:
+            QU, QD, DU, DD, wJ = self._work(chi.shape, 5)
+        k_rt_tau_wj(chi, ttop, self.hz, tau_blend, wJ)
+        Q = np.zeros((nz, nx, ny))
+        flux = np.zeros((nx, ny))
+        jms = np.zeros_like(chi) if want_jms else np.zeros((1, 1, 1, 1))
+        kt = nz - 1
+        if self.sph is None:
+            fluxb = np.empty((nb, nx, ny))
+            for (g, u, mu, w) in self.fam:
+                k_rt_sweep(chi, S, ttop, g[0], g[1], g[2], g[3], mu, self.hz, self.z2, qs, qd, fluxb)
+                k_rt_heat(chi, wJ, qs, qd, u[0], u[1], u[2], u[3], w, w * mu, Q, jms, bool(want_jms))
+                k_rt_flux(fluxb, int(u[0][kt]), int(u[1][kt]), float(u[2][kt]), float(u[3][kt]), w, flux)
+        else:
+            FO = np.empty((nb, nx, ny))
+            FI = np.empty((nb, nx, ny))
+            for F in self.fam:
+                gu, gd, xu, xd = F["gu"], F["gd"], F["xu"], F["xd"]
+                k_rts_sweep(chi, S, ttop, gu[0], gu[1], gu[2], gu[3], gd[0], gd[1], gd[2], gd[3], F["s"], F["k0"],
+                            F["core"], F["mu_top"], QU, QD, DU, DD, FO, FI)
+                k_rts_heat(chi, wJ, QU, QD, DU, DD, xu[0], xu[1], xu[2], xu[3], xd[0], xd[1], xd[2], xd[3], F["w"],
+                           Q, jms, bool(want_jms))
+                k_rts_flux(FO, FI, int(xu[0][kt]), int(xu[1][kt]), float(xu[2][kt]), float(xu[3][kt]),
+                           int(xd[0][kt]), int(xd[1][kt]), float(xd[2][kt]), float(xd[3][kt]), F["wmt"], flux)
+        return Q, flux, (jms if want_jms else None)

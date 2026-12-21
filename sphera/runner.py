@@ -26,7 +26,7 @@ from sphera.atlas9_io import parse_and_validate_atlas9, write_atlas9_model
 from sphera.convection_hse import ALPHA_MLT, geometry_label, resolve_geometry
 from sphera.eos_chemistry import EOSSolver
 from sphera.exomol_opacity import load_molecular_opacities
-from sphera.gpu_kernels import get_gpu_info, gpu_available, stage_molecular_table_on_gpu
+from sphera.gpu_kernels import get_gpu_info, gpu_available, gpu_memory_gb, gpu_pool_gb, stage_molecular_table_on_gpu
 from sphera.marcs_io import parse_and_validate_marcs, write_marcs_model
 from sphera.radiative_transfer import build_wavelength_grid
 from sphera.solver import AtmosphereModel, solve_model_atmosphere
@@ -91,6 +91,13 @@ def _park_reused_tables() -> None:
 SPHERA_HOME = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
+# GPU memory (GB = 1e9 bytes) available to SPHERA below which the run log warns at start-up. The solar model
+# (5777/4.44) at R=20,000 with 18 molecules used 8.8 GB of the memory free at start-up (8.1 GB in CuPy's pool, the
+# rest compiled kernels and library workspaces). "Available" = free on the device + already held by SPHERA's pool
+# (reused tables and cached blocks from the previous model of a grid, which this model uses again).
+GPU_FREE_WARN_GB = 9.0
+
+
 def describe_environment(use_gpu: bool = True) -> List[str]:
     """Lines describing the compute environment: Python, NumPy/SciPy, Numba (threads) and GPU/CPU mode.
 
@@ -134,6 +141,19 @@ def describe_environment(use_gpu: bool = True) -> List[str]:
         lines.append("[Setup] Compute: CPU (use_gpu=False)")
     elif gpu_available():
         lines.append(f"[Setup] Compute: GPU {get_gpu_info()} via CuPy")
+        mem = gpu_memory_gb()
+        if mem is not None:
+            free_gb, total_gb = mem
+            held_gb = gpu_pool_gb()
+            avail_gb = free_gb + held_gb
+            held_txt = f" (+{held_gb:.1f} GB already held by SPHERA from the previous model)" if held_gb >= 0.05 else ""
+            lines.append(f"[Setup] GPU memory: {free_gb:.1f} GB free of {total_gb:.1f} GB{held_txt}")
+            if avail_gb < GPU_FREE_WARN_GB:
+                lines.append(
+                    f"[Setup] WARNING: only {avail_gb:.1f} GB of GPU memory is available; a SPHERA model needs up to about "
+                    f"{GPU_FREE_WARN_GB:.0f} GB. Another program is probably using the GPU (check nvidia-smi). If the "
+                    f"model does not fit, the run can be many times slower or fail: close that program or set use_gpu=False."
+                )
     else:
         lines.append(f"[Setup] Compute: CPU (GPU not available: {get_gpu_info()})")
     if not has_numba:
@@ -414,6 +434,10 @@ def calculate_model_atmosphere(
         )
         if atomic_table.lazy_stats["computed"] or atomic_table.lazy_stats["loaded"]:
             print(atomic_table.lazy_summary())
+        if stage_on_gpu:
+            mem = gpu_memory_gb()
+            free_txt = f"; {mem[0]:.1f} GB of {mem[1]:.1f} GB free on the device now" if mem is not None else ""
+            print(f"[GPU] Memory held by SPHERA: {gpu_pool_gb():.1f} GB (about the peak of this model){free_txt}")
 
         if resolved_atm is not None:
             os.makedirs(os.path.dirname(os.path.abspath(resolved_atm)), exist_ok=True)

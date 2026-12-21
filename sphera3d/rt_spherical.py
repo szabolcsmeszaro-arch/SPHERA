@@ -20,7 +20,7 @@ Two kinds of rays (impact-parameter rays, as in 1D spherical codes):
   field in extended atmospheres.
 
 Each line family (p, phi) is integrated with the same q = I - S scheme as the plane-parallel solver
-(rt.py), with optical-depth steps dtau = (chi_k + chi_k-1)/2 * (s_k - s_k-1) along the exact straight path.
+(rt.py), with optical-depth steps dtau = (s_k - s_k-1) (chi_k - chi_k-1) / ln(chi_k / chi_k-1) (opacity exponential in space) along the exact straight path.
 
 Angle quadrature at level k (J = Sum w I): core rays by the exact change of variables mu_s -> mu_k,
 W = w_GL (R1/r_k)^2 mu_s/mu_k (covers mu in [mu_min(k), 1], mu_min = sqrt(1 - r_b^2/r_k^2)); tangent rays by the
@@ -92,6 +92,22 @@ def spherical_rays(z: np.ndarray, R1: float, dx: float, dy: float, n_mu: int, n_
         mu_min = math.sqrt(max(dr2_b[k], 0.0)) / r[k]               # sqrt(1 - r_b^2 / r_k^2)
         for i in range(n_core):
             W[i, k] = w_gl[i] * (r_s / r[k]) ** 2 * mu_c[i] / max(nodes[i]["mu"][k], 1e-300)
+        # the change of variables has an inverse-square-root singularity at mu_k -> 0 (below r_s the lowest core
+        # rays are nearly horizontal): with 2 angles at r_b / R1 = 0.93 its weights gave K/J = 0.38 instead of 1/3
+        # (+15% deep diffusive flux). Smallest change of the weights that integrates mu^0 and mu^2 exactly over
+        # [mu_min, 1] (unchanged at r_s, where Gauss-Legendre already does; kept as is if it would go negative)
+        if n_core >= 2:
+            mk = np.array([nodes[i]["mu"][k] for i in range(n_core)])
+            A = np.vstack([np.ones(n_core), mk * mk])
+            M = np.array([1.0 - mu_min, (1.0 - mu_min ** 3) / 3.0])
+            wg = W[:n_core, k].copy()
+            try:
+                lam = np.linalg.solve(A @ A.T, M - A @ wg)
+                wn = wg + A.T @ lam
+                if np.all(wn > 0.0):
+                    W[:n_core, k] = wn
+            except np.linalg.LinAlgError:
+                pass
         tan_here = [j for j in range(n_core, len(nodes)) if nodes[j]["k0"] <= k]
         if tan_here and mu_min > 0.0:
             m = np.array([nodes[j]["mu"][k] for j in tan_here])
@@ -143,7 +159,8 @@ def _shift_sample(a, sx: float, sy: float):
 
 
 def _interval(c0, c1, ds):
-    dtau = 0.5 * (c1 + c0) * ds
+    from .rt import _log_mean
+    dtau = _log_mean(np, c0, c1) * ds                    # chi exponential in space (rt.py)
     e = np.exp(-dtau)
     phi = np.where(dtau > 1.0e-6, -np.expm1(-dtau) / np.maximum(dtau, 1.0e-300), 1.0 - 0.5 * dtau)
     return dtau, e, phi
@@ -265,11 +282,12 @@ class SphericalRT:
             self._dev = d
         return self._dev
 
-    def solve(self, chi, S, ttop):
+    def solve(self, chi, S, ttop, want_jms=True):
+        """Q, emergent flux and J - S per bin (on the GPU None with want_jms = False: saves n_bin x cells)."""
         if not self.gpu:
             return self._solve_numpy(np.asarray(chi), np.asarray(S), np.asarray(ttop))
         import cupy as cp
-        from .gpu_rt import _launch, _module
+        from .gpu_rt import WorkBuffers, _launch, _module
 
         d = self._device_arrays()
         mod = _module()
@@ -281,46 +299,57 @@ class SphericalRT:
         # The intensity arrays hold one value per ray family x bin x cell: for 80 families x 8 bins x 96^3 that is
         # 4.5 GB each (18 GB for the four), more than the GPU has (on Windows the driver then silently spills to
         # system RAM and the GPU waits on PCIe most of the time). The heating, J - S and the flux are sums over
-        # families, so the families are processed in chunks that fit (~25% of the free memory) and the chunk
-        # results added up.
-        per_fam = (4 * nb * nz + 2 * nb) * nx * ny * 8
-        free, _ = cp.cuda.runtime.memGetInfo()
-        pool = cp.get_default_memory_pool()
-        budget = 0.25 * (free + pool.free_bytes())
-        nfc = int(max(1, min(nf, budget // per_fam)))
-        nfc = int(math.ceil(nf / math.ceil(nf / nfc)))           # balanced chunks
+        # families and bins, so they are processed in chunks that fit (gpu_rt.rt_chunks) and accumulated by the
+        # kernels (rts_heat and rts_flux add to Q, J - S and the flux).
+        pl = nx * ny
+        def make(nfc, nbc):
+            return dict(QU=cp.empty((nfc, nbc, nz, nx, ny)), QD=cp.empty((nfc, nbc, nz, nx, ny)),
+                        DU=cp.empty((nfc, nbc, nz, nx, ny)), DD=cp.empty((nfc, nbc, nz, nx, ny)),
+                        FO=cp.empty((nfc, nbc, nx, ny)), FI=cp.empty((nfc, nbc, nx, ny)),
+                        tau_v=cp.empty((nbc, nz, nx, ny)))     # vertical tau of the bins of one chunk
+
+        if getattr(self, "_work", None) is None:
+            self._work = WorkBuffers()        # kept from the second call on (gpu_rt.WorkBuffers)
+        (nfc, nbc), wb = self._work.get(nb, nf, nb, (4 * nz + 2) * pl * 8, nz * pl * 8, make)
+        self._chunks = (nfc, nbc, nb)
         self.chunk_families = nfc
-        big = (nfc, nb, nz, nx, ny)
-        QU, QD, DU, DD = (cp.empty(big) for _ in range(4))
-        FO = cp.empty((nfc, nb, nx, ny)); FI = cp.empty((nfc, nb, nx, ny))
-        tau_v = cp.empty((nb, nz, nx, ny))
-        Q = cp.zeros((nz, nx, ny)); jms = cp.zeros((nb, nz, nx, ny)); flux = cp.zeros((nx, ny))
-        Qc = cp.empty((nz, nx, ny)); jmc = cp.empty((nb, nz, nx, ny)); flc = cp.empty((nx, ny))
+        QU, QD, DU, DD, FO, FI, tau_v = (wb[k] for k in ("QU", "QD", "DU", "DD", "FO", "FI", "tau_v"))
+        Q = cp.zeros((nz, nx, ny)); flux = cp.zeros((nx, ny))
+        jms = cp.zeros((nb, nz, nx, ny)) if want_jms else cp.zeros(1)
         i32 = np.int32
-        _launch(mod.get_function("rt_tau"), nb * nx * ny, (chi, ttop, d["hz"], tau_v, i32(nb), i32(nz), i32(nx), i32(ny)))
 
         def sl(name, f0, f1):
             return cp.ascontiguousarray(d[name][f0:f1])
 
+        def part(a, n, m, *shape):        # the first n x m pairs of a chunk buffer, contiguous
+            return a.reshape(-1)[:n * m * int(np.prod(shape))].reshape(n, m, *shape)
+
+        fam = []
         for f0 in range(0, nf, nfc):
             f1 = min(nf, f0 + nfc)
-            n = f1 - f0
-            g = {k: sl(k, f0, f1) for k in ("gu_ox", "gu_oy", "gu_fx", "gu_fy", "gd_ox", "gd_oy", "gd_fx", "gd_fy",
-                                            "xu_ox", "xu_oy", "xu_fx", "xu_fy", "xd_ox", "xd_oy", "xd_fx", "xd_fy",
-                                            "s", "k0", "core", "mu_top", "w", "wmt")}
-            _launch(mod.get_function("rts_sweep"), n * nb * nx * ny,
-                    (chi, S, ttop, g["gu_ox"], g["gu_oy"], g["gu_fx"], g["gu_fy"], g["gd_ox"], g["gd_oy"], g["gd_fx"],
-                     g["gd_fy"], g["s"], g["k0"], g["core"], g["mu_top"], QU, QD, DU, DD, FO, FI,
-                     i32(n), i32(nb), i32(nz), i32(nx), i32(ny)))
-            _launch(mod.get_function("rts_heat"), nz * nx * ny,
-                    (chi, tau_v, QU, QD, DU, DD, g["xu_ox"], g["xu_oy"], g["xu_fx"], g["xu_fy"], g["xd_ox"], g["xd_oy"],
-                     g["xd_fx"], g["xd_fy"], g["w"], Qc, jmc, np.float64(self.tau_blend),
-                     i32(n), i32(nb), i32(nz), i32(nx), i32(ny)))
-            fo = cp.ascontiguousarray(cp.sum(FO[:n], axis=1)); fi = cp.ascontiguousarray(cp.sum(FI[:n], axis=1))
-            _launch(mod.get_function("rts_flux"), nx * ny,
-                    (fo, fi, g["xu_ox"], g["xu_oy"], g["xu_fx"], g["xu_fy"], g["xd_ox"], g["xd_oy"], g["xd_fx"],
-                     g["xd_fy"], g["wmt"], flc, i32(n), i32(nz), i32(nx), i32(ny)))
-            Q += Qc
-            jms += jmc
-            flux += flc
-        return Q, flux, jms
+            fam.append((f1 - f0, {k: sl(k, f0, f1) for k in (
+                "gu_ox", "gu_oy", "gu_fx", "gu_fy", "gd_ox", "gd_oy", "gd_fx", "gd_fy", "xu_ox", "xu_oy", "xu_fx",
+                "xu_fy", "xd_ox", "xd_oy", "xd_fx", "xd_fy", "s", "k0", "core", "mu_top", "w", "wmt")}))
+        for b0 in range(0, nb, nbc):
+            b1 = min(nb, b0 + nbc)
+            m = b1 - b0
+            tv = tau_v[:m]
+            _launch(mod.get_function("rt_tau"), m * pl,
+                    (chi[b0:b1], ttop[b0:b1], d["hz"], tv, i32(m), i32(nz), i32(nx), i32(ny)))
+            jm = jms[b0:b1] if want_jms else jms
+            for n, g in fam:
+                qu, qd, du, dd = (part(a, n, m, nz, nx, ny) for a in (QU, QD, DU, DD))
+                fo_b, fi_b = part(FO, n, m, nx, ny), part(FI, n, m, nx, ny)
+                _launch(mod.get_function("rts_sweep"), n * m * pl,
+                        (chi[b0:b1], S[b0:b1], ttop[b0:b1], g["gu_ox"], g["gu_oy"], g["gu_fx"], g["gu_fy"], g["gd_ox"],
+                         g["gd_oy"], g["gd_fx"], g["gd_fy"], g["s"], g["k0"], g["core"], g["mu_top"],
+                         qu, qd, du, dd, fo_b, fi_b, i32(n), i32(m), i32(nz), i32(nx), i32(ny)))
+                _launch(mod.get_function("rts_heat"), nz * pl,
+                        (chi[b0:b1], tv, qu, qd, du, dd, g["xu_ox"], g["xu_oy"], g["xu_fx"], g["xu_fy"],
+                         g["xd_ox"], g["xd_oy"], g["xd_fx"], g["xd_fy"], g["w"], Q, jm,
+                         np.float64(self.tau_blend), i32(n), i32(m), i32(nz), i32(nx), i32(ny), i32(want_jms)))
+                fo = cp.ascontiguousarray(cp.sum(fo_b, axis=1)); fi = cp.ascontiguousarray(cp.sum(fi_b, axis=1))
+                _launch(mod.get_function("rts_flux"), pl,
+                        (fo, fi, g["xu_ox"], g["xu_oy"], g["xu_fx"], g["xu_fy"], g["xd_ox"], g["xd_oy"], g["xd_fx"],
+                         g["xd_fy"], g["wmt"], flux, i32(n), i32(nz), i32(nx), i32(ny)))
+        return Q, flux, (jms if want_jms else None)

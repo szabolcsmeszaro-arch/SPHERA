@@ -58,8 +58,9 @@ class EOSTable:
         return ((1.0 - fx) * ((1.0 - fy) * t[i, j] + fy * t[i, j + 1]) + fx * ((1.0 - fy) * t[i + 1, j] + fy * t[i + 1, j + 1]))
 
     def e_at_temperature(self, T_target: float) -> np.ndarray:
-        """Specific internal energy e(rho) [erg/g] at temperature T_target for every log rho of the table (the
-        row's lowest tabulated e where T_target is below the row's range)."""
+        """Specific internal energy e(rho) [erg/g] at temperature T_target for every log rho of the table, from the
+        table's own T(rho, e) (which continues beyond each density's computed range, so T_target below a row's
+        computed range is still found there; the row's lowest e only below the whole table)."""
         T_tab = np.asarray(self.T.get() if hasattr(self.T, "get") else self.T, dtype=np.float64)
         e_axis = 10.0 ** self.le - self.e_off
         out = np.empty(len(self.lrho))
@@ -93,6 +94,9 @@ class EOSTable:
         if is_cupy(xp):
             rho, e = xp.broadcast_arrays(xp.asarray(rho, dtype=xp.float64), xp.asarray(e, dtype=xp.float64))
             return eos_lookup(self, rho, e)
+        from . import cpu_numba
+        if cpu_numba.available() and max(np.size(rho), np.size(e)) >= cpu_numba.MIN_CELLS:
+            return cpu_numba.eos_lookup(self, rho, e)        # multi-core
         x = (xp.log10(xp.maximum(rho, 1.0e-300)) - self.lrho[0]) / (self.lrho[1] - self.lrho[0])
         y = (xp.log10(xp.maximum(e + self.e_off, 1.0)) - self.le[0]) / (self.le[1] - self.le[0])
         nx, ny = len(self.lrho), len(self.le)
@@ -125,13 +129,13 @@ def build_eos_table(
     cache_dir: Optional[str] = None,
     logT_range=(3.30, 5.00), dlogT=0.01,
     logP_range=(-4.0, 10.5), dlogP=0.04,
-    logrho_range=(-13.0, -1.0), n_rho=601, n_e=601,
+    logrho_range=(-13.0, -1.0), n_rho=601, n_e=1201,
 ) -> EOSTable:
     """Build (or load from ``cache_dir``) the (rho, e) EOS table for the abundance table ``abund``."""
     from sphera.eos_chemistry import EOSSolver
 
     key_src = (np.asarray(abund.ratio_to_h, dtype=np.float64).tobytes()
-               + repr((logT_range, dlogT, logP_range, dlogP, logrho_range, n_rho, n_e, "eos3d_v2")).encode())
+               + repr((logT_range, dlogT, logP_range, dlogP, logrho_range, n_rho, n_e, "eos3d_v6")).encode())
     key = hashlib.sha1(key_src).hexdigest()[:16]
     path = os.path.join(cache_dir, f"eos3d_{key}.npz") if cache_dir else None
     if path and os.path.exists(path):
@@ -144,7 +148,10 @@ def build_eos_table(
     TT, PP = np.meshgrid(10.0 ** lT, 10.0 ** lP, indexing="ij")
     sts = eos.solve_batch(TT.ravel(), PP.ravel(), with_thermo=True, raise_on_fail=False)
     shape = TT.shape
-    ok = np.array([s.converged and not s.thermo_clamped for s in sts]).reshape(shape)
+    # converged points are kept even where the EOS clamped a derivative (thermo_clamped: e.g. Gamma_1 < 1.05 in
+    # low-pressure ionisation / dissociation zones): rho and e come from the converged solution; Gamma_1 is then the
+    # clamped value, used only for the hydro's signal speeds (the pressure comes from the table's P(rho, e))
+    ok = np.array([s.converged for s in sts]).reshape(shape)
     rho = np.array([s.rho for s in sts]).reshape(shape)
     u = np.array([s.u_spec for s in sts]).reshape(shape)
     g1 = np.array([s.gamma_1 for s in sts]).reshape(shape)
@@ -183,6 +190,7 @@ def build_eos_table(
     lP_tab = np.empty((n_rho, n_e))
     g1_tab = np.empty((n_rho, n_e))
     s_tab = np.full((n_rho, n_e), np.nan)
+    lT_lo, lT_hi = float(lT[0]) - 0.3, float(lT[-1]) + 0.3        # bounds of the continuation beyond the columns
     for ir in range(n_rho):
         m = np.isfinite(le_all[:, ir])
         if m.sum() < 4:  # density outside the computed range: copy the nearest valid column later
@@ -193,9 +201,29 @@ def build_eos_table(
         lP_c = lP_tr[m, ir]
         g_c = g1_tr[m, ir]
         le_c = np.maximum.accumulate(le_c)  # guard tiny non-monotonic noise
-        T_tab[ir] = 10.0 ** np.interp(le_t, le_c, lT_c)      # clamps outside the column's e range
-        lP_tab[ir] = np.interp(le_t, le_c, lP_c)
-        g1_tab[ir] = np.interp(le_t, le_c, g_c)
+        lT_row = np.interp(le_t, le_c, lT_c)
+        lP_row = np.interp(le_t, le_c, lP_c)
+        # beyond the column's computed e range: continue log T and log P linearly in log(e + e_off) with the slopes
+        # of the column's end (not flat: a flat T made c_v = de / dT infinite there, switching the implicit
+        # radiative coupling off and putting the temperature floor at the wrong e)
+        for side in (0, 1):
+            k = np.arange(min(4, len(le_c))) if side == 0 else np.arange(len(le_c) - min(4, len(le_c)), len(le_c))
+            k0, k1 = k[0], k[-1]
+            dle = le_c[k1] - le_c[k0]
+            dlT = lT_c[k1] - lT_c[k0]
+            if dle <= 0.0 or dlT <= 0.0:
+                continue
+            bT = max(dlT / dle, 1.0e-3)
+            out = le_t < le_c[0] if side == 0 else le_t > le_c[-1]
+            ke = 0 if side == 0 else len(le_c) - 1
+            lT_row[out] = np.clip(lT_c[ke] + bT * (le_t[out] - le_c[ke]), lT_lo, lT_hi)
+            # P from the (bounded) T continuation at fixed rho with a bounded d log P / d log T (ideal gas: 1; the
+            # slope in log(e + e_off) alone is unbounded where e_off >> e, e.g. 1e-31 dyn/cm^2 at 1000 K)
+            bPT = float(np.clip((lP_c[k1] - lP_c[k0]) / dlT, 0.5, 5.0))
+            lP_row[out] = lP_c[ke] + bPT * (lT_row[out] - lT_c[ke])
+        T_tab[ir] = 10.0 ** np.clip(lT_row, lT_lo, lT_hi)
+        lP_tab[ir] = lP_row
+        g1_tab[ir] = np.interp(le_t, le_c, g_c)                # Gamma_1: the column's end values beyond it
         s_c = s_tr[m, ir]
         ms = np.isfinite(s_c)
         if ms.sum() >= 2:                                  # entropy: no clamping outside the known e range
@@ -248,8 +276,14 @@ def _entropy_on_TP(lT, lP, rho, u, ok, abund, T_anchor=4000.0, P_anchor=1.0):
                 continue
             Tm = T[last[0]], T[cur[0]]
             dsdu = 0.5 * (1.0 / Tm[0] + 1.0 / Tm[1])
-            Pm = 0.5 * (P[last[1]] + P[cur[1]])
-            s[cur] = s[last] + dsdu * ((u[cur] - u[last]) + Pm * (V[cur] - V[last]))
+            if fixed_T:     # along the isotherm: int P dV = d(P V) - int P V d ln P (P V varies little, trapezoid
+                            # in ln P; the plain trapezoid <P> dV erred by ~7e-4 of each step, one-sided). The
+                            # d(P V) term matters where the mean molecular weight changes (H2 formation at 4000 K)
+                PV0, PV1 = P[last[1]] * V[last], P[cur[1]] * V[cur]
+                PdV = (PV1 - PV0) - 0.5 * (PV0 + PV1) * np.log(P[cur[1]] / P[last[1]])
+            else:           # along an isobar P dV is exact
+                PdV = P[cur[1]] * (V[cur] - V[last])
+            s[cur] = s[last] + dsdu * ((u[cur] - u[last]) + PdV)
             last = cur
 
     nP = len(lP)

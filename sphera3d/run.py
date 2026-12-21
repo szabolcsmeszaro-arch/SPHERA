@@ -7,12 +7,12 @@ import os
 import re
 import sys
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import Optional
 
 import numpy as np
 
-from .backend import get_backend, sim_time_str, to_numpy, total_time_line
+from .backend import get_backend, release_memory, sim_time_str, to_numpy, total_time_line
 from .config import MM, RT_GEOMETRY_AUTO_LOGG, RunConfig, make_z_grid
 from .eos_table import build_eos_table
 from .hydro import NG, RHO_FLOOR_REL, Hydro3D
@@ -20,7 +20,7 @@ from .initial import _adiabatic_extension, build_initial_stratification, top_ext
 from .opacity_bins import build_binned_opacities, build_reference_model
 from .scaling import choose_model_type, resolve_setup, table_ranges
 from .rt import RadiativeTransfer3D
-from .viz import FrameWriter, make_video
+from .viz import FrameWriter, input_summary, make_video
 
 SIGMA_SB = 5.670374419e-5
 
@@ -40,11 +40,13 @@ class _Tee:
 
 
 def _clear_previous_outputs(png_dir: str, snap_dir: str) -> tuple:
-    """Delete the frames (png/frame_*.png) and snapshots (snapshots/snap_*.npz) of an earlier run of the same name.
+    """Delete the frames (png/frame_*.png), relaxation pages (png_relax/relax*_*.png) and snapshots
+    (snapshots/snap_*.npz) of an earlier run of the same name.
 
     Only files with these name patterns are removed; anything else in the folders is left alone."""
     n_png = n_snap = 0
-    for f in glob.glob(os.path.join(png_dir, "frame_*.png")):
+    relax_dir = os.path.join(os.path.dirname(png_dir), "png_relax")
+    for f in glob.glob(os.path.join(png_dir, "frame_*.png")) + glob.glob(os.path.join(relax_dir, "relax*_*.png")):
         os.remove(f)
         n_png += 1
     for f in glob.glob(os.path.join(snap_dir, "snap_*.npz")):
@@ -89,7 +91,8 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
     out = cfg.out_dir
     png_dir = os.path.join(out, "png")
     snap_dir = os.path.join(out, "snapshots")
-    for d in (out, png_dir, snap_dir, cfg.cache_dir):
+    relax_dir = os.path.join(out, "png_relax")           # relaxation pages (relax.py)
+    for d in (out, png_dir, snap_dir, relax_dir, cfg.cache_dir):
         os.makedirs(d, exist_ok=True)
     if restart_from:
         restart_from = os.path.abspath(restart_from)
@@ -107,6 +110,9 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
         if any(cleared):
             print(f"[3D] Fresh run under an existing name: deleted {cleared[0]} old PNG frame(s) and "
                   f"{cleared[1]} old snapshot(s) in {out}")
+        # free what an earlier run in this Python process (e.g. a Spyder console) still holds: the traceback of a
+        # stopped run with its GPU arrays, CuPy's cached GPU / pinned memory, unreachable objects
+        print(release_memory())
         xp, on_gpu, backend_desc = get_backend(cfg.use_gpu)
         print(f"[3D] {cfg.run_name}: Teff={cfg.teff:.0f} K, log g={cfg.logg:.2f}, [M/H]={cfg.m_h:+.2f}; grid {cfg.nx}x{cfg.ny}x{cfg.nz}; {backend_desc}")
         abund = build_abundances(m_h=cfg.m_h, alpha_m=cfg.alpha_m, c_m=cfg.c_m, o_m=cfg.o_m,
@@ -123,7 +129,7 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
                       "box-in-a-star model -> star-in-a-box (global) model (model_type = 'auto')")
             from .run_global import run_global
             return run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp, on_gpu, backend_desc, out,
-                              png_dir, snap_dir, restart_from, t_wall0, _next_frame_index(png_dir))
+                              png_dir, snap_dir, restart_from, t_wall0, _next_frame_index(png_dir), relax_dir)
         sint = scale["internal"]
         print(f"[3D] Surface scale height H_p = {scale['Hp_cm'] / 1e5:.4g} km ({scale['f_L']:.4g} x the Sun), "
               f"dynamical time H_p/sqrt(P/rho) = {scale['t_u_s']:.4g} s ({scale['f_t']:.4g} x the Sun), "
@@ -158,22 +164,34 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
         y = (np.arange(cfg.ny) + 0.5) * dy
         k_surf = int(np.argmin(np.abs(z)))
 
+        # below the 1D model (log tau_Ross = 2): its mixing-length continuation down to the box bottom, whose entropy
+        # there is the default inflow entropy (an adiabat started at log tau 2 misses the superadiabatic layers below)
+        from sphera.convection_hse import resolve_alpha_mlt
+        alpha_1d, alpha_src = resolve_alpha_mlt(cfg.alpha_mlt, cfg.teff, cfg.logg, cfg.m_h)
+        print(f"[3D] 1D reference model: mixing length alpha = {alpha_1d:.3f} ({alpha_src})")
+        alpha_b = alpha_1d if cfg.bottom_mlt_alpha is None else float(cfg.bottom_mlt_alpha)
         init = build_initial_stratification(ref, eos_solver, eos_tab, z, dz, g_of_z, s_bottom=cfg.s_bottom,
-                                            ext_step=sint["ext_step"])
+                                            ext_step=sint["ext_step"], mlt_opa=opa, alpha_mlt=alpha_b)
+        T_lo, T_hi = 10.0 ** float(opa.lT[0]), 10.0 ** float(opa.lT[-1])
+        if not (T_lo <= float(np.max(init["T_target"])) <= T_hi):
+            print(f"[3D] WARNING: the mixing-length continuation reaches T = {np.max(init['T_target']):.0f} K, outside "
+                  f"the opacity table ({T_lo:.0f}-{T_hi:.0f} K); its opacities are clamped at the table edge")
         s_used = float(cfg.s_bottom) if cfg.s_bottom is not None else init["s_1d"]
+        s_note = (f"mixing-length continuation of the 1D model below log tau_Ross = 2 (alpha = {alpha_b:.3g}, "
+                  f"nabla - nabla_ad up to {init['mlt_sup_max']:.3f}): s = {init['s_1d']:.5e} erg/g/K; an adiabat "
+                  f"started at the 1D model's bottom would give {init['s_1d_adiabatic']:.5e}")
         if cfg.s_bottom is None:
-            print(f"[3D] Bottom entropy: 1D model's deep adiabat, s = {init['s_1d']:.5e} erg/g/K "
-                  "(set s_bottom to choose another value; Teff then becomes a 3D prediction)")
+            print(f"[3D] Bottom entropy: {s_note} (set s_bottom to choose another value)")
         else:
-            print(f"[3D] Bottom entropy set: s_bottom = {s_used:.5e} erg/g/K (1D model's deep adiabat: "
-                  f"{init['s_1d']:.5e}, difference {s_used - init['s_1d']:+.3e} = {100 * (s_used / init['s_1d'] - 1):+.2f}%)")
+            print(f"[3D] Bottom entropy set: s_bottom = {s_used:.5e} erg/g/K, {100 * (s_used / init['s_1d'] - 1):+.2f}% "
+                  f"vs the 1D model's {s_note}")
         eos_dev = eos_tab.to_device(xp)
         opa_dev = opa.to_device(xp)
         hydro = Hydro3D(xp, eos_dev, cfg.nx, cfg.ny, cfg.nz, dx, dy, dz, z, R1, mass_g, init["e_in"],
                         init["P"][:NG], cfg.cfl, cfg.radial_damping_time, bottom=cfg.bottom_boundary,
-                        e_relax=None if cfg.s_bottom is not None else init["e"][NG:],
+                        e_relax=None if "adiabat_lrho" in init else init["e"][NG:],
                         relax_depth=cfg.bottom_relax_depth, relax_time=cfg.bottom_relax_time,
-                        adiabat=(init["adiabat_lrho"], init["adiabat_e"]) if cfg.s_bottom is not None else None,
+                        adiabat=(init["adiabat_lrho"], init["adiabat_e"]) if "adiabat_lrho" in init else None,
                         scheme=cfg.hydro_scheme)
         print("[3D] Hydrodynamics: " + ("WENO5-Z reconstruction + HLLC-LM fluxes + SSP-RK3 (hydro_scheme = 'weno5')"
                                         if cfg.hydro_scheme == "weno5" else
@@ -193,6 +211,19 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
         else:
             print(f"[3D] Plane-parallel radiative transfer{geo_note}: {cfg.n_mu} inclinations x {cfg.n_phi} azimuths")
         dz_d = xp.asarray(dz)[:, None, None]
+        use_numba = (not on_gpu) and hydro.use_cpu_kernels and rt.use_cpu_kernels
+        if not on_gpu:
+            from .cpu_numba import cpu_threads_line
+            print(cpu_threads_line(hydro.use_cpu_kernels, rt.use_cpu_kernels))
+        rad_cpu = None
+        if use_numba:                                    # chi, S, lambda in arrays kept between steps
+            from .cpu_numba import RadiationCPU, step_diagnostics
+            rad_cpu = RadiationCPU(opa_dev, eos_dev, dz, dx, dy)
+        from .rad_update import RadiativeUpdate
+        rad_upd = RadiativeUpdate(xp, hydro, use_numba, cfg.rad_energy_conserving)
+        if not cfg.rad_energy_conserving:
+            print("[3D] Radiative heating: Q / (1 + dt lambda) (rad_energy_conserving = False: the flow heating is "
+                  "not in the implicit step; a steady state then radiates more than the flow supplies where dt lambda > 1)")
 
         hist = {"t": [], "teff": [], "vrms": [], "vz_rms_surf": [], "mass": []}
         t, step = 0.0, 0
@@ -202,6 +233,15 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
                 hydro.set_state(*(xp.asarray(sn[k]) for k in ("rho", "vx", "vy", "vz", "e")))
                 t, step = float(sn["t"]), int(sn["step"])
                 hist = json.loads(str(sn["hist"]))
+                if hydro.bottom == "open":      # the held bottom pressures (rescaled at every re-centring)
+                    if "P_bot" in sn.files:
+                        hydro.set_P_bot(np.asarray(sn["P_bot"], dtype=np.float64))
+                    elif "rx_treset" in sn.files and np.isfinite(float(sn["rx_treset"])):
+                        # older snapshot taken after a re-centring: P_bot is not saved, the starting value belongs
+                        # to the unshifted column; rebuild it from the snapshot's bottom layers
+                        hydro.rebase_P_bot(z)
+                        print("[3D] The restart snapshot has no saved bottom pressure (P_bot) and was taken after a "
+                              "re-centring: P_bot rebuilt from its bottom layers")
             print(f"[3D] Restarted from {restart_from} at t = {t:.1f} s (step {step})")
             step0 = step
         else:
@@ -221,22 +261,73 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
                   f"T = {init['T'][NG]:.0f} K at the bottom, {init['T'][-1]:.0f} K at the top")
             n_fr = (f"{int(cfg.n_frames)} frames (t = 0 to the end, one every {cfg.png_every:.4g} s)"
                     if cfg.n_frames is not None else f"a frame every {cfg.png_every:.4g} s")
-            print(f"[3D] Run time {cfg.t_end:.4g} s = {cfg.t_end / t_unit_s:.4g} {t_unit}, {n_fr}, "
-                  f"snapshots every {cfg.snapshot_every:.4g} s")
+            if cfg.run_until_relaxed:
+                n_fr = f"a frame every {cfg.png_every:.4g} s" + (f" (the spacing of {int(cfg.n_frames)} frames over the "
+                                                                 f"automatic run length)" if cfg.n_frames else "")
+                print(f"[3D] Run until relaxed (run_until_relaxed = True; t_end and run_time_factor are not used): "
+                      f"at most {cfg.t_end:.4g} s = {cfg.relax_max_time_factor:g} x the automatic run length "
+                      f"{scale['t_run']:.4g} s; {n_fr}, " + f"snapshots {cfg.snapshots_per_turnover:g} per convective turnover")
+            else:
+                print(f"[3D] Run time {cfg.t_end:.4g} s = {cfg.t_end / t_unit_s:.4g} {t_unit}, {n_fr}, "
+                      + f"snapshots {cfg.snapshots_per_turnover:g} per convective turnover")
 
         g_top = g_of_z(z[-1])
-        r_top_over_R1 = (R1 + z_top) / R1
+        # Teff from the mean emergent flux: plane-parallel RT has no geometric dilution (F is constant above the
+        # photosphere); spherical RT gives the flux at the top cell centres, R1 + z[-1], diluted as r^-2 from R1
+        r_top_over_R1 = (R1 + float(z[-1])) / R1 if cfg.rt_geometry == "spherical" else 1.0
         mass0 = float(xp.sum(hydro.rho[hydro.interior] * dz_d))
+        if restart_from and hist.get("mass"):            # the reference mass of the original start, not the restart's
+            mass0 /= float(hist["mass"][-1])
         t_tol = 1.0e-9 * max(1.0, cfg.t_end)            # relative time tolerance (large t in giants)
         # frame k is due at t = k * png_every (with n_frames the last one, k = n_frames - 1, is drawn at the end)
         k_png = 0 if t <= t_tol else math.floor(t / cfg.png_every + 1e-9) + 1
         next_png = k_png * cfg.png_every
-        next_snap = (math.floor(t / cfg.snapshot_every) + 1) * cfg.snapshot_every
         frame = _next_frame_index(png_dir)
         t_print = time.time()
         writer = FrameWriter(cfg.frame_workers)          # PNG frames are drawn in background processes
         if writer.background:
             print(f"[3D] Drawing PNG frames in {writer.workers} background process(es)")
+        frame_subtitle = input_summary(cfg, "box-in-star", s_bottom=s_used,
+                                       s_source="set" if cfg.s_bottom is not None else "1D + MLT")
+        # relaxation diagnostics (relax.py): samples, criteria, pages, report; run_until_relaxed stops on them
+        from .relax import BoxSampler, RelaxTracker, render_relax_page
+        relax_mode = bool(cfg.run_until_relaxed)
+        relax_stop = False
+        # flux test range: above the bottom heating layer (energy enters there as a source, not as a flux)
+        k_eval0 = min(int(np.searchsorted(z, cfg.z_bottom + cfg.bottom_relax_depth)) + 2, cfg.nz - 2)
+        tracker = RelaxTracker("box-in-star", cfg, depth=-cfg.z_bottom, sample_every=scale["t_run"] / cfg.relax_samples,
+                               z=z, k_eval0=k_eval0)
+        sampler = BoxSampler(xp, opa_dev, opa, eos_tab, ref, z, dz, g_of_z(z[-1]), k_surf, k_eval0, mass0,
+                             R1=R1 if cfg.rt_geometry == "spherical" else None)
+        if restart_from:
+            with np.load(restart_from, allow_pickle=False) as sn:
+                if not tracker.load(sn):
+                    tracker.next_sample = t
+                    print("[3D] The restart snapshot has no relaxation history: relaxation sampling starts now")
+        # restart snapshots: snapshots_per_turnover per convective turnover (at the multiples of 1 / snapshots_per_turnover
+        # of the integrated turnover number N, so their spacing in time follows the turnover time)
+        k_snap = tracker.next_snapshot_mark(cfg.snapshots_per_turnover)
+        # re-centring of the box on the photosphere (mean height of tau_Ross = 1 from the relaxation samples)
+        recenter_on = bool(cfg.recenter_photosphere)
+        recenter_every = float(cfg.recenter_every) if cfg.recenter_every is not None else scale["t_run"] / 12.0
+        recenter_tol_cm = float(cfg.recenter_tol) * scale["Hp_cm"]
+        # (checking more often during the first turnover was tried: it chased the start-up transient - the photosphere
+        # first sinks while the atmosphere cools, then rises - with four shifts of -94 / +145 / +123 / +85 km and box
+        # mass changes of +12 / -17 / -15 / -11% in the 64^3 Sun, instead of one -226 km shift at 20 min)
+        next_recenter = t + recenter_every
+        recenter_events = []
+        if cfg.bottom_boundary == "open":
+            print("[3D] Open bottom: inflows on the adiabat, total pressure held at P_bot (the column mass), zero net "
+                  "mass flux; no bottom heating layer" + ("; re-centring on the photosphere also rescales P_bot"
+                                                         if recenter_on else ""))
+        if recenter_on:
+            print(f"[3D] Re-centring on the photosphere: every {recenter_every:.4g} s the mean height of the "
+                  f"tau_Ross = 1 surface is checked; the box is shifted when it is more than {cfg.recenter_tol:g} H_p "
+                  f"({recenter_tol_cm / 1e5:.4g} km) from z = 0")
+        print(f"[3D] Relaxation: sampled every {tracker.sample_every:.4g} s; test window the last "
+              f"{cfg.relax_window_turnovers:g} convective turnovers (depth / v_z,rms below the surface) after the "
+              f"first {cfg.relax_skip_turnovers:g}" + ("; the run stops when all criteria are met" if relax_mode else
+                                                       "; report at the end"))
 
         # temperature range covered by both the EOS and the opacity tables; radiative floor/ceiling 12% inside it
         T_tab_lo = max(10.0 ** ranges["eos"]["logT_range"][0], 10.0 ** ranges["opacity_logT"][0])
@@ -249,50 +340,107 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
         E_floor_total = 0.0                              # [erg]
         E_rad_total = 0.0                                # radiated through the top [erg]
 
-        def submit_frame(prims, kap, S, t_now):
+        corr_lnP_host = np.asarray(to_numpy(sampler.corr[0]), dtype=np.float64)
+        corr_lnk_host = np.asarray(to_numpy(sampler.corr[1]), dtype=np.float64)
+        dzc_host = np.diff(z)[:, None]
+
+        def submit_frame(prims, chi, S, t_now):
             nonlocal frame
             rho_, vx_, vz_ = prims[0], prims[1], prims[3]
-            I_top = to_numpy(rt.vertical_intensity(kap * rho_, S, kap[:, -1] * rho_[-1] * prims[5][-1] / (rho_[-1] * g_top)))
+            I_top = to_numpy(rt.vertical_intensity(chi, S, chi[:, -1] * prims[5][-1] / (rho_[-1] * g_top)))
             hist_now = {k: np.array(v, dtype=np.float64) for k, v in hist.items()}   # copy for the worker
+            # copies: frames are pickled for the drawing processes later, and on the CPU the primitive arrays
+            # are reused by the next step
+            cpy = lambda a: np.array(to_numpy(a), dtype=np.float64)   # noqa: E731
+            T_xz = cpy(prims[6][:, :, 0])
+            rho_xz = cpy(rho_[:, :, 0])
+            P_xz = cpy(prims[5][:, :, 0])
+            chi_xz = cpy(chi[:, :, :, 0])
+            S_xz = cpy(S[:, :, :, 0])
+            # calibrated Rosseland optical depth on the y = 0 slice (same formula as BoxSampler._T_on_tau)
+            dB = np.maximum(opa.planck(np, T_xz * 1.001) - S_xz, 0.0)
+            num = np.sum(dB, axis=0)
+            den = np.sum(dB * rho_xz / np.maximum(chi_xz, 1e-300), axis=0)
+            kap = np.where(num > 0.0, num / np.maximum(den, 1e-300),
+                           np.mean(chi_xz, axis=0) / np.maximum(rho_xz, 1e-300))
+            kap = kap * np.exp(np.interp(np.log(np.maximum(P_xz, 1e-300)), corr_lnP_host, corr_lnk_host))
+            kr = kap * rho_xz
+            tau_xz = np.empty_like(kr)
+            tau_xz[-1] = kap[-1] * P_xz[-1] / g_top
+            dtau = 0.5 * (kr[:-1] + kr[1:]) * dzc_host
+            tau_xz[:-1] = tau_xz[-1][None] + np.cumsum(dtau[::-1], axis=0)[::-1]
             writer.submit(os.path.join(png_dir, f"frame_{frame:05d}.png"), t_now, x / MM, y / MM, z / MM, I_top,
-                          to_numpy(prims[6][:, :, 0]), to_numpy(vx_[:, :, 0]), to_numpy(vz_[:, :, 0]),
-                          to_numpy(vz_[k_surf]), z[k_surf] / MM, hist_now, cfg.teff, f"SPHERA-3D {cfg.run_name}",
-                          cfg.frame_width, cfg.frame_height, t_unit_s, t_unit)
+                          T_xz, cpy(vx_[:, :, 0]), cpy(vz_[:, :, 0]),
+                          cpy(vz_[k_surf]), z[k_surf] / MM, hist_now, cfg.teff, f"SPHERA-3D {cfg.run_name}",
+                          cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, subtitle=frame_subtitle,
+                          tau_xz=tau_xz)
+            if cfg.relax_frame_stride > 0 and frame % cfg.relax_frame_stride == 0 and tracker.t:
+                d = tracker.page_data()
+                for p in range(1, tracker.n_pages + 1):
+                    writer.submit_with(render_relax_page, os.path.join(relax_dir, f"relax{p}_{frame:05d}.png"), p, d,
+                                       t_now, f"SPHERA-3D {cfg.run_name}", cfg.frame_width, cfg.frame_height,
+                                       t_unit_s, t_unit, subtitle=frame_subtitle)
             frame += 1
 
         def radiation(prims):
             rho, vx, vy, vz, e, P, T, g1 = prims
-            kap = opa_dev.kappa(xp, T, P)                              # (nbin, nz, nx, ny) [cm^2/g]
-            chi = kap * rho
-            S = opa_dev.planck(xp, T)
+            if rad_cpu is not None:                                    # CPU cores, arrays kept between steps
+                chi, S = rad_cpu.chi_S(rho, T, P)
+            else:
+                chi = opa_dev.kappa(xp, T, P)                          # (nbin, nz, nx, ny) kappa [cm^2/g] ...
+                chi *= rho                                             # ... -> chi = rho kappa [1/cm], in place
+                S = opa_dev.planck(xp, T)
             H_top = P[-1] / (rho[-1] * g_top)
             tau_top = chi[:, -1] * H_top
-            Q, F, _ = rt.solve(chi, S, tau_top)
-            # local implicit factor: dQ/d(rho e) ~ -4 pi sum_b chi_b dB_b/dT (1 - Lambda*_b) / (rho c_v)
-            dT = 1.0e-3 * T
-            dBdT = (opa_dev.planck(xp, T + dT) - S) / dT
-            dtau_c = chi * dz_d
-            esc = xp.where(dtau_c > 1e-6, -xp.expm1(-dtau_c) / xp.maximum(dtau_c, 1e-300), 1.0)
+            Q, F, _ = rt.solve(chi, S, tau_top, want_jms=False)
+            if rad_cpu is not None:                                    # the same in one pass on the CPU cores
+                return Q, F, rad_cpu.lam_rate(chi, S, T, rho, e), chi, S
+            # local implicit factor: dQ/d(rho e) ~ -4 pi sum_b k_b dB_b/dT / (rho c_v). k_b: the part of the cell's
+            # own emission that leaves it, chi esc (escape probability of the cell, -> 1/dz in opaque cells); below
+            # the surface (optical depth above the cell tau_a, weight 1 - exp(-tau_a / 0.3)) at most the diffusion
+            # to the neighbours, (2 / (3 chi)) (1/dx^2 + 1/dy^2 + 1/dz^2) (as the star-in-a-box model): chi esc alone
+            # overestimated the relaxation rate of opaque gas by ~3 chi dz
+            if on_gpu:      # one fused kernel: no (n_bin, cells) temporaries (~0.9 GB each at 240^3 x 8 bins)
+                from .gpu_ops import radiative_lambda_sum
+                lam_sum = radiative_lambda_sum(opa_dev, chi, S, T, dz_d, dx, dy)
+            else:
+                dT = 1.0e-3 * T
+                dBdT = (opa_dev.planck(xp, T + dT) - S) / dT
+                dtau_c = chi * dz_d
+                esc = xp.where(dtau_c > 1e-6, -xp.expm1(-dtau_c) / xp.maximum(dtau_c, 1e-300), 1.0)
+                k_thin = chi * esc
+                k_diff = (2.0 / 3.0) * (1.0 / (dx * dx) + 1.0 / (dy * dy) + 1.0 / dz_d ** 2) / xp.maximum(chi, 1e-300)
+                tau_a = xp.flip(xp.cumsum(xp.flip(dtau_c, axis=1), axis=1), axis=1) - dtau_c    # optical depth above
+                w = xp.exp(-tau_a / 0.3)
+                lam_sum = xp.sum(dBdT * (w * k_thin + (1.0 - w) * xp.minimum(k_thin, k_diff)), axis=0)
+                del dBdT, dtau_c, esc, k_thin, k_diff, tau_a, w
             de = 1.0e-3 * (e + eos_dev.e_off)
             T2, _, _ = eos_dev.lookup(xp, rho, e + de)
             cv = de / xp.maximum(T2 - T, 1e-6)
-            lam = 4.0 * math.pi * xp.sum(chi * dBdT * esc, axis=0) / (rho * cv)
-            return Q, F, lam, kap, S
+            lam = 4.0 * math.pi * lam_sum / (rho * cv)
+            return Q, F, lam, chi, S
 
         while t < cfg.t_end - 1e-9:
-            prims_all = hydro.primitives()
+            prims_all = hydro.primitives(reuse=True)    # CPU kernels: arrays reused from the last step
             prims = [a[hydro.interior] for a in prims_all]
-            Q, F, lam, kap, S = radiation(prims)
+            Q, F, lam, chi, S = radiation(prims)
             # all scalars of this step (time-step limit, diagnostics of the state at time t, NaN check of the
             # previous step) in one device -> host transfer: one CPU-GPU synchronisation per step
             rho, vx, vy, vz = prims[0], prims[1], prims[2], prims[3]
-            dm = rho * dz_d
-            scal = to_numpy(xp.stack([
-                hydro.max_rate(prims_all), xp.mean(F), xp.sum(dm * (vx * vx + vy * vy + vz * vz)), xp.sum(dm),
-                xp.mean(vz[k_surf] ** 2), xp.all(xp.isfinite(hydro.E[hydro.interior])).astype(xp.float64),
-                xp.sum((prims[6] <= T_tab_lo * 1.001) | (prims[6] >= T_tab_hi / 1.001)).astype(xp.float64),
-                floor_added]))
-            rate, F_mean, ke2, mass, vz2_s, finite, n_edge, fl_added = (float(v) for v in scal)
+            if rad_cpu is not None:                     # one pass over the cells on the CPU cores
+                dm = None
+                ke2, mass, n_edge, fin = step_diagnostics(rho, vx, vy, vz, prims[6], hydro.E[hydro.interior], dz,
+                                                          T_tab_lo * 1.001, T_tab_hi / 1.001)
+                rate, F_mean, vz2_s = float(hydro.max_rate(prims_all)), float(np.mean(F)), float(np.mean(vz[k_surf] ** 2))
+                finite, fl_added = (1.0 if fin else 0.0), float(floor_added)
+            else:
+                dm = rho * dz_d
+                scal = to_numpy(xp.stack([
+                    hydro.max_rate(prims_all), xp.mean(F), xp.sum(dm * (vx * vx + vy * vy + vz * vz)), xp.sum(dm),
+                    xp.mean(vz[k_surf] ** 2), xp.all(xp.isfinite(hydro.E[hydro.interior])).astype(xp.float64),
+                    xp.sum((prims[6] <= T_tab_lo * 1.001) | (prims[6] >= T_tab_hi / 1.001)).astype(xp.float64),
+                    floor_added]))
+                rate, F_mean, ke2, mass, vz2_s, finite, n_edge, fl_added = (float(v) for v in scal)
             E_floor_total += fl_added * dx * dy
             if finite != 1.0 or not math.isfinite(rate):
                 raise FloatingPointError(f"non-finite state at step {step}, t = {t:.2f} s")
@@ -308,11 +456,22 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
             dt = min(cfg.cfl / rate, cfg.t_end - t)
             if t < next_png <= t + dt:
                 dt = max(next_png - t, 1e-6)
-            Q_eff = Q / (1.0 + dt * lam)          # implicit local radiative relaxation (steady state unchanged)
-            # safety: radiation may not cool gas that is already near the coolest tabulated temperature, nor heat
-            # gas near the hottest (beyond the tables the EOS/opacities are clamped and the gas would run away)
+            if tracker.due(t):                          # relaxation sample of the state at t (before Q is reused)
+                tracker.add(t, sampler.sample(prims, Q, F, chi, S,
+                                              (max(F_mean, 0.0) * r_top_over_R1 ** 2 / SIGMA_SB) ** 0.25))
+                if relax_mode and tracker.last_eval["relaxed"]:
+                    relax_stop = True
+                    print(f"[3D] Relaxed at t = {sim_time_str(t)} after {tracker.n_turn:.2f} turnovers: all criteria "
+                          "met over the test window; the run stops after this step")
+            tracker.advance(dt)
+            # implicit local radiative relaxation, energy-consistent (rad_update.py): the hydro step runs without
+            # radiation, then each cell gets dt (Q - dt lam H) / (1 + dt lam) with H its heating by the flow in this
+            # step (backward Euler on the whole internal-energy equation: a steady state radiates exactly what the
+            # flow brings, Q = -H). Safety: radiation may not cool gas that is already near the coolest tabulated
+            # temperature, nor heat gas near the hottest (beyond the tables the EOS/opacities are clamped and the gas
+            # would run away)
             T_now = prims[6]
-            Q_eff = xp.where(T_now < T_floor, xp.maximum(Q_eff, 0.0), xp.where(T_now > T_ceil, xp.minimum(Q_eff, 0.0), Q_eff))
+            Q_src = rad_upd.hydro_source(Q, lam, T_now, prims[0], prims[4], dt, T_floor, T_ceil)
             teff_inst = (max(F_mean, 0.0) * r_top_over_R1 ** 2 / SIGMA_SB) ** 0.25
             vrms = math.sqrt(ke2 / mass)
             vz_rms_s = math.sqrt(vz2_s)
@@ -320,35 +479,67 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
             hist["vz_rms_surf"].append(vz_rms_s); hist["mass"].append(mass / mass0)
 
             if t >= next_png - t_tol and next_png < cfg.t_end - t_tol:
-                submit_frame(prims, kap, S, t)
+                submit_frame(prims, chi, S, t)
                 k_png += 1
                 next_png = k_png * cfg.png_every
+            # release this step's large arrays now: otherwise they stay referenced until the next step's are
+            # allocated (at 240^3 x 8 bins chi and S alone are 1.8 GB); Q and lam (one value per cell) are needed
+            # after the hydro step by the energy-consistent radiative update
+            del chi, S
 
-            hydro.step(dt, Q_eff)
+            hydro.step(dt, Q_src)                       # zeros: radiation is added after the step (rad_update.py)
             hydro.relax_bottom(dt)
+            rad_upd.apply_after_step(Q, lam, T_now, dt, T_floor, T_ceil)
             floor_added = hydro.apply_temperature_floor()
+            del prims_all, prims, rho, vx, vy, vz, dm, T_now, Q_src, Q, lam
             E_rad_total += max(F_mean, 0.0) * cfg.Lx * cfg.Ly * dt
             t += dt
             step += 1
 
-            if t >= next_snap - 1e-9 or t >= cfg.t_end - 1e-9:
+            if recenter_on and t >= next_recenter and not relax_stop:
+                interval = recenter_every
+                next_recenter = t + interval
+                tz = np.asarray(tracker.t)
+                zt1 = np.asarray(tracker.scal.get("z_tau1", []), dtype=np.float64)
+                sel = (tz > max(t - interval, tracker.t_reset)) & np.isfinite(zt1) if len(zt1) else []
+                if len(zt1) and int(np.sum(sel)) >= 3:
+                    z1 = float(np.mean(zt1[sel]))
+                    if abs(z1) > recenter_tol_cm:
+                        m_old = float(xp.sum(hydro.rho[hydro.interior] * dz_d))
+                        hydro.recenter(z1, z, g_top)
+                        m_new = float(xp.sum(hydro.rho[hydro.interior] * dz_d))
+                        mass0 *= m_new / m_old                 # mass drift excludes the shift
+                        sampler.mass0 *= m_new / m_old
+                        tracker.reset(t)
+                        recenter_events.append({"t_s": t, "shift_km": z1 / 1e5, "mass_change": m_new / m_old - 1.0})
+                        print(f"[3D] Re-centred at t = {sim_time_str(t)}: the photosphere (mean tau_Ross = 1) was at "
+                              f"z = {z1 / 1e5:+.1f} km = {z1 / scale['Hp_cm']:+.2f} H_p; structure shifted by "
+                              f"{-z1 / 1e5:+.1f} km, box mass {100 * (m_new / m_old - 1):+.2f}%; the relaxation test "
+                              "window restarts now")
+
+            if tracker.snapshot_due(k_snap, cfg.snapshots_per_turnover) or t >= cfg.t_end - 1e-9 or relax_stop:
                 p = [to_numpy(a) for a in hydro.interior_primitives()]
                 snap = os.path.join(snap_dir, f"snap_{int(round(t)):07d}s.npz")
                 np.savez(snap, rho=p[0], vx=p[1], vy=p[2], vz=p[3], e=p[4], T=p[6], P=p[5], t=t, step=step,
-                         z=z, x=x, y=y, hist=json.dumps(hist))
-                next_snap += cfg.snapshot_every
+                         z=z, x=x, y=y, hist=json.dumps(hist), P_bot=np.asarray(hydro.P_bot, dtype=np.float64),
+                         **tracker.state())
+                k_snap = tracker.next_snapshot_mark(cfg.snapshots_per_turnover)
             if time.time() - t_print > 30.0:
                 print(f"[3D] step {step:6d}  t = {sim_time_str(t)} ({100 * t / cfg.t_end:5.1f}%)  dt = {dt:6.3f} s  "
                       f"Teff = {teff_inst:7.1f} K  "
                       f"v_rms = {vrms / 1e5:5.2f} km/s  mass drift {100 * (mass / mass0 - 1):+.3f}%  "
-                      f"wall {time.time() - t_wall0:7.0f} s")
+                      f"wall {time.time() - t_wall0:7.0f} s  | relax: {tracker.n_turn:.2f} turnovers, "
+                      + (f"{sum(c['ok'] for c in tracker.last_eval['crit'].values())}/{len(tracker.crit)} criteria"
+                         if tracker.last_eval else "no sample yet"))
                 t_print = time.time()
+            if relax_stop:
+                break
 
         if not bool(xp.all(xp.isfinite(hydro.E[hydro.interior]))):
             raise FloatingPointError(f"non-finite state at the end of the run (step {step})")
-        if cfg.n_frames is not None and next_png >= cfg.t_end - t_tol:   # the last frame, at the end of the run
+        if (cfg.n_frames is not None and next_png >= cfg.t_end - t_tol) or relax_stop:   # last frame, at the end
             prims = [a[hydro.interior] for a in hydro.primitives()]
-            _, F_end, _, kap_end, S_end = radiation(prims)
+            _, F_end, _, chi_end, S_end = radiation(prims)
             hist["t"].append(t)
             hist["teff"].append((max(float(xp.mean(F_end)), 0.0) * r_top_over_R1 ** 2 / SIGMA_SB) ** 0.25)
             dm_e = prims[0] * dz_d
@@ -356,7 +547,7 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
                                                 / xp.sum(dm_e))))
             hist["vz_rms_surf"].append(math.sqrt(float(xp.mean(prims[3][k_surf] ** 2))))
             hist["mass"].append(float(xp.sum(dm_e)) / mass0)
-            submit_frame(prims, kap_end, S_end, t)
+            submit_frame(prims, chi_end, S_end, t)
         E_floor_total += float(floor_added) * dx * dy
         floor_frac = E_floor_total / E_rad_total if E_rad_total > 0.0 else 0.0
         if floor_frac > 1.0e-4:
@@ -369,21 +560,49 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
         if rho_floor_frac > 1.0e-6:
             print(f"[3D] The density floor ({RHO_FLOOR_REL:g} x the layer mean) added {rho_floor_frac:.3g} of the box "
                   "mass (cells drained by strong downflows in the thin upper layers)")
+        # relaxation report: over the Teff averaging window (fixed run length) or over the last test window
+        # (run_until_relaxed: that window then is also the Teff averaging window of the summary and the 1D files)
+        rx_ev, rx_mode = None, "fixed run length"
+        if relax_mode and tracker.t:
+            rx_ev = tracker.evaluate(tracker.trailing_window())
+            rx_mode = "run until relaxed" + ("" if relax_stop else
+                                             f"; stopped at the limit of {cfg.relax_max_time_factor:g} x the automatic "
+                                             "run length")
+            w0 = rx_ev["window"][0]
+            cfg = replace(cfg, t_end=t, teff_average_fraction=min(max((t - w0) / t, 1e-6), 1.0) if t > 0 else 1.0)
+        elif tracker.t:
+            rx_ev = tracker.evaluate(((1.0 - cfg.teff_average_fraction) * t, t))
+        if rx_ev is not None:
+            for line in tracker.report_lines(rx_ev, rx_mode):
+                print(line)
         tt = np.asarray(hist["t"])
         sel = tt >= (1.0 - cfg.teff_average_fraction) * tt[-1]
         teff_arr = np.asarray(hist["teff"])[sel]
-        teff_mean = float(np.mean(teff_arr))
-        teff_std = float(np.std(teff_arr))
+        wts = np.gradient(tt)[sel] if len(tt) > 1 else np.ones(len(teff_arr))   # time weights (dt varies)
+        wts = np.where(np.isfinite(teff_arr) & (wts > 0), wts, 0.0)
+        if wts.sum() <= 0:
+            wts = np.ones(len(teff_arr))
+        teff_mean = float(np.sum(wts * teff_arr) / np.sum(wts))
+        teff_std = float(np.sqrt(np.sum(wts * (teff_arr - teff_mean) ** 2) / np.sum(wts)))
         t_wait = time.time()
         writer.close()                                   # wait for the last frames before making the video
         if time.time() - t_wait > 1.0:
             print(f"[3D] Waited {time.time() - t_wait:.1f} s for the last frames to be drawn")
         mp4 = make_video(png_dir, os.path.join(out, f"{cfg.run_name}.mp4"), cfg.video_fps, cfg.video_crf)
+        relax_mp4 = []                               # one video per relaxation page
+        for p in range(1, tracker.n_pages + 1):
+            v = make_video(relax_dir, os.path.join(out, f"{cfg.run_name}_relax{p}.mp4"), cfg.video_fps, cfg.video_crf,
+                           pattern=f"relax{p}_*.png")
+            if v:
+                relax_mp4.append(v)
         try:                                         # MARCS / ATLAS9 files of the <3D> average
             from .export1d import export_box
-            avg1d = export_box(cfg, out, snap_dir, ref, opa, abund, eos_solver, g_of_z, teff_mean)
+            avg1d = export_box(cfg, out, snap_dir, ref, opa, abund, eos_solver, g_of_z, teff_mean, alpha_1d)
         except Exception as exc:                     # never lose a finished run over the 1D files
             avg1d = {"error": f"{type(exc).__name__}: {exc}"}
+        from .compare1d import structure_plot        # page 1 of the 1D PDF with the 3D average drawn over it
+        struct_png = structure_plot(out, cfg, ref, avg1d, eos_solver, teff_mean, teff_std, "box-in-star",
+                                    frame_subtitle)
         summary = {
             "run_name": cfg.run_name,
             "teff_3d_K": round(teff_mean, 2),
@@ -400,6 +619,9 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
             "s_bottom_erg_g_K": s_used,
             "s_bottom_set_by_user": cfg.s_bottom is not None,
             "s_1d_reference_erg_g_K": init["s_1d"],
+            "s_1d_adiabatic_erg_g_K": init["s_1d_adiabatic"],
+            "bottom_mlt_alpha": alpha_b,
+            "alpha_mlt_1d": alpha_1d,
             "t_end_s": t, "steps": step, "frames": frame,
             "wall_time_s": round(time.time() - t_wall0, 1),
             "backend": backend_desc,
@@ -407,17 +629,25 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
             "box_Mm": [cfg.Lx / MM, cfg.Ly / MM, (z_top - cfg.z_bottom) / MM],
             "mass_drift_fraction": hist["mass"][-1] - 1.0,
             "video": mp4,
+            "relaxation": tracker.summary(rx_ev, rx_mode) if rx_ev is not None else None,
+            "relaxation_videos": relax_mp4,
+            "recentring": {"enabled": recenter_on, "events": recenter_events},
             "model_1d_average": avg1d,
+            "structure_plot_1d_vs_3d": struct_png,
             "config": {k: (list(v) if isinstance(v, tuple) else v) for k, v in asdict(cfg).items()},
         }
         with open(os.path.join(out, "summary.json"), "w", encoding="utf-8") as fh:
             json.dump(summary, fh, indent=2)
         print(f"[3D] Finished: Teff(3D) = {teff_mean:.1f} +/- {teff_std:.1f} K (mean over the last "
               f"{100 * cfg.teff_average_fraction:.0f}% of {t / t_unit_s:.4g} {t_unit}; 1D nominal {cfg.teff:.0f} K)")
-        s_label = "set by s_bottom" if cfg.s_bottom is not None else "the 1D model's adiabat"
-        print(f"[3D] Bottom entropy {s_used:.5e} erg/g/K ({s_label}; 1D model's adiabat: {init['s_1d']:.5e})")
+        s_label = "set by s_bottom" if cfg.s_bottom is not None else "MLT continuation of the 1D model"
+        print(f"[3D] Bottom entropy {s_used:.5e} erg/g/K ({s_label}; 1D model + MLT: {init['s_1d']:.5e})")
         print(f"[3D] Video: {mp4}\n[3D] Frames: {png_dir}\n[3D] Summary: {os.path.join(out, 'summary.json')}")
+        if relax_mp4:
+            print(f"[3D] Relaxation pages: {relax_dir}\n[3D] Relaxation videos: " + ", ".join(relax_mp4))
         _print_1d_files(avg1d)
+        if struct_png:
+            print(f"[3D] 1D vs 3D structure plot: {struct_png}")
         print(total_time_line(time.time() - t_wall0, step, step0, bool(restart_from)))
         return summary
     finally:

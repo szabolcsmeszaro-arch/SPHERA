@@ -24,10 +24,36 @@ def _fmt_e(val: float, width: int, dec: int) -> str:
     return s[-width:]
 
 
+ATLAS9_CARD_WIDTH = 80   # Fortran card readers (ATLAS9/SYNTHE read the TITLE text as A74 after "TITLE ")
+
+
 def _solar_tag(ab) -> str:
-    """`` SOL=<table>`` for a non-default solar abundance table (empty for the default GAS07)."""
+    """``SOL=<table>`` for a non-default solar abundance table (empty for the default GAS07)."""
     mix = getattr(ab, "solar_mixture", DEFAULT_SOLAR_MIXTURE)
-    return "" if mix == DEFAULT_SOLAR_MIXTURE else f" SOL={ab.solar_label}"
+    return "" if mix == DEFAULT_SOLAR_MIXTURE else f"SOL={ab.solar_label}"
+
+
+def _atlas9_title(model: AtmosphereModel) -> str:
+    """TITLE card that never exceeds 80 columns.
+
+    Fields are added in priority order: the abundance parameters, CONV/NOCONV, SOL=<table> (non-default solar
+    table), then the flux (F) and flux-divergence (D) accuracy. A field that would push the card past column 80 is
+    left out; F and D are always in the MARCS .mod header (line 2) and the run log."""
+    ab = model.abund
+    title = (
+        f"TITLE  SPHERA [M/H]={ab.m_h:+.2f} [A/M]={ab.alpha_m:+.2f} "
+        f"[C/M]={ab.c_m:+.2f} [O/M]={ab.o_m:+.2f}"
+    )
+    fields = [
+        "CONV" if model.converged else "NOCONV",
+        _solar_tag(ab),
+        f"F={model.max_flux_err_pct:.2f}%",
+        f"D={model.max_div_err_pct:.2f}%",
+    ]
+    for field in fields:
+        if field and len(title) + 1 + len(field) <= ATLAS9_CARD_WIDTH:
+            title += " " + field
+    return title[:ATLAS9_CARD_WIDTH]
 
 
 def write_atlas9_model(model: AtmosphereModel, output_path: str) -> str:
@@ -36,12 +62,7 @@ def write_atlas9_model(model: AtmosphereModel, output_path: str) -> str:
     lines: List[str] = []
 
     lines.append(f"TEFF {model.teff:7.0f}.  GRAVITY {model.logg:8.5f} LTE ")
-    conv_tag = "CONV" if model.converged else "NOCONV"
-    lines.append(
-        f"TITLE  SPHERA [M/H]={ab.m_h:+.2f} [A/M]={ab.alpha_m:+.2f} "
-        f"[C/M]={ab.c_m:+.2f} [O/M]={ab.o_m:+.2f} {conv_tag} F={model.max_flux_err_pct:.2f}% D={model.max_div_err_pct:.2f}%"
-        + _solar_tag(ab)
-    )
+    lines.append(_atlas9_title(model))
     lines.append("OPACITY IFOP 1 1 1 1 1 1 1 1 1 1 1 1 1 0 1 0 0 0 0 0")
     lines.append(f"CONVECTION ON   {model.alpha_mlt:4.2f} TURBULENCE OFF  0.00  0.00  0.00  0.00")
     if 1.0e-4 <= ab.atlas_scale < 100.0:

@@ -38,9 +38,11 @@ Floors: rho >= rho_floor, e >= e(rho, T_floor); the mass and energy they add are
 
 from typing import Any, Dict
 
+import math
+
 import numpy as np
 
-from .hydro import _hllc, _vanleer
+from .hydro import FACE_FLOOR, _hllc, _vanleer, face_sound_speed
 
 NGG = 2   # ghost cells per side
 
@@ -129,6 +131,7 @@ class HydroGlobal:
         self.mz = xp.zeros((M, M, M))
         self.E = rho0 * e0
         self.floor_lr = self.floor_e = None
+        self.e_rho_floor = None                                   # e of the temperature floor at rho_floor
         self.mass_floor_added = xp.zeros(())                     # [g] (backend 0-d array: no host sync)
         # radial damping (set_radial_damping): shell index and radial unit vector of every interior cell
         self.t_rdamp = 0.0
@@ -253,6 +256,7 @@ class HydroGlobal:
         W = [a[R] for a in Wf]
         pR = P[R]
         c2 = (g1 * P / rho)[R]
+        g1R = g1[R]
         bgz = self.bgz
         dW = []
         dPs = []                                   # pressure slopes used in the predictor, per axis
@@ -306,13 +310,16 @@ class HydroGlobal:
             tr = [b + 1 for b in range(3) if b != a]
             rL, uL, aL, bL, eL = WL[0], WL[nrm], WL[tr[0]], WL[tr[1]], WL[4]
             rRr, uRr, aRr, bRr, eRr = WRt[0], WRt[nrm], WRt[tr[0]], WRt[tr[1]], WRt[4]
-            rL = xp.maximum(rL, 1.0e-3 * self.rho_floor)
-            rRr = xp.maximum(rRr, 1.0e-3 * self.rho_floor)
-            pL = xp.maximum(pL_all[iL], 1.0e-30)
-            pRr = xp.maximum(pR_all[iR], 1.0e-30)
+            rL = xp.maximum(rL, xp.maximum(1.0e-3 * self.rho_floor, FACE_FLOOR * Wh[0][iL]))   # face positivity
+            rRr = xp.maximum(rRr, xp.maximum(1.0e-3 * self.rho_floor, FACE_FLOOR * Wh[0][iR]))
+            pL = xp.maximum(pL_all[iL], xp.maximum(1.0e-30, FACE_FLOOR * p_h[iL]))
+            pRr = xp.maximum(pR_all[iR], xp.maximum(1.0e-30, FACE_FLOOR * p_h[iR]))
             EL = rL * (eL + 0.5 * (uL * uL + aL * aL + bL * bL))
             ER = rRr * (eRr + 0.5 * (uRr * uRr + aRr * aRr + bRr * bRr))
-            Fr, Fu, Fa, Fb, FE = _hllc(xp, rL, uL, aL, bL, pL, EL, c_cell[iL], rRr, uRr, aRr, bRr, pRr, ER, c_cell[iR])
+            prc = p_h / xp.maximum(Wh[0], 1e-300)
+            cL = face_sound_speed(xp, g1R[iL], pL, rL, prc[iL])          # half-step level, as the face states
+            cR = face_sound_speed(xp, g1R[iR], pRr, rRr, prc[iR])
+            Fr, Fu, Fa, Fb, FE = _hllc(xp, rL, uL, aL, bL, pL, EL, cL, rRr, uRr, aRr, bRr, pRr, ER, cR)
             F = [None] * 5
             F[0], F[4] = Fr, FE
             F[nrm], F[tr[0]], F[tr[1]] = Fu, Fa, Fb
@@ -331,6 +338,9 @@ class HydroGlobal:
         self.my[s] = self.my[s] + dt * rho_h_I * self.G[1][(I_tr,) * 3]
         self.mz[s] = self.mz[s] + dt * rho_h_I * self.G[2][(I_tr,) * 3]
         self.E[s] = self.E[s] + dt * (work + Q_rad)
+        # density floor right after the flux update: a cell emptied (even to rho <= 0) by the fluxes would otherwise
+        # give log10 / division NaNs in the core heating and the radial damping below
+        self._apply_density_floor()
         if self.w_core is not None:
             rho_c = self.rho[s]
             e_c = (self.E[s] - 0.5 * (self.mx[s] ** 2 + self.my[s] ** 2 + self.mz[s] ** 2) / rho_c) / rho_c
@@ -347,7 +357,6 @@ class HydroGlobal:
                 self.my[s] *= f
                 self.mz[s] *= f
         self._damp_radial(dt)
-        self._apply_density_floor()
         self.update_gravity()
 
     def set_radial_damping(self, t_damp: float):
@@ -377,19 +386,30 @@ class HydroGlobal:
 
     # ------------------------------------------------------------------ floors
     def _apply_density_floor(self):
+        """Cells below rho_floor (also rho <= 0 or NaN) get rho_floor: the mass is added at rest (momentum kept, so
+        the velocity drops; zero momentum where rho was <= 0) with the cell's specific internal energy (that of the
+        temperature floor at rho_floor where the cell had no valid one)."""
         xp = self.xp
         s = self.interior
         rho = self.rho[s]
-        low = rho < self.rho_floor
-        f = xp.where(low, self.rho_floor / xp.maximum(rho, 1e-300), 1.0)   # keep v and e: scale all densities
-        self.mass_floor_added = self.mass_floor_added + xp.sum(xp.where(low, self.rho_floor - rho, 0.0)) * self.dx ** 3
-        self.rho[s] = rho * f
-        self.mx[s] *= f
-        self.my[s] *= f
-        self.mz[s] *= f
-        self.E[s] *= f
+        low = ~(rho >= self.rho_floor)
+        rf = self.rho_floor
+        pos = rho > 0.0
+        rs_ = xp.where(pos, rho, 1.0)
+        mx, my, mz = (xp.where(pos, a, 0.0) for a in (self.mx[s], self.my[s], self.mz[s]))
+        e_old = (self.E[s] - 0.5 * (mx * mx + my * my + mz * mz) / rs_) / rs_
+        e_fl = self.e_rho_floor if self.e_rho_floor is not None else self.e_floor
+        e_new = xp.where(pos & xp.isfinite(e_old) & (e_old > e_fl), e_old, e_fl)
+        self.mass_floor_added = self.mass_floor_added + xp.sum(xp.where(low, rf - xp.where(pos, rho, 0.0), 0.0)) * self.dx ** 3
+        self.rho[s] = xp.where(low, rf, rho)
+        self.mx[s] = xp.where(low, mx, self.mx[s])
+        self.my[s] = xp.where(low, my, self.my[s])
+        self.mz[s] = xp.where(low, mz, self.mz[s])
+        self.E[s] = xp.where(low, rf * e_new + 0.5 * (mx * mx + my * my + mz * mz) / rf, self.E[s])
 
     def set_temperature_floor(self, lrho_grid, e_min_grid):
+        self.e_rho_floor = float(np.interp(math.log10(self.rho_floor), np.asarray(lrho_grid, dtype=np.float64),
+                                           np.asarray(e_min_grid, dtype=np.float64)))
         self.floor_lr = self.xp.asarray(np.asarray(lrho_grid, dtype=np.float64))
         self.floor_e = self.xp.asarray(np.asarray(e_min_grid, dtype=np.float64))
 
