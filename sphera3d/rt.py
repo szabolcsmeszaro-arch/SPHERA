@@ -56,6 +56,14 @@ class RadiativeTransfer3D:
         self.hz = xp.asarray(np.diff(np.asarray(z, dtype=np.float64)))[:, None, None]   # (nz-1, 1, 1) centre spacing
         zz = np.asarray(z, dtype=np.float64)
         self.z2 = xp.asarray(zz[2:] - zz[:-2])[:, None, None]                           # (nz-2, 1, 1)
+        # 3-point Lagrange derivative weights at the inner levels (2nd order on the stretched grid, whose neighbouring
+        # cells differ by up to ~30%: the plain central difference keeps an O(h2 - h1) error there)
+        h1, h2 = np.diff(zz)[:-1], np.diff(zz)[1:]
+        self.lw = tuple(xp.asarray(c)[:, None, None] for c in
+                        (-h2 / (h1 * (h1 + h2)), (h2 - h1) / (h1 * h2), h1 / (h2 * (h1 + h2))))
+        if len(zz) >= 3:                                   # one-sided 3-point at the top
+            a1, a2 = zz[-2] - zz[-3], zz[-1] - zz[-2]
+            self.lw_top = (a2 / (a1 * (a1 + a2)), -(a1 + a2) / (a1 * a2), (2.0 * a2 + a1) / (a2 * (a1 + a2)))
         self.tau_blend = 0.3
         x, wgt = np.polynomial.legendre.leggauss(n_mu)
         mus = 0.5 * (x + 1.0)          # Gauss-Legendre nodes on [0, 1]
@@ -152,7 +160,9 @@ class RadiativeTransfer3D:
         dS = S_s[:, :, 1:] - S_s[:, :, :-1]
         q_up = xp.empty_like(S_s)
         q_dn = xp.empty_like(S_s)
-        q_up[:, :, 0] = -dS[:, :, 0] / xp.maximum(dtau[:, :, 0], 1.0e-300)       # diffusion at the bottom
+        # diffusion at the bottom, dS/dtau over at least unit optical depth and I_up >= 0 (-dS/dtau alone diverged
+        # where the bottom interval is optically thin: a thin bin or a shallow box; until 2026-12-21)
+        q_up[:, :, 0] = xp.maximum(-dS[:, :, 0] / xp.maximum(dtau[:, :, 0], 1.0), -S_s[:, :, 0])
         for k in range(1, nz):
             q_up[:, :, k] = q_up[:, :, k - 1] * e[:, :, k - 1] - dS[:, :, k - 1] * phi[:, :, k - 1]
         ext = xp.exp(-tt_s / self.mu_d)
@@ -161,11 +171,15 @@ class RadiativeTransfer3D:
             q_dn[:, :, k] = q_dn[:, :, k + 1] * e[:, :, k] + dS[:, :, k] * phi[:, :, k]
         qsum = q_up + q_dn
         qdif = q_up - q_dn                                     # I_up - I_dn (S cancels on the shared column)
-        # column derivative d(q_up - q_dn)/dz (2nd order on the stretched grid; one-sided at the ends)
+        # column derivative d(q_up - q_dn)/dz: 3-point Lagrange (2nd order on the stretched grid); at the top
+        # one-sided 3-point; at the bottom that of the level above (the diffusion condition makes q_up[1] = q_up[0]
+        # in thick layers, so the one-sided difference kept only half of div F in the bottom cell)
         dqd = xp.empty_like(qdif)
-        dqd[:, :, 1:-1] = (qdif[:, :, 2:] - qdif[:, :, :-2]) / self.z2
-        dqd[:, :, 0] = (qdif[:, :, 1] - qdif[:, :, 0]) / self.hz[0]
-        dqd[:, :, -1] = (qdif[:, :, -1] - qdif[:, :, -2]) / self.hz[-1]
+        c0, c1, c2 = self.lw
+        dqd[:, :, 1:-1] = c0 * qdif[:, :, :-2] + c1 * qdif[:, :, 1:-1] + c2 * qdif[:, :, 2:]
+        dqd[:, :, 0] = dqd[:, :, 1]
+        t0, t1, t2 = self.lw_top
+        dqd[:, :, -1] = t0 * qdif[:, :, -3] + t1 * qdif[:, :, -2] + t2 * qdif[:, :, -1]
         jms = xp.zeros_like(S)                                                     # J - S per bin, original grid
         divF = xp.zeros_like(S)                                                    # div F_b / (4 pi)
         for f, g in enumerate(self._ungather):
@@ -198,14 +212,16 @@ class RadiativeTransfer3D:
             S_c = xp.ascontiguousarray(S, dtype=xp.float64)
             out = xp.empty((self.nx, self.ny), dtype=xp.float64)
             _launch(_module().get_function("rt_vint"), self.nx * self.ny,
-                    (chi_c, S_c, xp.ascontiguousarray(self.hz.reshape(-1)), out, np.int32(chi_c.shape[0]),
+                    (chi_c, S_c, xp.ascontiguousarray(self.hz.reshape(-1)),
+                     xp.ascontiguousarray(tau_top_vert, dtype=xp.float64), out, np.int32(chi_c.shape[0]),
                      np.int32(self.nz), np.int32(self.nx), np.int32(self.ny)))
             return out
         dtau = _log_mean(xp, chi[:, :-1], chi[:, 1:]) * self.hz        # as the GPU 'interval' (chi exponential)
         e = xp.exp(-dtau)
         phi = xp.where(dtau > 1.0e-6, -xp.expm1(-dtau) / xp.maximum(dtau, 1.0e-300), 1.0 - 0.5 * dtau)
         dS = S[:, 1:] - S[:, :-1]
-        q = -dS[:, 0] / xp.maximum(dtau[:, 0], 1.0e-300)
+        q = xp.maximum(-dS[:, 0] / xp.maximum(dtau[:, 0], 1.0), -S[:, 0])        # bottom as in solve()
         for k in range(1, self.nz):
             q = q * e[:, k - 1] - dS[:, k - 1] * phi[:, k - 1]
-        return xp.sum(q + S[:, -1], axis=0)
+        # through the isothermal column above the top (tau_top): I = S_top + q exp(-tau_top) (it was left out)
+        return xp.sum(q * xp.exp(-tau_top_vert) + S[:, -1], axis=0)

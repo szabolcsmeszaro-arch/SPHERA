@@ -76,7 +76,7 @@ extern "C" __global__ void rt_sweep(const double* chi, const double* S, const do
     double s_cur = shear_sample(Sb + pl, ix, iy, ox[1], oy[1], fxk[1], fyk[1], nx, ny);
     double e, phi, dtau;
     interval(c_prev, c_cur, hz[0], m, &e, &phi, &dtau);
-    double q = -(s_cur - s_prev) / fmax(dtau, 1.0e-300);       // diffusion at the bottom
+    double q = fmax(-(s_cur - s_prev) / fmax(dtau, 1.0), -s_prev);   // diffusion at the bottom: dS/dtau over at least unit optical depth, I_up >= 0
     qs[col] = q;
     for (int k = 1; k < nz; ++k) {
         if (k > 1) {
@@ -111,16 +111,24 @@ extern "C" __global__ void rt_sweep(const double* chi, const double* S, const do
         qs[ik] = qup + qdn;
         qd[ik] = qup - qdn;
     }
-    // column derivative of q_up - q_dn (in place, keeping the original neighbours in registers)
+    // column derivative of q_up - q_dn (in place, keeping the original neighbours in registers): 3-point Lagrange
+    // (rt.py), one-sided 3-point at the top, at the bottom that of the level above
+    double qkm2 = 0.0;
     double qkm1 = qd[col];
     double qk = qd[pl + col];
-    qd[col] = (qk - qkm1) / hz[0];
     for (int k = 1; k < nz - 1; ++k) {
         double qp = qd[(long long)(k + 1) * pl + col];
-        qd[(long long)k * pl + col] = (qp - qkm1) / z2[k - 1];
-        qkm1 = qk; qk = qp;
+        double h1 = hz[k - 1], h2 = hz[k];
+        qd[(long long)k * pl + col] = -h2 / (h1 * (h1 + h2)) * qkm1 + (h2 - h1) / (h1 * h2) * qk
+                                      + h1 / (h2 * (h1 + h2)) * qp;
+        qkm2 = qkm1; qkm1 = qk; qk = qp;
     }
-    qd[(long long)(nz - 1) * pl + col] = (qk - qkm1) / hz[nz - 2];
+    {
+        double a1 = hz[nz - 3], a2 = hz[nz - 2];
+        qd[(long long)(nz - 1) * pl + col] = a2 / (a1 * (a1 + a2)) * qkm2 - (a1 + a2) / (a1 * a2) * qkm1
+                                             + (2.0 * a2 + a1) / (a2 * (a1 + a2)) * qk;
+    }
+    qd[col] = qd[pl + col];
 }
 
 // B: vertical optical depth of every bin from the top, tau_v[b, k, ix, iy]
@@ -191,7 +199,7 @@ extern "C" __global__ void rt_flux(const double* flux_s, const int* uox, const i
 
 // E: emergent intensity I(mu = 1) at the top summed over bins (images): one thread per column, the same upward
 // sweep as rt.vertical_intensity, without (bin, cell) temporaries
-extern "C" __global__ void rt_vint(const double* chi, const double* S, const double* hz, double* out,
+extern "C" __global__ void rt_vint(const double* chi, const double* S, const double* hz, const double* ttop, double* out,
                                    int nb, int nz, int nx, int ny)
 {
     long long col = (long long)blockIdx.x * blockDim.x + threadIdx.x;
@@ -203,12 +211,12 @@ extern "C" __global__ void rt_vint(const double* chi, const double* S, const dou
         const double* s = S + (long long)b * nz * pl + col;
         double e, phi, dtau;
         interval(c[0], c[pl], hz[0], 1.0, &e, &phi, &dtau);
-        double q = -(s[pl] - s[0]) / fmax(dtau, 1.0e-300);
+        double q = fmax(-(s[pl] - s[0]) / fmax(dtau, 1.0), -s[0]);       // bottom as in rt_sweep
         for (int k = 1; k < nz; ++k) {
             interval(c[(long long)(k - 1) * pl], c[(long long)k * pl], hz[k - 1], 1.0, &e, &phi, &dtau);
             q = q * e - (s[(long long)k * pl] - s[(long long)(k - 1) * pl]) * phi;
         }
-        acc += q + s[(long long)(nz - 1) * pl];
+        acc += q * exp(-ttop[(long long)b * pl + col]) + s[(long long)(nz - 1) * pl];   // through tau_top
     }
     out[col] = acc;
 }
@@ -271,7 +279,7 @@ extern "C" __global__ void rts_sweep(const double* chi, const double* S, const d
         double c1 = shear_sample(chib + pl, ix, iy, uxo[1], uyo[1], uxf[1], uyf[1], nx, ny);
         double s1 = shear_sample(Sb + pl, ix, iy, uxo[1], uyo[1], uxf[1], uyf[1], nx, ny);
         interval(c_prev, c1, s[1] - s[0], 1.0, &e, &phi, &dtau);
-        q = -(s1 - s_prev) / fmax(dtau, 1.0e-300);                   // diffusion at the bottom
+        q = fmax(-(s1 - s_prev) / fmax(dtau, 1.0), -s_prev);           // diffusion at the bottom: dS/dtau over at least unit optical depth, I_up >= 0
     } else {
         q = dd[(long long)k0 * pl + col] - s_prev;                        // turning point: I_up = I_dn
     }
@@ -287,19 +295,31 @@ extern "C" __global__ void rts_sweep(const double* chi, const double* S, const d
         c_prev = c_k; s_prev = s_k;
     }
     FO[((long long)f * nb + b) * pl + col] = q + s_prev;
-    // dI/ds along both halves (s increasing upward), in place
+    // dI/ds along both halves (s increasing upward), in place: 3-point Lagrange (rt_spherical.lagrange3; the
+    // spacing next to a tangent ray's turning level has a fixed ratio), one-sided 3-point at the top, at k0 that of
+    // the level above
     double* arrs[2] = {du, dd};
     for (int a = 0; a < 2; ++a) {
         double* I = arrs[a];
+        if (nz - k0 < 3) {
+            double d = (I[(long long)(k0 + 1) * pl + col] - I[(long long)k0 * pl + col]) / (s[k0 + 1] - s[k0]);
+            I[(long long)k0 * pl + col] = d; I[(long long)(k0 + 1) * pl + col] = d;
+            continue;
+        }
+        double ikm2 = 0.0;
         double ikm1 = I[(long long)k0 * pl + col];
         double ik = I[(long long)(k0 + 1) * pl + col];
-        I[(long long)k0 * pl + col] = (ik - ikm1) / (s[k0 + 1] - s[k0]);
         for (int k = k0 + 1; k < nz - 1; ++k) {
             double ip = I[(long long)(k + 1) * pl + col];
-            I[(long long)k * pl + col] = (ip - ikm1) / (s[k + 1] - s[k - 1]);
-            ikm1 = ik; ik = ip;
+            double h1 = s[k] - s[k - 1], h2 = s[k + 1] - s[k];
+            I[(long long)k * pl + col] = -h2 / (h1 * (h1 + h2)) * ikm1 + (h2 - h1) / (h1 * h2) * ik
+                                         + h1 / (h2 * (h1 + h2)) * ip;
+            ikm2 = ikm1; ikm1 = ik; ik = ip;
         }
-        I[(long long)(nz - 1) * pl + col] = (ik - ikm1) / (s[nz - 1] - s[nz - 2]);
+        double a1 = s[nz - 2] - s[nz - 3], a2 = s[nz - 1] - s[nz - 2];
+        I[(long long)(nz - 1) * pl + col] = a2 / (a1 * (a1 + a2)) * ikm2 - (a1 + a2) / (a1 * a2) * ikm1
+                                            + (2.0 * a2 + a1) / (a2 * (a1 + a2)) * ik;
+        I[(long long)k0 * pl + col] = I[(long long)(k0 + 1) * pl + col];
     }
 }
 

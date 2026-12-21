@@ -215,7 +215,8 @@ class RunConfig:
     relax_structure_tol: float = 0.002      # box: <T> on tau surfaces steady within this x T (halves; drift 2 x this)
     relax_trend_sigma: float = 2.5          # noise limit [sigma] of the Teff-trend and <T>(tau) tests (the other
                                             # steadiness tests: 2 sigma; 2.5 since 2026-12-21, before 2)
-    relax_entropy_tol: float = 0.001        # box: deep and minimum mean entropy steady within this x s (halves;
+    relax_entropy_tol: float = 0.008        # box: deep and minimum mean entropy steady within this x the entropy jump
+                                            # s_deep - s_min (0.001 x s until 2026-12-21; same for the Sun) (halves;
                                             # drift 2 x this)
     relax_vrms_tol: float = 0.05            # v_rms steady within this fraction (halves; drift 2 x this)
     relax_pmode_tol: float = 0.03           # box: rms of the mean surface v_z (in the louder half of the window)
@@ -224,11 +225,18 @@ class RunConfig:
     relax_mass_tol: float = 0.001           # mass change over the window
     relax_radius_tol: float = 0.01          # star in a box: R* steady within this fraction
     relax_frame_stride: int = 1             # relaxation pages with every n-th frame (0 = none)
+    # extra diagnostic movies (box in a star; viz_extra.py): optical-depth tomography, 3D cutaway + tau=1 relief,
+    # time-height Hovmöller wave/flux evolution, and 2D T - log tau phase density, drawn every n-th frame (0 = off)
+    extra_movies_stride: int = 1
     frame_width: int = 1600         # [px] size of the PNG frames = size of the video (even numbers, for H.264)
     frame_height: int = 900         # [px]
     video_fps: int = 12             # frames per second of the MP4
     video_crf: int = 20             # H.264 constant rate factor: 0 = lossless, 18 ~ visually lossless, 23 = ffmpeg default, 51 = worst
     frame_workers: int = 2          # background processes drawing the PNG frames (0 = draw in the main process)
+    # encode the videos while the run goes on (viz.VideoStreams: one ffmpeg process per video, fed every new frame;
+    # video_parts/<video>.partNNN.mp4 grows during the run, the parts of all sessions are joined at the end);
+    # False: all videos are encoded from the PNG frames at the end of the run, as before 2026-12-21
+    video_streaming: bool = True
     use_gpu: bool = True
     run_name: str = "sun_64"
     # SPHERA folder (input data: gfall08oct17.dat, exomol_data/, physics_data/)

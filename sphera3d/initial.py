@@ -186,6 +186,8 @@ def build_initial_stratification(ref, eos_solver, eos_tab, z_centers, dz_cells, 
         a function of rho (on the chosen adiabat)."""
         e_fn = e_k if callable(e_k) else (lambda r: e_k)
         lo, hi = np.log10(r_guess) - 2.0, np.log10(r_guess) + 2.0
+        if callable(e_k):          # on the adiabat: stay inside its density range (e_adiabat raises outside it; the
+            lo, hi = max(lo, float(lr_ad[0])), min(hi, float(lr_ad[-1]))   # bracket probed beyond, until 2026-12-21)
         for _ in range(80):
             mid = 0.5 * (lo + hi)
             r = 10.0 ** mid

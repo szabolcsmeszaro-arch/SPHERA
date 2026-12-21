@@ -32,7 +32,7 @@ point mass M_point = M - (gas mass of the starting model) for the unresolved cor
 realistic fraction of the stellar mass) and its gravity follows mass redistribution and mass loss.
 
 Boundaries (ghost cells, all six faces): density extrapolated with the background density ratio (then floored),
-e copied, tangential velocities copied, normal velocity copied if outward and set to 0 if inward (no inflow).
+e copied, tangential velocities copied, normal velocity copied if outward and mirrored if inward (no inflow).
 Floors: rho >= rho_floor, e >= e(rho, T_floor); the mass and energy they add are counted.
 """
 
@@ -228,8 +228,10 @@ class HydroGlobal:
                     rho[ig] = xp.maximum(rho[ie] * ratio, self.rho_floor)
                     e[ig] = e[ie]
                     for b in range(3):
-                        if b == a:
-                            v[b][ig] = xp.minimum(v[b][ie], 0.0) if side == 0 else xp.maximum(v[b][ie], 0.0)
+                        if b == a:          # outward: copied (open); inward: mirrored (no inflow - v = 0 in the
+                            # ghost left a rarefaction at the face that drew gas in at about half the edge speed;
+                            # until 2026-12-21)
+                            v[b][ig] = -xp.abs(v[b][ie]) if side == 0 else xp.abs(v[b][ie])
                         else:
                             v[b][ig] = v[b][ie]
         return rho, vx, vy, vz, e

@@ -16,11 +16,13 @@ Outputs in `sphera3d/runs/<run_name>/`:
 | file | content |
 |---|---|
 | `png/frame_NNNNN.png` | `n_frames` progress frames evenly spaced in time, the first at t = 0 and the last at the end of the run (intensity map, T slice + velocities, v_z map, Teff(t), v_rms(t)); the title gives the time, the current and the input Teff, and two lines with the input parameters (Teff, log g, [M/H], [alpha/M], [C/M], [O/M] if set, v_micro, solar mixture; grid, numerics, radiative transfer, opacity bins, bottom entropy) |
-| `<run_name>.mp4` | video assembled from all frames (H.264 through the `imageio-ffmpeg` bundled ffmpeg) |
+| `<run_name>.mp4` | video of all frames (H.264 through the `imageio-ffmpeg` bundled ffmpeg), encoded while the run goes on (`video_streaming`, below) |
+| `video_parts/<video>.partNNN.mp4` | the videos while the run goes on: one part per run session (a restart adds one), playable while it grows; joined into the final videos at the end (`.frames`: the frames each part holds) |
 | `snapshots/snap_XXXXXXXs.npz` | full state `snapshots_per_turnover` (4) times per convective turnover (rho, v, e, T, P, history, open-bottom P_bot) - also restart files: `run_3d(cfg, restart_from=...)` |
 | `summary.json` | final Teff (time average over the last `teff_average_fraction` of the run, with its standard deviation), the relaxation report (`relaxation`), run info |
 | `png_relax/relaxP_NNNNN.png` | relaxation pages drawn with the frames (P = 1..3 box in a star, 1..2 star in a box; at most 3 x 2 panels each): how the quantities that decide whether the model is relaxed evolve (see "Relaxation" below) |
 | `<run_name>_relaxP.mp4` | one video per relaxation page |
+| `png_extra/{tomo,cube,hov,phase}_NNNNN.png`, `<run_name>_{tomography,cutaway3d,hovmoller,T_tau_phase}.mp4` | extra diagnostic movies (box in a star, `viz_extra.py`; every `extra_movies_stride`-th frame) |
 | `<run_name>_3d_average.mod` / `.atm` | MARCS and ATLAS9 files of the averaged 3D model (see "1D model atmosphere files" below) |
 | `<run_name>_structure_1d_vs_3d.png` | page 1 of the 1D PDF (atmospheric structure and geometry) with the averaged 3D model drawn over the 1D reference model (see "1D vs 3D structure plot" below) |
 | `run.log` | console log |
@@ -28,10 +30,12 @@ Outputs in `sphera3d/runs/<run_name>/`:
 `example_3d.py` finds the SPHERA folder from its own location (as `example.py` does), so it runs from any
 working directory; `output_dir` (None = `sphera3d/runs`) sets where the run folders go.
 
-Re-using a `run_name`: a fresh run deletes the folder's old `png/frame_*.png`, `png_relax/relax*_*.png` and `snapshots/snap_*.npz`
-(other files are left alone) and starts a new `run.log`; `<run_name>.mp4` and `summary.json` are replaced when the
-run finishes. A restart (`restart_from=...`) keeps everything and numbers its frames after the highest existing one
-(delete the frames drawn after the restart snapshot's time first, or the video repeats them).
+Re-using a `run_name`: a fresh run deletes the folder's old `png/frame_*.png`, `png_relax/relax*_*.png`,
+`png_extra/*_*.png`, `video_parts/*.partNNN.mp4*` and `snapshots/snap_*.npz` (other files are left alone) and starts a
+new `run.log`; the videos and `summary.json` are replaced when the run finishes. A restart (`restart_from=...`) keeps
+everything and numbers its frames after the highest existing one (delete the frames drawn after the restart
+snapshot's time first, or the video repeats them; the streamed parts then no longer match the frames on disk, and
+the videos are encoded from the PNG frames at the end, as below).
 
 Frame and video settings (`RunConfig`, all set in `example_3d.py`): `frame_width` x `frame_height` [px] is the size of
 the PNGs and of the video (even numbers; the panel layout scales with the size), `video_fps` the frame rate and
@@ -40,6 +44,21 @@ the PNGs and of the video (even numbers; the panel layout scales with the size),
 written, evenly spaced from t = 0 to the end of the run (both included); each becomes one video frame, so the video
 lasts n_frames / video_fps s. A restart continues the same schedule. Setting `n_frames = None` falls back to the
 older `png_every` (a frame every so many seconds of stellar time, automatic: 30 s x f_t).
+
+Streaming videos (`video_streaming = True`, default since 2026-12-21; `viz.VideoStreams`): every video - the frames,
+the relaxation pages and the four extra movies, 8 for a box in a star, 3 for a star in a box - has its own ffmpeg
+process that stays open during the run. Each finished frame (in order) is decoded by a background thread and piped
+to it as raw pixels (libx264 preset medium, `video_crf`, look-ahead 10 frames). Each run session writes
+`video_parts/<video>.partNNN.mp4`, a fragmented MP4 that can be played while it grows; the newest ~14 frames are
+still in the encoder. At the end (also when the run is stopped or fails) the parts are finished and joined, without
+re-encoding, into `<run_name>*.mp4`, provided they hold exactly the PNG frames on disk; otherwise (a part not
+finished, frames deleted or redrawn between sessions) that video is encoded from the PNG frames, as with
+`video_streaming = False`. Cost: ~25 ms of CPU per frame and video in the ffmpeg processes and ~30 ms of PNG
+decoding (1920 x 1080) in the background thread, which slowed a pure-Python main thread by 4% even when it never
+paused; the GPU-bound simulation does not wait for either, and the end of the run no longer spends minutes on the
+videos (1200 frames x 4 videos at 1920 x 1080: ~4.5 min before; at 3840 x 2160 ~15-18 min). Re-encoding every video
+after every new frame instead would cost CPU time growing with the square of the number of frames (600 frames x 4
+videos at 1920 x 1080: ~11 h) and could not keep up.
 
 Performance (GPU): the radiative transfer and the hydro step run as fused CUDA kernels (`gpu_rt.py`,
 `gpu_hydro.py`) that follow the array code expression for expression (agreement to rounding, ~1e-16 per step;
@@ -161,7 +180,9 @@ Every length and time of the set-up that was chosen for the Sun is, by default (
   5782 +- 12 K with the new top, 5780 +- 11 K with the old; the 1D average covers log tau -7.55 to +7.35. A top
   at log tau -9 was tried and failed: its thinnest cells evacuated. The high top needs enough vertical cells: if
   the cells at the top would be more than 0.75 H_p high (for the Sun nz < 48), the automatic top is lowered until
-  they are not, with a warning (Sun, nz = 32: top 0.82 Mm instead of 1.17 Mm, log tau ~ -6.1; the 3D model then
+  they are not, with a warning (checked on the final grid, including the nz > 64 shaping, since 2026-12-21; a top
+  already below the old 3.7 H_p top, e.g. limited by the curvature, is not changed - it was raised before)
+  (Sun, nz = 32: top 0.82 Mm instead of 1.17 Mm, log tau ~ -6.1; the 3D model then
   covers log tau_Ross -5.35 to +7.35 and the 1D files take the layers above from the 1D model). With ~1 H_p
   cells at the top the upper atmosphere, cooling and contracting in the first minutes, collapsed: the top layer
   emptied and a 32^3 Sun left the tables after 140 s (with an open or a closed-for-inflow top alike). With the
@@ -281,14 +302,27 @@ Freytag et al. 2012; E = rho (e + v^2/2), e includes ionisation and dissociation
 * Alternative scheme, `hydro_scheme = "weno5"` (`example_3d.py`; default `"muscl"`, the scheme above; box in a
   star only - the star-in-a-box model always uses MUSCL-Hancock): fifth-order WENO-Z reconstruction of the
   primitive variables (Jiang & Shu 1996; Borges et al. 2008, with the exponent-2 weights of Castro, Costa & Don
-  2011), the low-dissipation HLLC-LM Riemann solver (Fleischmann, Adami & Adams 2020: the outer wave speeds of
-  HLLC are scaled by phi = sin(min(1, Ma/0.1) pi/2), which removes the excess acoustic dissipation of HLLC at the
-  low Mach numbers of most of the convection zone and is plain HLLC above Mach 0.1), and third-order
+  2011; in z with coefficients for the stretched grid - candidate stencils and optimal weights from the actual
+  cell sizes, `hydro_weno.weno_z_coefficients`, equal to the uniform ones where the cells are equal; the uniform
+  coefficients used until 2026-12-21 gave 2nd-3rd order where the cells change size: 4-20x the error of the exact
+  reconstruction on the 64^3 and 32^3 Sun grids; optimal weights there 0.04-0.65, all positive), a low-Mach HLLC Riemann solver ("HLLC-LM"; plain HLLC above Mach 0.1: between the outer waves the HLLC
+  star flux of the upwind side of the contact, with only the star pressure in the momentum and energy fluxes
+  brought towards the mean, p*_LM = p_mean + phi (p*_HLLC - p_mean), phi = sin(min(1, Ma/0.1) pi/2): this removes
+  the excess velocity-jump dissipation rho c (u_L - u_R) of HLLC at the low Mach numbers of most of the
+  convection zone while the mass flux keeps the pressure dissipation ~ (p_L - p_R) / 2c that couples pressure and
+  velocity and damps checkerboard modes. Until 2026-12-21 the HLLC-LM of Fleischmann, Adami & Adams 2020 was
+  used, phi scaling the outer wave speeds; at phi -> 0 its mass flux pointed up the pressure gradient (a pressure
+  jump at rest: F_rho = -dp^2 / 4 rho c^3) and left pressure checkerboards undamped at u = 0. Checked: the three
+  code paths agree (Numba = NumPy exactly, CUDA within 1e-11), plain HLLC is reproduced above Mach 0.1 to 3e-11,
+  and a pressure jump at rest now gives F_rho = dp / 2c; 32^3 Sun, 6 min: Teff 5503 vs 5506 K, v_rms 2.89 vs
+  2.91 km/s, Nyquist (checkerboard) share of the pressure fluctuations max 1.0% vs 1.4%), and third-order
   strong-stability-preserving Runge-Kutta time stepping (Shu & Osher 1988; Gottlieb & Shu 1998) with Q_rad held
   fixed over the step. Same equations, grid, time-step rule, boundaries and well balancing: in z the pressure is
   reconstructed as its deviation from discrete hydrostatic equilibrium around each cell, so a hydrostatic box
   stays at rest (tested: |v|/c_s ~ 1e-13 after 200 steps, as with MUSCL). The ghost cells (whose five-cell stencil
-  leaves the grid) and any face state with rho, P <= 0 or e below the floor use first-order states. The fused GPU
+  leaves the grid) and any face state with rho or P below 0.1 x the cell's (the MUSCL face floor, `FACE_FLOOR`; until
+  2026-12-21 only rho, P <= 0: a small positive density undershoot gave a face sound speed far above the cell's and
+  broke the CFL step) or e below the floor use first-order states. The fused GPU
   kernels (`gpu_hydro_weno.py`) agree with the array code (`hydro_weno.py`; on the CPU `cpu_numba.py` follows the GPU kernels) to 2e-15.
   Test, Sun 64^3 with the defaults otherwise, 60 min (Teff and velocities averaged over the last 30 min):
 
@@ -333,10 +367,30 @@ Freytag et al. 2012; E = rho (e + v^2/2), e includes ionisation and dissociation
     model's hydrostatic ghost pressure, i.e. the column mass; floored at P_bot / 2), uniform total pressure across
     the layer: a column whose flow speeds up gets a lower ghost pressure, which brakes it, and the mean momentum
     flux <rho v_z^2> is accounted for;
-  - inflows (v_z > 0 in the bottom cell) enter on the inflow adiabat at that pressure (rho and e = e_adiabat(rho)
-    solved together: fixed entropy), at rest horizontally; outflows keep the bottom cell's e and v_x, v_y;
-  - the mass flux is continued, not the velocity: (rho v_z)_ghost = (rho v_z)_bottom cell (x 0.9 for inflows),
-    minus its horizontal mean (zero net mass flux through the bottom; radial damping stays on);
+  - inflows (v_z > 0 in the bottom cell) enter on the inflow adiabat at that pressure, P(rho, e_ad(rho)) = P_want
+    solved for rho by Newton's method in log rho (6 steps; fixed entropy), at rest horizontally; outflows keep the
+    bottom cell's e and v_x, v_y. (Until 2026-12-21 two fixed-point passes rho <- HSE(P, e), e <- e_ad(rho), which
+    contract only by Gamma - 1 ~ 2/3 per pass and left the inflow off the adiabat, more so after a re-centring
+    changed P_bot; the inflow e at the ghost levels, `e_in`, now also follows P_bot at a re-centring);
+  - the mass flux is continued, not the velocity: m = (rho v_z) of the bottom cell (x 0.9 for inflows); inflows and
+    outflows are then scaled separately to the smaller of their totals, so the net mass flux through the bottom is
+    zero, no column changes direction and no flux is amplified (with a balanced bottom layer both continue at 0.9;
+    radial damping stays on). Scaling both to the mean of the totals (2026-12-21 morning) amplified weak inflows:
+    after a re-centring upwards the new bottom layers are at rest while the downflows still arrive, the few inflow
+    columns got a huge ghost mass flux, and its shock heated a bottom cell beyond the tables (Arcturus 64^3 stopped
+    at 12.8 d; replayed from the 11.9 d snapshot with the same 43,708 km shift at 12.79 d it crashed 790 steps
+    after the shift, and with the smaller total it ran on to 13.8 d with the bottom cells <= 16,640 K). The ghost's
+    total pressure uses its own ram pressure, P + mg^2 / rho_g = P_bot (2 passes; the bottom cell's rho v^2 before).
+    (Until 2026-12-21 the layer mean was subtracted: the damped inflows made it negative, every column moved up by
+    0.1 x the inflow total / N_xy, and weak outflows became ghost inflows carrying the outflows' e and v_x, v_y);
+  - re-centring upwards (photosphere below z = 0, structure shifted up): the new layers below the old bottom are
+    horizontally uniform and at rest, on the old bottom layers' quadratic ln <P + rho v_z^2>(z) continued down, in
+    hydrostatic equilibrium with it (rho = -dP/dz / g, e from the EOS), and P_bot comes from the same fit at the
+    ghosts' old heights. Before 2026-12-21 each column continued its own bottom-layer density with the inflow
+    adiabat's e (overpressure spikes in dense downflow columns). Test, 32^3 Sun restarted at 6 min with a forced
+    85 km upward shift: box mass over the next 4 min within 0.2-0.3% of a run without the shift (no-shift control
+    -0.03%, shifted -0.26%); uniform layers on the adiabat or with the mean density continued, with P_bot refitted
+    through them, gave +1.5% and +1.7% (the refit, extrapolated 2 cells down, amplified their mismatch ~3x);
   - no bottom heating layer (the inflows bring the energy). P_bot fixes the column mass and so the height of the
     photosphere; re-centring (default on) shifts the structure as for the closed bottom, so the photosphere stays in
     the fine cells (without it the 64^3 Sun with alpha 2.0 settled with tau_Ross = 1 at z = +183 km, in 45-55 km
@@ -490,7 +544,8 @@ changes steeply between cells)
 
 (the linear-source-function integral of Olson & Kunasz 1987), which stays accurate in the deep layers where I
 and S nearly cancel. Boundary conditions: diffusion at the bottom (q = -dS/dtau, the diffusion approximation;
-Mihalas 1978); at the top the unresolved overlying atmosphere radiates inward
+Mihalas 1978; dS/dtau over at least unit optical depth and I_up >= 0, since 2026-12-21 - -dS/dtau alone diverged
+where the bottom interval is optically thin, a thin bin or a shallow box); at the top the unresolved overlying atmosphere radiates inward
 I- = S_top (1 - exp(-tau_top / mu)), tau_top = chi_top H_p (isothermal column).
 
 Radiative heating (energy equation source), two equivalent forms blended per bin:
@@ -502,13 +557,19 @@ Radiative heating (energy equation source), two equivalent forms blended per bin
 Both are exact for the exact intensity, but with a linear source function and cells of Delta tau >> 1 (the deep
 layers have 10^3 - 10^6 per cell) the J - S form is wrong by a factor ~Delta tau (test: Delta tau_cell = 50 gives
 37x the exact heating), while the flux divergence stays exact (cf. Voegler et al. 2004, 2005).
+The column derivative d(q_up - q_dn)/dz is the 3-point Lagrange derivative (2nd order on the stretched grid, whose
+neighbouring cells differ by up to ~30%; one-sided 3-point at the top); in the bottom cell it is that of the cell
+above: the diffusion condition makes q_up[1] = q_up[0] in thick layers, so a one-sided difference there kept only
+the q_dn half of div F (until 2026-12-21; the interior used (f_k+1 - f_k-1)/(z_k+1 - z_k-1)).
 
 Emergent flux at the top: F = 4 pi sum_b sum_rays(up) w mu I+ - (incoming), and
 **Teff = [ <F_top> (1 + z_top/R1)^2 / sigma ]^(1/4)**, horizontally averaged; the reported Teff is the time
 average over the last `teff_average_fraction` (50%) of the run.
 
 Stiffness: the gas in the photosphere radiates faster than the hydro time step (dt lambda > 1, lambda = 4 pi sum_b
-k_b dB_b/dT / (rho c_v), the cell's own radiative cooling rate). k_b is the part of the cell's emission that leaves
+k_b dB_b/dT / (rho c_v), the cell's own radiative cooling rate; dB_b/dT and 1/c_v = dT/de are the slopes of the
+Planck and EOS tables' interpolants - forward differences over 1e-3 T and 1e-3 (e + e_off) vanished at and beyond
+the hot ends of the tables, which switched the relaxation off for exactly the overheated cells, until 2026-12-21). k_b is the part of the cell's emission that leaves
 it, chi_b (1 - exp(-chi_b dz)) / (chi_b dz); below the surface (optical depth tau_a above the cell in that bin,
 weight 1 - exp(-tau_a / 0.3)) it is limited to the diffusion to the neighbours, (2 / (3 chi_b)) (1/dx^2 + 1/dy^2 +
 1/dz^2), as in the star-in-a-box model. (Until 2026-12-20 the box used the escape term alone, which tends to 1/dz in
@@ -522,7 +583,13 @@ energy is therefore implicit in each cell's temperature, energy-consistently (`r
 H = rho* (e* - e^n) / dt, and then the cell receives dt Q_eff with Q_eff = (Q - dt lambda H) / (1 + dt lambda) -
 backward Euler on the whole internal-energy equation, rho (e^{n+1} - e^n) = dt (H + Q) / (1 + dt lambda), whose
 steady state is H + Q = 0: the gas radiates exactly what the flow brings, and the radiated flux (Teff) equals the
-flux the convection supplies. A perturbation decays by (1 - b) / (1 + dt lambda) per step.
+flux the convection supplies. A perturbation decays by (1 - b) / (1 + dt lambda) per step. lambda is computed with
+the start-of-step density rho^n; the update uses lambda rho^n / rho* for the gas of density rho* it acts on (with
+lambda itself a cell drained by the flow within the step, rho* << rho^n, moved towards its radiative equilibrium by
+rho^n / rho* times too much; until 2026-12-21). Cooling stops at e(T_floor, rho*) and heating at e(T_ceil, rho*)
+within the step (only the sign was limited before, from the temperature before dt Q_eff was added). A small O(dt)
+residual remains in a fluctuating flow: <lambda rho* (e^{n+1} - e^n)> is not zero, so the ray-traced heating and the
+energy actually removed differ at second order in the time step.
 
 Until 2026-12-20 the code applied Q / (1 + dt lambda) during the hydro step, leaving the flow's heating out of the
 implicit step. Its steady state is Q = -(1 + dt lambda) H: the radiation computed from the temperature structure
@@ -613,7 +680,12 @@ surface angles (w_GL (R1/r)^2 mu_s/mu), then the smallest correction that integr
 [mu_min(r), 1] (the change of variables is singular as mu -> 0 below the surface: with 2 angles it gave K/J = 0.38
 instead of 1/3 at r/R1 = 0.93, +15% deep diffusive flux; now 0.333-0.335 at every level), tangent rays by the
 trapezoid rule on [0, mu_min(r)], normalised so that J = S in an isotropic field. Heating rate (J - S and -div F along each ray, blended per bin) and emergent flux as
-in the plane-parallel solver; the flux at the top is converted to Teff with (r_top/R1)^2 as before.
+in the plane-parallel solver; dI/ds along each ray by the 3-point Lagrange derivative in the path coordinate s
+(since 2026-12-21: on a tangent ray s ~ sqrt(r - p) near its turning level, so the two spacings above it keep the
+ratio sqrt(2) - 1 at any resolution and the central difference had an O(dz^1/2) error there - for an intensity
+falling along the ray 14% at 64 levels and 4.5% at 512, now 1.2% and 0.15%). Differencing I = q + S rather than q
+and S separately loses ~log10(Delta tau) digits in thick layers: the rounding relative to the true heating is
+~1e-16 tau^2 / Delta tau, ~1e-11 at tau = 1e4, negligible in FP64, so it was left; the flux at the top is converted to Teff with (r_top/R1)^2 as before.
 
 Tests (`rt_spherical.py`, GPU kernels in `gpu_rt.py`, NumPy path for the CPU; the Numba CPU kernels in `cpu_numba.py` agree with it to rounding):
 
@@ -726,7 +798,8 @@ per ray, the flux divergence of a cell is the difference of I+ - I- between its 
 exactly the luminosity leaving the box (tested to 1e-16) - a centred difference would skip hot one-cell plumes at
 the surface. The temperature update is implicit in each cell's own temperature with the full Planck functions
 (safeguarded Newton on a bracket, as `rtsafe` in Press et al. 2007; heat capacity at the current temperature - a frozen one overshoots across the
-hydrogen ionisation): gas whose radiative time is below the time step (hot plumes at the surface, tenuous gas)
+hydrogen ionisation - from a step of 1e-3 (e + e_off); it was 1e-3 (|e| + e_off) until 2026-12-21, larger than
+e + e_off itself in cool molecular gas, where e ~ -e_off, which jumped across the H2 dissociation zone): gas whose radiative time is below the time step (hot plumes at the surface, tenuous gas)
 reaches radiative equilibrium within the step. Its coupling coefficient is the part of a cell's own emission that
 leaves the cell, 4 pi chi x escape probability (diffusion to the neighbours for cells deep inside opaque gas, but
 never more: a cell that is thin by itself loses its emission even below opaque gas). Energy conservation: the
@@ -816,15 +889,28 @@ pass their validators. The paths are printed at the end of the run and stored in
   pressure rho v_z^2 are averaged over surfaces of constant tau_Ross, then (equal weights) over the snapshots of
   the Teff averaging window (the second half of the run, `teff_average_fraction`; with `run_until_relaxed` the final
   test window). Teff is the 3D Teff, log g and the radius those of the run.
-* **Star in a box:** averages over spherical shells, with tau_Ross integrated radially inwards from the edge of the
-  box. R = radius of <tau_Ross> = 1, Teff = (L / 4 pi sigma R^2)^(1/4), log g = log(G M / R^2).
+* **Star in a box:** the <3D>_tau average along 512 radial rays (Fibonacci directions, samples every dx/2): tau_Ross
+  integrated inwards along each ray from the edge of the inscribed sphere, the structure averaged over the rays on
+  surfaces of constant tau, the convective flux the shell average at the rays' mean radius. R = radius of
+  <tau_Ross> = 1, Teff = (L / 4 pi sigma R^2)^(1/4), log g = log(G M / R^2). (Until 2026-12-21 tau came from the
+  shell average <kappa rho>, the mean of the columns' optical depths, which dense opaque columns dominate: in a
+  synthetic test with 25% dense patches R(tau = 1) came out 1.337 R against the columns' area-weighted 1.186 R;
+  the rays give 1.241 R, the rest from patches that radial rays cross obliquely.)
+* Box in a star with plane-parallel radiative transfer (log g >= 4): the files follow the MARCS plane-parallel
+  convention, as the 1D code's own models (they were always spherical until 2026-12-21).
 * Rosseland opacities from the opacity bins, calibrated against the 1D reference model's Rosseland opacity (as a
   function of the gas pressure). The files' depth grid is that of the 1D reference model between log tau_Ross
   -6 and +2.5, refined to steps of 0.25 between -5 and +2. Depth points that the 3D model does not cover come from
   the 1D reference model, joined to the 3D average at the edge (the covered range is given in the header); for the
   Sun the 3D model covers log tau_Ross ~ -7.5 to +7.4, i.e. the whole file. The 3D code
   has no radiation pressure: P_rad and g_rad are grey Eddington values, P_rad = (F/c)(tau + 2/3) (Mihalas 1978). The MARCS Pturb column holds <rho v_z^2>; Vconv and Fconv/F are the rms vertical (radial)
-  velocity and the convective (enthalpy + kinetic) flux of the 3D model.
+  velocity and the convective (enthalpy + kinetic) flux of the 3D model (box in a star: the Cartesian box's
+  F_conv is per unit area at R1, so the flux at r is F_conv (R1/r)^2, like F). P_turb is continued beyond the 3D
+  range at its end ratio to P_gas. RHOX (both files) is the hydrostatic column mass with the local gravity,
+  P_tot(top) / g(top) + int dP_tot / g(r), P_tot = P_gas + P_rad + P_turb, g(r) = g (R1/r)^2. (Before 2026-12-21:
+  (P_gas + P_turb) / g_surf in the ATLAS9 file - no P_rad - and (P_gas + P_rad) / g_surf + P_turb / g_surf in the
+  MARCS file; with the surface g both underestimate the column mass where g falls outwards, i.e. in extended
+  giants; P_turb dropped to 0 above the 3D range, F_conv was not scaled with (R1/r)^2.)
 * The second header line (MARCS) and the TITLE line (ATLAS9) say that the file is a 3D average, with the number of
   snapshots, their times and the log tau_Ross range covered by the 3D model.
 
@@ -856,9 +942,9 @@ independent samples, window / integrated autocorrelation time):
 |---|---|---|---|
 | Teff: no trend | Teff steady | same | `relax_teff_tol` x Teff (0.002); `relax_trend_sigma` (2.5) |
 | Teff: error of the mean | error of the mean Teff over the window | same | `relax_teff_error` x Teff (0.002) |
-| energy flux | window-averaged F_rad + F_enthalpy + F_kin of the horizontal planes = F_top at every height above the bottom heating layer (F_rad from the heating: dF_rad/dz = -<Q_rad>; F_enthalpy = <rho v_z h> - <rho v_z><h>, independent of the zero point of e) | L radiated = L supplied by the core; L steady | `relax_flux_tol` (0.05) |
+| energy flux | window-averaged F_rad + F_enthalpy + F_kin of the horizontal planes = F_top at every height above the bottom heating layer - open bottom: above the 3 cells next to the boundary, until 2026-12-21 also the heating-layer depth (F_rad from the heating: dF_rad/dz = -<Q_rad>; F_enthalpy = <rho v_z h> - <rho v_z><h>, independent of the zero point of e; spherical RT: F_top referred to R1, F_top (r_top/R1)^2 = sigma Teff^4 - the Cartesian box carries the flux at R1, the diluted top flux made F_rad too small in the convection zone and the test (r_top/R1)^2 stricter until 2026-12-21; the temperature-floor fraction of the radiated energy uses the same) | L radiated = L supplied by the core; L steady | `relax_flux_tol` (0.05) |
 | mean structure | <T> on surfaces of constant tau_Ross (log tau -4, -2, -1, 0, 1, 2; tau_Ross from the bins, calibrated as in export1d.py) steady | R* steady | `relax_structure_tol` x T (0.002), `relax_trend_sigma` (2.5); `relax_radius_tol` (0.01) |
-| entropy | mean entropy just above the heating layer (deep adiabat) and minimum of the mean entropy profile steady | - | `relax_entropy_tol` x s (0.001) |
+| entropy | mean entropy just above the heating layer (deep adiabat) and minimum of the mean entropy profile steady | - | `relax_entropy_tol` x the entropy jump s_deep - s_min (0.008; until 2026-12-21 0.001 x s, which depends on the EOS's arbitrary entropy zero point - the same for the Sun) |
 | velocities | v_rms and surface v_z,rms steady | v_rms steady | `relax_vrms_tol` (0.05) |
 | radial oscillation | rms of the horizontally averaged surface v_z, in the louder half of the window, <= tolerance x surface v_z,rms | - | `relax_pmode_tol` (0.03) |
 | mass | mass in the box changes by less than the tolerance over the window | same | `relax_mass_tol` (0.001) |
@@ -899,7 +985,9 @@ videos `<run_name>_relax1.mp4` ...; green bands mark the allowed ranges of the c
   minimum entropy (relative change, with the allowed band); the entropy jump.
 * last page (criteria): every criterion's value / allowed against time (log scale, 1 = limit) and the current status
   of each with its details.
-* star in a box, page 1: Teff (and the continuum-photosphere Teff); L radiated and L supplied by the core; R* and
+* star in a box, page 1: Teff (and the continuum-photosphere Teff); L radiated and L supplied by the core (the
+  core's supply over the step that ends at the history entry; NaN for the first step of a run or a restart, where
+  it was a lagged value and 0 before 2026-12-21); R* and
   R_c; v_rms; mass change since the start of the test window; turnovers with the turnover time.
 
 Test (Sun, 64^3, 8 bins, CPU): sampling costs nothing measurable (0.159 s per step with and without); a 5-min run is
@@ -921,7 +1009,7 @@ range of the 1D model; the 3D curves are cut to it:
   chi_Ross, RHOX, n_e. P_e, P_nuc and n_e of the 3D average come from the 1D code's EOS at the averaged T and P_gas.
 * The 3D code has no radiation pressure: the pressure panel shows the 3D turbulent pressure <rho v_z^2>
   (<rho v_r^2> for a star in a box) next to the 1D P_rad, and the 3D effective gravity is g(z) itself. RHOX of the
-  3D model is (P_gas + P_turb) / g.
+  3D model is the hydrostatic column mass of the exported model (see above).
 * Plane-parallel 1D model (log g >= 4): height above tau_Ross = 1 [km] and g - g_rad; spherical: extension
   (r - R1)/R1 and r. Heights of the 3D model are measured from its own <tau_Ross> = 1 surface.
 * chi_Ross of the 3D model is the bin Rosseland mean calibrated on the 1D model (as in the exported files), so it
@@ -930,6 +1018,38 @@ range of the 1D model; the 3D curves are cut to it:
   this version (they are now saved in `cache/reference_1d_*.npz`). With an older cache chi_Ross and RHOX are
   derived from the cached structure, and P_rad and g_rad are grey Eddington values ("(grey)" in the legend);
   deleting the `reference_1d_*.npz` file makes the next run recompute the 1D model and save them.
+
+## Smaller fixes (2026-12-21)
+
+* Relaxation diagnostics: F_rad(z) = F_top + the heating integrated from z to the top cell's centre, where F_top is
+  evaluated (it ran to the top edge, half a top cell too far).
+* Star in a box, outer boundary: the normal velocity of gas moving into the box is mirrored in the ghost cells
+  (it was set to 0, which left a rarefaction at the face that drew gas in at about half the edge speed).
+* Re-centring: the new layers at the top are floored at `RHO_FLOOR_REL` x the layer mean continued with the mean
+  scale height (a cold pocket's own small scale height made its density underflow; the density floor runs only in
+  the next step).
+* Opacity binning: the P -> tau_b mapping uses the monotonic envelope of the reference model's P_gas (a radiation
+  pressure inversion broke the interpolation); temperature rows without a converged EOS point take the nearest good
+  row (they kept NaN).
+* Table sizing (box in a star): the EOS and opacity tables also cover the mixing-length continuation of the 1D model
+  to 1.1 x the box bottom (the starting model; only the adiabatic continuation before, which is cooler at depth
+  where convection is inefficient). `rosseland_from_bins` uses the Planck table's analytic dB/dT (0 / 0 at its hot
+  end before); the starting model's density search on the inflow adiabat stays inside the adiabat's range.
+* `viz_extra.py`: columns that do not reach a tomography level are masked (NaN; they were clamped to the end cells);
+  the tomography's v_z,rms is sqrt(<v_z^2>) (it was the standard deviation); the Hovmoeller fluxes are normalised by
+  a running mean of F_top (5% of the history; the deep fluxes do not follow the surface's instantaneous F_top).
+* `compare1d.py`: the legacy chi_Ross fallback is tau |d ln tau / dz| / rho (d tau / dz on a grid of decades was
+  inaccurate).
+* `vertical_intensity` (images): the bottom as in the solver, and the emergent intensity through the isothermal
+  column above the top, S_top + q exp(-tau_top) (tau_top was left out; ~1e-6). `_planck_fraction_above`: 1 - the
+  Rayleigh-Jeans side for x = hc / (lambda k T) < 1 (the 200-term series converges slowly at high T), within 1e-8.
+* Checked, not changed: `_log_mean`'s Taylor branch (c0 + c1)/2 (1 - lr^2/12) is right (the log-mean over the
+  arithmetic mean is 1 - lr^2/12 + ...; 1/24 is the log-mean's own coefficient about the geometric mean); the
+  temperature-floor energy of a cell first refilled by the density floor is rho_new de, energy the floor adds.
+* Not changed: the relaxation's `relax_skip_turnovers` counts from the start of the run, not from the last
+  re-centring (the duration criterion is kept as it is); the global model's unused `GM_point` in `export_global`
+  (g enters only at the box edge and on the exported layers near the surface, where the enclosed mass is the whole
+  mass).
 
 ## Background
 
@@ -1008,7 +1128,7 @@ The 3D code takes all its microphysics from the 1D SPHERA code, unchanged:
 - **Chen, F., Cheung, M. C. M., Rempel, M., & Chintzoglou, G.** (2023), *ApJ* (arXiv:2301.07621) — Data-driven MURaM simulations; top boundary open for outflows and closed for inflows.
 - **Collet, R., Hayek, W., Asplund, M., Nordlund, Å., Trampedach, R., & Gudiksen, B.** (2011), *A&A*, 528, A32 — Scattering in opacity binning (scattering excluded from the optically thin part).
 - **Courant, R., Friedrichs, K., & Lewy, H.** (1928), *Math. Ann.*, 100, 32 — Courant (CFL) time-step condition.
-- **Fleischmann, N., Adami, S., & Adams, N. A.** (2020), *J. Comput. Phys.*, 423, 109762 — HLLC-LM: shock-stable HLLC with reduced low-Mach dissipation.
+- **Fleischmann, N., Adami, S., & Adams, N. A.** (2020), *J. Comput. Phys.*, 423, 109762 — HLLC-LM: shock-stable HLLC with reduced low-Mach dissipation. (Used until 2026-12-21; see the WENO5 scheme above.)
 - **Freytag, B., Steffen, M., Ludwig, H.-G., Wedemeyer-Böhm, S., Schaffenberger, W., & Steiner, O.** (2012), *J. Comput. Phys.*, 231, 919 — CO5BOLD: box-in-a-star and star-in-a-box models, smoothed core gravity, R* definition.
 - **Freytag, B., Liljegren, S., & Höfner, S.** (2017), *A&A*, 600, A137 — Global 3D RHD models of AGB stars (star in a box).
 - **Gottlieb, S., & Shu, C.-W.** (1998), *Math. Comput.*, 67, 73 — Strong-stability-preserving Runge-Kutta schemes.

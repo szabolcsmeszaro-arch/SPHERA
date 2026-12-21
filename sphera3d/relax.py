@@ -22,7 +22,10 @@ A model is relaxed when, over a test window, nothing in it drifts any more:
   max(relax_trend_sigma sigma, relax_structure_tol x T), drift within max(relax_trend_sigma sigma, 2 x that).
 * box in a star - entropy steady: the mean entropy just above the bottom heating layer (deep adiabat) and the
   minimum of the mean entropy profile (top of the superadiabatic layer): halves within
-  max(2 sigma, relax_entropy_tol x s), drift within max(2 sigma, 2 x that).
+  max(2 sigma, relax_entropy_tol x the entropy jump s_deep - s_min), drift within max(2 sigma, 2 x that). (Until
+  2026-12-21 the tolerance was a fraction of s itself, which depends on the EOS's arbitrary entropy zero point;
+  the jump does not, and it is what drives the convective flux. relax_entropy_tol = 0.008 of the jump keeps the
+  former 0.001 of s for the Sun.)
 * velocities steady: v_rms (and the surface v_z,rms): halves within max(2 sigma, relax_vrms_tol x v), drift within
   max(2 sigma, 2 x that).
 * box in a star - radial oscillation decayed: the rms of the horizontally averaged v_z at the surface, in the
@@ -161,6 +164,11 @@ class BoxSampler:
         # horizontal area, d(F_conv + F_kin)/dz = <Q>, so F_top + int_z^top <Q> dz + F_conv + F_kin is what is
         # constant with depth in a steady state; weighting the fluxes with (r / r_top)^2 made it decay downwards)
         self.R1 = R1
+        # flux referred to R1: spherical RT gives the top flux diluted by (R1 / r_top)^2, while the Cartesian box
+        # carries per unit area the flux at R1 (the convective flux below the photosphere ~ F_top (r_top / R1)^2):
+        # F_rad, the flux test and its reference use F_top x dil (until 2026-12-21 the diluted F_top, which made
+        # F_rad too small in the convection zone and the flux test (r_top / R1)^2 stricter); dil = 1 plane-parallel
+        self.dil = ((R1 + float(self.z[-1])) / R1) ** 2 if R1 else 1.0
         self.cz = self.z < 0.0                                  # convective part of the box (below the surface)
         corr = _kappa_correction(opa_host, _reference_profiles(ref))
         self.corr = (xp.asarray(corr[0]), xp.asarray(corr[1]))
@@ -185,29 +193,35 @@ class BoxSampler:
         s = ((1.0 - fx) * ((1.0 - fy) * t[i, j] + fy * t[i, j + 1]) + fx * ((1.0 - fy) * t[i + 1, j] + fy * t[i + 1, j + 1]))
         return xp.nanmean(s, axis=(1, 2))
 
-    def _T_on_tau(self, rho, T, P, chi, S):
-        """<T> on the surfaces log10 tau_Ross = LOG_TAU_LEVELS (NaN where fewer than half of the columns reach),
-        followed by the mean height of the tau_Ross = 1 surface [cm] (the photosphere; re-centring of the box)."""
+    def log_tau_3d(self, rho, T, P, chi, S):
+        """Calibrated log10(tau_Ross) on the full 3D interior grid (nz, nx, ny), decreasing with k (upwards)."""
         xp = self.xp
         nb = chi.shape[0]
-        xB = xp.clip((xp.log10(T * 1.001) - self.lT_B0) * self.lT_Bdxi, 0.0, self.nTB - 1.000001)
+        xB = xp.clip((xp.log10(xp.maximum(T, 1.0) * 1.001) - self.lT_B0) * self.lT_Bdxi, 0.0, self.nTB - 1.000001)
         iB = xB.astype(xp.int64)
         fB = xB - iB
         num = xp.zeros_like(T)
         den = xp.zeros_like(T)
         for b in range(nb):                                # Rosseland mean of the bins, one bin at a time
             lnb = self.lnB[b]
-            dB = xp.exp((1.0 - fB) * lnb[iB] + fB * lnb[iB + 1]) - S[b]
+            dB = xp.maximum(xp.exp((1.0 - fB) * lnb[iB] + fB * lnb[iB + 1]) - S[b], 0.0)
             num += dB
             den += dB * rho / xp.maximum(chi[b], 1e-300)
-        kap = num / xp.maximum(den, 1e-300)
+        kap = xp.where(num > 0.0, num / xp.maximum(den, 1e-300),
+                       xp.mean(chi, axis=0) / xp.maximum(rho, 1e-300))
         kap = kap * xp.exp(xp.interp(xp.log(xp.maximum(P, 1e-300)), self.corr[0], self.corr[1]))
         kr = kap * rho
         tau = xp.empty_like(kr)
         tau[-1] = kap[-1] * P[-1] / self.g_top
         d = 0.5 * (kr[:-1] + kr[1:]) * self.dzc_d
         tau[:-1] = tau[-1][None] + xp.cumsum(d[::-1], axis=0)[::-1]
-        lt = xp.log10(xp.maximum(tau, 1e-300))             # decreasing with k (upwards)
+        return xp.log10(xp.maximum(tau, 1e-300))
+
+    def _T_on_tau(self, rho, T, P, chi, S):
+        """<T> on the surfaces log10 tau_Ross = LOG_TAU_LEVELS (NaN where fewer than half of the columns reach),
+        followed by the mean height of the tau_Ross = 1 surface [cm] (the photosphere; re-centring of the box)."""
+        xp = self.xp
+        lt = self.log_tau_3d(rho, T, P, chi, S)
         nz = lt.shape[0]
         out = []
         for L in LOG_TAU_LEVELS:
@@ -249,12 +263,14 @@ class BoxSampler:
         F_conv, F_kin, Qm, rho_m, rv2_m, vz2_m, mf_m, s_m = (host[i * nz:(i + 1) * nz] for i in range(8))
         tau_T = host[8 * nz:8 * nz + len(LOG_TAU_LEVELS)]
         z_tau1 = float(host[8 * nz + len(LOG_TAU_LEVELS)])
-        F_top = float(host[-1])
+        F_top = float(host[-1]) * self.dil              # referred to R1 (= sigma Teff^4 of the run)
         # radiative flux of every plane from the heating: dF_rad/dz = -<Q_rad> (cell centres; Cartesian, as the box's
         # energy conservation, also with spherical RT)
         qdz = Qm * self.dz
         above = np.concatenate([np.cumsum(qdz[::-1])[::-1][1:], [0.0]])
-        F_rad = F_top + above + 0.5 * qdz
+        # F_top is the flux at the top cell's centre z[-1]: integrate the heating from z_k to z[-1], i.e. without the
+        # upper half of the top cell (until 2026-12-21 F_rad included it: the integral ran to the top edge)
+        F_rad = F_top + above + 0.5 * qdz - 0.5 * qdz[-1]
         ks = self.k_surf
         mass = float(np.sum(rho_m * self.dz)) * (prims[0].shape[1] * prims[0].shape[2])
         v_cz = math.sqrt(max(float(np.sum(vz2_m[self.cz] * self.dz[self.cz]) / np.sum(self.dz[self.cz])), 0.0))
@@ -269,7 +285,8 @@ class BoxSampler:
                          "s_min": float(np.min(s_m[k0:][s_ok])) if s_ok.any() else float("nan"),
                          "z_tau1": z_tau1,
                          **{f"T_tau{L:+.0f}": float(v) for L, v in zip(LOG_TAU_LEVELS, tau_T)}},
-                "prof": {"F_rad": F_rad, "F_conv": F_conv, "F_kin": F_kin}}
+                "prof": {"F_rad": F_rad, "F_conv": F_conv, "F_kin": F_kin,
+                         "vz_mean": mf_m / np.maximum(rho_m, 1e-300)}}
 
 
 # ====================================================================== tracker
@@ -286,6 +303,8 @@ class RelaxTracker:
         self.z = None if z is None else np.asarray(z, dtype=np.float64)
         self.k_eval0 = int(k_eval0)
         self.teff_in = float(cfg.teff)
+        self.eval_label = ("boundary cells (open bottom)" if getattr(cfg, "bottom_boundary", "closed") == "open"
+                           else "bottom heating layer")             # the layers below k_eval0
         self.tol = {k: float(getattr(cfg, "relax_" + k)) for k in (
             "teff_tol", "teff_error", "flux_tol", "structure_tol", "entropy_tol", "vrms_tol", "pmode_tol",
             "mass_tol", "radius_tol", "window_turnovers", "skip_turnovers", "trend_sigma")}
@@ -317,7 +336,10 @@ class RelaxTracker:
         for k, v in sample["scal"].items():
             self.scal.setdefault(k, [float("nan")] * (len(self.t) - 1)).append(float(v))
         for k, v in sample.get("prof", {}).items():
-            self.prof.setdefault(k, []).append(np.asarray(v, dtype=np.float64))
+            arr = np.asarray(v, dtype=np.float64)
+            if k not in self.prof:
+                self.prof[k] = [np.full_like(arr, np.nan) for _ in range(len(self.t) - 1)]
+            self.prof[k].append(arr)
         v = sample["scal"].get("v_turn", float("nan"))
         self.t_turn = self.depth / v if (math.isfinite(v) and v > 0.0) else float("inf")     # one-way crossing
         self.n_turn_at.append(self.n_turn)
@@ -405,7 +427,7 @@ class RelaxTracker:
                     f"max |F_tot/F_top - 1| = {abs(dev[i]):.3f} at z = {self.z[self.k_eval0 + i] / 1e8:.3g} Mm "
                     f"(allowed {tol['flux_tol']:.3f})",
                     f"max |F_tot/F_top \u2212 1| = {abs(dev[i]):.3f} (at z = {self.z[self.k_eval0 + i] / 1e8:.3g} Mm)",
-                    f"\u2264 {tol['flux_tol']:.3f} at every depth above the heating layer")
+                    f"\u2264 {tol['flux_tol']:.3f} at every depth above the {self.eval_label}")
             else:
                 put("flux", None, "no flux data")
             worst, wtxt, wnn, parts = nan, "", ("-", "-"), {}
@@ -425,19 +447,21 @@ class RelaxTracker:
                 f" across the window)",
                 *wnn, parts=parts)
             r_s, parts, wnn = [], {}, ("-", "-")
+            jump = abs(float(np.nanmean(S["s_deep"] - S["s_min"]))) if len(t) else nan
+            jump = jump if math.isfinite(jump) and jump > 0.0 else nan
             for k in ("s_deep", "s_min"):
                 st = series_stats(t, S[k])
-                r_s.append(_steady_ratio(st, tol["entropy_tol"] * abs(st["mean"])))
-                # relative to the mean, in 10^-3 (as the panel)
-                nn = _steady_now_need(st, tol["entropy_tol"] * abs(st["mean"]), " \u00d7 10\u207b\u00b3 of s", ".3f",
-                                      1e3 / max(abs(st["mean"]), 1e-300))
+                r_s.append(_steady_ratio(st, tol["entropy_tol"] * jump))
+                # in % of the entropy jump (as the panel)
+                nn = _steady_now_need(st, tol["entropy_tol"] * jump, " % of the jump", ".2f",
+                                      100.0 / jump if math.isfinite(jump) else nan)
                 parts[k] = nn
                 if r_s[-1] == max(r_s):
                     wnn = (f"{k}: " + nn[0], nn[1])
             put("entropy", max(r_s) if all(math.isfinite(r) for r in r_s) else None,
                 f"s_deep {np.nanmean(S['s_deep']):.5e}, s_min {np.nanmean(S['s_min']):.5e} erg/g/K, jump "
-                f"{np.nanmean(S['s_deep'] - S['s_min']):.4g} (allowed 2 sigma or {100 * tol['entropy_tol']:.2g}% of s between the halves, twice that across the"
-                f" window)",
+                f"{np.nanmean(S['s_deep'] - S['s_min']):.4g} (allowed 2 sigma or {100 * tol['entropy_tol']:.2g}% of the jump between the halves, twice"
+                f" that across the window)",
                 *wnn, parts=parts)
             vr, parts, wnn = [], {}, ("-", "-")
             for k in ("vrms", "vz_rms_surf"):
@@ -594,11 +618,29 @@ class RelaxTracker:
         if self.model == "box-in-star" and self.prof.get("F_rad") and ev:
             sel = self._sel(ev["window"])
             Ftop = float(np.mean(np.asarray(self.scal["F_top"])[sel]))
-            d["flux_prof"] = {k: np.mean(np.asarray(v)[sel], axis=0) / Ftop for k, v in self.prof.items()}
+            d["flux_prof"] = {k: np.mean(np.asarray(self.prof[k])[sel], axis=0) / Ftop
+                              for k in ("F_rad", "F_conv", "F_kin") if k in self.prof}
             d["flux_inst"] = self._flux_dev_series()
             d["z"] = self.z
             d["k_eval0"] = self.k_eval0
+            d["k_eval0_label"] = self.eval_label
         return d
+
+    def hovmoller_data(self) -> Optional[dict]:
+        """Compact copy of time-height profiles for the Hovmöller wave & flux evolution movie."""
+        if self.model != "box-in-star" or len(self.t) < 2 or not self.prof.get("F_rad"):
+            return None
+        out = {
+            "t": np.asarray(self.t, dtype=np.float64),
+            "F_top": np.asarray(self.scal["F_top"], dtype=np.float64),
+            "z_tau1": np.asarray(self.scal.get("z_tau1", [np.nan] * len(self.t)), dtype=np.float64),
+            "F_rad": np.asarray(self.prof["F_rad"], dtype=np.float64),
+            "F_conv": np.asarray(self.prof["F_conv"], dtype=np.float64),
+            "F_kin": np.asarray(self.prof["F_kin"], dtype=np.float64),
+        }
+        if "vz_mean" in self.prof and len(self.prof["vz_mean"]) == len(self.t):
+            out["vz_mean"] = np.asarray(self.prof["vz_mean"], dtype=np.float64)
+        return out
 
     def _flux_dev_series(self):
         """max |F_tot / F_top - 1| of every sample (instantaneous) over the evaluation range."""
@@ -996,7 +1038,7 @@ def render_relax_page(path: str, page: int, d: dict, t: float, title: str, width
                 ax.axvline(0.0, color=_RX_SPINE, ls=":", lw=0.85)
                 if d.get("k_eval0", 0) > 0:
                     ax.axvspan(zz[0], zz[d["k_eval0"]], color="#CBD5E0", alpha=0.45, lw=0,
-                               label="bottom heating layer")
+                               label=d.get("k_eval0_label", "bottom heating layer"))
                 ax.plot(zz, fp["F_rad"], color=_RX_BLUE, lw=1.5, label=r"$F_\mathrm{rad}$")
                 ax.plot(zz, fp["F_conv"], color=_RX_RED, lw=1.5, label=r"$F_\mathrm{enth}$")
                 ax.plot(zz, fp["F_kin"], color=_RX_TEAL, lw=1.4, label=r"$F_\mathrm{kin}$")
@@ -1038,21 +1080,23 @@ def render_relax_page(path: str, page: int, d: dict, t: float, title: str, width
 
             # (2,0) Entropy drift
             ax = A[2][0]
-            tol_s = 1e3 * d["tol"]["entropy_tol"]
+            tol_s = 100.0 * d["tol"]["entropy_tol"]
             ax.axhspan(-tol_s, tol_s, color=_RX_OK, alpha=0.12, lw=0,
-                       label=rf"allowed ($\pm {tol_s:g}\times 10^{{-3}}$)")
+                       label=rf"allowed ($\pm {tol_s:g}\%$ of the jump)")
             ax.axhline(0.0, color=_RX_SPINE, lw=0.8)
+            jmp = np.asarray(S["s_deep"], dtype=np.float64) - np.asarray(S["s_min"], dtype=np.float64)
+            jref = float(np.nanmean(jmp[-max(len(jmp) // 4, 1):])) if np.isfinite(jmp).any() else float("nan")
             for key, col, lab in (("s_deep", _RX_RED, r"$s_\mathrm{deep}$ (adiabat)"),
                                   ("s_min", _RX_BLUE, r"$s_\mathrm{min}$ (superadiabatic top)")):
                 y = np.asarray(S[key], dtype=np.float64)
-                if not np.isfinite(y).any():
+                if not np.isfinite(y).any() or not (math.isfinite(jref) and jref > 0.0):
                     continue
                 ref = float(np.nanmean(y[-max(len(y) // 4, 1):]))
-                if ref != 0.0 and math.isfinite(ref):
-                    exp_r = int(math.floor(math.log10(abs(ref))))
-                    ax.plot(tt, 1e3 * (y / ref - 1.0), color=col, lw=1.5,
+                if math.isfinite(ref):
+                    exp_r = int(math.floor(math.log10(abs(ref)))) if ref != 0.0 else 0
+                    ax.plot(tt, 100.0 * (y - ref) / jref, color=col, lw=1.5,
                             label=rf"{lab}: ${ref / (10.0 ** exp_r):.4f}\times 10^{{{exp_r}}}$")
-            _style_time_ax(ax, r"$(s/\overline{s} - 1)\ [10^{-3}]$", w0, w1, t_unit, show_xlabel=True)
+            _style_time_ax(ax, r"$(s - \overline{s})$ / jump [%]", w0, w1, t_unit, show_xlabel=True)
             _legend(ax, fontsize=9.5, loc="best")
 
             # (2,1) Entropy jump (scaled dynamically by power of 10 so matplotlib never adds a floating offset)

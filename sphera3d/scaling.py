@@ -174,23 +174,29 @@ def _top_cell(cfg, upd) -> float:
     return float(make_z_grid(c, upd["z_top"])[1][-1])
 
 
-def _limit_top_by_resolution(cfg, upd, Hp, fL, ref, g, warnings) -> None:
+def _limit_top_by_resolution(cfg, upd, Hp, fL, ref, g, warnings, shape) -> None:
     """Automatic top and grid: if the top cells would be higher than MAX_DZ_TOP_HP surface scale heights (too few
     vertical cells for the high log tau = TOP_LOG_TAU top, e.g. nz = 32 for the Sun), lower the top until they are
     not (at most down to the old 3.7 H_p top), with a warning. Such coarse top cells (~1 H_p) let the upper
     atmosphere collapse in the first minutes (tested: a 32^3 Sun left the tables after 140 s)."""
     lim = MAX_DZ_TOP_HP * Hp
-    if _top_cell(cfg, upd) <= lim:
+    if _top_cell(cfg, upd) <= lim:            # the final grid (shape(): incl. the nz > NZ_REF shaping)
         return
     z_hi, lt_hi = upd["z_top"], log_tau_at_z(ref, g, upd["z_top"])
     lo, hi = SOLAR_Z_TOP_GRID * fL, upd["z_top"]
+    if hi <= lo:
+        # the top is already at or below the old 3.7 H_p top (e.g. limited by the curvature): lowering it further
+        # is not this function's job, and bisecting [lo, hi] would raise it (until 2026-12-21)
+        warnings.append(f"WARNING: nz = {cfg.nz}: the top cells are more than {MAX_DZ_TOP_HP:g} H_p high, and the box "
+                        f"top (z = {hi / Hp:.1f} H_p) is not lowered further; use more vertical cells.")
+        return
 
     w_top = SOLAR_LENGTHS["dz_width_top"] * fL if cfg.dz_width_top is None else float(cfg.dz_width_top)
 
     def set_top(zt):
         upd["z_top"] = zt
         upd["dz_width_top"] = min(w_top, 0.5 * zt)
-        upd["dz_ratio_top"] = _auto_dz_ratio_top(zt, SOLAR_Z_TOP_GRID * fL, upd["dz_width_top"])
+        shape()
 
     set_top(lo)
     if _top_cell(cfg, upd) <= lim:
@@ -271,11 +277,15 @@ def resolve_setup(cfg, ref):
     upd["bottom_relax_depth"] = min(upd["bottom_relax_depth"], 0.25 * depth)
     upd["dz_width_top"] = min(upd["dz_width_top"], 0.5 * upd["z_top"]) if upd["z_top"] > 0 else upd["dz_width_top"]
     if getattr(cfg, "dz_ratio_top", None) is None:
-        upd["dz_ratio_top"] = _auto_dz_ratio_top(upd["z_top"], SOLAR_Z_TOP_GRID * fL, upd["dz_width_top"])
+        def shape():         # the grid shape at the current top: automatic ratio, then the nz > NZ_REF shaping
+            r0 = _auto_dz_ratio_top(upd["z_top"], SOLAR_Z_TOP_GRID * fL, upd["dz_width_top"])
+            upd["dz_ratio_top"], upd["dz_plateau_top"] = _nz_grid_shape(cfg, upd, r0, Hp,
+                                                                         getattr(cfg, "dz_plateau_top", None))
+        shape()
         if cfg.z_top is None:
-            _limit_top_by_resolution(cfg, upd, Hp, fL, ref, g, warnings)
-        upd["dz_ratio_top"], upd["dz_plateau_top"] = _nz_grid_shape(cfg, upd, upd["dz_ratio_top"], Hp,
-                                                                     getattr(cfg, "dz_plateau_top", None))
+            # checked on the final grid: before 2026-12-21 the top cells were measured before the nz > 64 shaping,
+            # which makes them finer, and the top was clipped for grids that would have resolved it
+            _limit_top_by_resolution(cfg, upd, Hp, fL, ref, g, warnings, shape)
     elif getattr(cfg, "dz_plateau_top", None) is None:
         upd["dz_plateau_top"] = 0.0
     internal["seed_z_full"] = max(internal["seed_z_full"], -0.5 * depth)

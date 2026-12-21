@@ -38,6 +38,25 @@ __device__ double w5z(double a, double b, double c, double d, double e)
     return (w0 * q0 + w1 * q1 + w2 * q2) / (w0 + w1 + w2);
 }
 
+// WENO-Z with grid-specific coefficients (hydro_weno.weno5z_nu): C[9] candidate stencils, D[3] optimal weights
+__device__ double w5z_nu(double a, double b, double c, double d, double e, const double* C, const double* D)
+{
+    double q0 = C[0] * a + C[1] * b + C[2] * c;
+    double q1 = C[3] * b + C[4] * c + C[5] * d;
+    double q2 = C[6] * c + C[7] * d + C[8] * e;
+    double s0 = a - 2.0 * b + c, t0 = a - 4.0 * b + 3.0 * c;
+    double s1 = b - 2.0 * c + d, t1 = b - d;
+    double s2 = c - 2.0 * d + e, t2 = 3.0 * c - 4.0 * d + e;
+    double b0 = 13.0 / 12.0 * (s0 * s0) + 0.25 * (t0 * t0);
+    double b1 = 13.0 / 12.0 * (s1 * s1) + 0.25 * (t1 * t1);
+    double b2 = 13.0 / 12.0 * (s2 * s2) + 0.25 * (t2 * t2);
+    double eps = 1.0e-40 + 2.0e-13 * (a * a + b * b + c * c + d * d + e * e);
+    double t5 = fabs(b0 - b2);
+    double r0 = t5 / (b0 + eps), r1 = t5 / (b1 + eps), r2 = t5 / (b2 + eps);
+    double w0 = D[0] * (1.0 + r0 * r0), w1 = D[1] * (1.0 + r1 * r1), w2 = D[2] * (1.0 + r2 * r2);
+    return (w0 * q0 + w1 * q1 + w2 * q2) / (w0 + w1 + w2);
+}
+
 __device__ void hllc_lm(double rL, double uL, double aL, double bL, double pL, double EL, double cL,
                         double rR, double uR, double aR, double bR, double pR, double ER, double cR, double* out)
 {
@@ -51,17 +70,23 @@ __device__ void hllc_lm(double rL, double uL, double aL, double bL, double pL, d
     double FR[5] = {rR * uR, rR * uR * uR + pR, rR * uR * aR, rR * uR * bR, (ER + pR) * uR};
     if (SL >= 0.0) { for (int n = 0; n < 5; ++n) out[n] = FL[n]; return; }
     if (SR <= 0.0) { for (int n = 0; n < 5; ++n) out[n] = FR[n]; return; }
-    double UL[5] = {rL, rL * uL, rL * aL, rL * bL, EL};
-    double UR[5] = {rR, rR * uR, rR * aR, rR * bR, ER};
-    double fL = dL / (SL - Ss), fR = dR / (SR - Ss);
-    double UsL[5] = {fL, fL * Ss, fL * aL, fL * bL, fL * (EL / rL + (Ss - uL) * (Ss + pL / dL))};
-    double UsR[5] = {fR, fR * Ss, fR * aR, fR * bR, fR * (ER / rR + (Ss - uR) * (Ss + pR / dR))};
+    // low-Mach HLLC (hydro_weno.py): HLLC star flux of the upwind side of the contact, F = S* U*_K + p*_LM D*;
+    // only the star pressure is brought towards the mean with phi, the mass flux is plain HLLC
+    bool left = Ss >= 0.0;
+    double rK = left ? rL : rR, uK = left ? uL : uR, aK = left ? aL : aR, bK = left ? bL : bR;
+    double pK = left ? pL : pR, EK = left ? EL : ER, SK = left ? SL : SR, dK = left ? dL : dR;
+    double f = dK / (SK - Ss);
+    double ps = 0.5 * (pL + pR + dL * (Ss - uL) + dR * (Ss - uR));
+    double pa = 0.5 * (pL + pR);
     double Ma = fmax(fabs(uL) / cL, fabs(uR) / cR);
     double phi = sin(fmin(1.0, Ma / MA_LIMIT) * (0.5 * 3.141592653589793));
-    double aSs = fabs(Ss);
-    for (int n = 0; n < 5; ++n)
-        out[n] = 0.5 * (FL[n] + FR[n]) + 0.5 * (phi * SL * (UsL[n] - UL[n]) + aSs * (UsL[n] - UsR[n])
-                                               + phi * SR * (UsR[n] - UR[n]));
+    double plm = pa + phi * (ps - pa);
+    double m = Ss * f;
+    out[0] = m;
+    out[1] = m * Ss + plm;
+    out[2] = m * aK;
+    out[3] = m * bK;
+    out[4] = m * (EK / rK + (Ss - uK) * (Ss + pK / dK)) + plm * Ss;
 }
 
 // face flux from the left and right primitive states (rho, vx, vy, vz, P, e) along dir (0 = x, 1 = y, 2 = z)
@@ -84,9 +109,10 @@ __device__ void w5_face(const double* WL, const double* WR, double cL, double cR
     F[iu] = out[1]; F[ia] = out[2]; F[ib] = out[3];
 }
 
-__device__ __forceinline__ bool w5_bad(const double* W, double ef)
+// a face state with rho or P below FACE_FLOOR x the cell's, or e below the floor, falls back to first order
+__device__ __forceinline__ bool w5_bad(const double* W, double ef, double rc, double pc)
 {
-    return (W[0] <= 0.0) || (W[4] <= 0.0) || (W[5] <= ef);
+    return (W[0] <= 0.1 * rc) || (W[4] <= 0.1 * pc) || (W[5] <= ef);
 }
 
 // x (dir 0) or y (dir 1) flux through the + face of every interior cell
@@ -115,8 +141,8 @@ extern "C" __global__ void w5_flux_xy(const double* R, const double* VX, const d
         WL[n] = w5z(a[q[0]], a[q[1]], a[q[2]], a[q[3]], a[q[4]]);
         WR[n] = w5z(a[q[5]], a[q[4]], a[q[3]], a[q[2]], a[q[1]]);
     }
-    if (w5_bad(WL, ef)) for (int n = 0; n < 6; ++n) WL[n] = W[n][q[2]];
-    if (w5_bad(WR, ef)) for (int n = 0; n < 6; ++n) WR[n] = W[n][q[3]];
+    if (w5_bad(WL, ef, R[q[2]], P[q[2]])) for (int n = 0; n < 6; ++n) WL[n] = W[n][q[2]];
+    if (w5_bad(WR, ef, R[q[3]], P[q[3]])) for (int n = 0; n < 6; ++n) WR[n] = W[n][q[3]];
     double out[5];
     w5_face(WL, WR, cface(C2[q[2]], WL, P[q[2]] / R[q[2]]), cface(C2[q[3]], WR, P[q[3]] / R[q[3]]), dir, out);
     long long i = q[2];
@@ -130,7 +156,8 @@ __device__ __forceinline__ double w5_H(const double* R, const double* g, const d
 
 // one z state of cell k of column c: side = +1 (value at k+1/2) or -1 (value at k-1/2)
 __device__ void w5_state_z(const double* const* W, const double* g, const double* dz, int k, int N, long long pl, long long c,
-                           int side, double ef, double* S)
+                           int side, double ef, double* S, const double* CP, const double* DP, const double* CM,
+                           const double* DM)
 {
     const double* R = W[0];
     const double* P = W[4];
@@ -141,8 +168,8 @@ __device__ void w5_state_z(const double* const* W, const double* g, const double
         for (int n = 0; n < 6; ++n) {
             if (n == 4) continue;
             const double* a = W[n];
-            S[n] = (side > 0) ? w5z(a[im2], a[im1], a[i], a[ip1], a[ip2])
-                              : w5z(a[ip2], a[ip1], a[i], a[im1], a[im2]);
+            S[n] = (side > 0) ? w5z_nu(a[im2], a[im1], a[i], a[ip1], a[ip2], CP + 9 * k, DP + 3 * k)
+                              : w5z_nu(a[ip2], a[ip1], a[i], a[im1], a[im2], CM + 9 * k, DM + 3 * k);
         }
         double Pk = P[i];
         double Hm2 = w5_H(R, g, dz, k - 2, pl, c), Hm1 = w5_H(R, g, dz, k - 1, pl, c);
@@ -151,9 +178,9 @@ __device__ void w5_state_z(const double* const* W, const double* g, const double
         double dm1 = P[im1] - (Pk + Hm1);
         double dp1 = P[ip1] - (Pk - H0);
         double dp2 = P[ip2] - (Pk - H0 - Hp1);
-        S[4] = (side > 0) ? Pk - half + w5z(dm2, dm1, 0.0, dp1, dp2)
-                          : Pk + half + w5z(dp2, dp1, 0.0, dm1, dm2);
-        if (!w5_bad(S, ef)) return;
+        S[4] = (side > 0) ? Pk - half + w5z_nu(dm2, dm1, 0.0, dp1, dp2, CP + 9 * k, DP + 3 * k)
+                          : Pk + half + w5z_nu(dp2, dp1, 0.0, dm1, dm2, CM + 9 * k, DM + 3 * k);
+        if (!w5_bad(S, ef, R[i], P[i])) return;
     }
     for (int n = 0; n < 6; ++n) S[n] = W[n][i];
     S[4] = (side > 0) ? fmax(P[i] - half, 0.1 * P[i]) : P[i] + half;    // positive (hydro.FACE_FLOOR)
@@ -162,7 +189,8 @@ __device__ void w5_state_z(const double* const* W, const double* g, const double
 // z flux through the faces k+1/2, k = NG-1 .. NG+nz-1 (closed bottom: the wall face k = NG-1)
 extern "C" __global__ void w5_flux_z(const double* R, const double* VX, const double* VY, const double* VZ,
                                      const double* P, const double* EE, const double* C2, const double* g,
-                                     const double* dz, double* F, double ef, int nz, int nx, int ny, int closed_bottom)
+                                     const double* dz, double* F, double ef, int nz, int nx, int ny, int closed_bottom,
+                                     const double* CP, const double* DP, const double* CM, const double* DM)
 {
     long long t = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     long long pl = (long long)nx * ny;
@@ -174,13 +202,13 @@ extern "C" __global__ void w5_flux_z(const double* R, const double* VX, const do
     long long i = (long long)k * pl + c;
     const double* W[6] = {R, VX, VY, VZ, P, EE};
     double WL[6], WR[6];
-    w5_state_z(W, g, dz, k + 1, N, pl, c, -1, ef, WR);
+    w5_state_z(W, g, dz, k + 1, N, pl, c, -1, ef, WR, CP, DP, CM, DM);
     if (closed_bottom && k == NG - 1) {          // wall face: no mass/energy flux, wall pressure only
         F[i] = 0.0; F[ntot + i] = 0.0; F[2 * ntot + i] = 0.0; F[4 * ntot + i] = 0.0;
         F[3 * ntot + i] = wall_pressure(WR[4], WR[0], WR[3], sqrt(C2[i + pl]));
         return;
     }
-    w5_state_z(W, g, dz, k, N, pl, c, +1, ef, WL);
+    w5_state_z(W, g, dz, k, N, pl, c, +1, ef, WL, CP, DP, CM, DM);
     double out[5];
     w5_face(WL, WR, cface(C2[i], WL, P[i] / R[i]), cface(C2[i + pl], WR, P[i + pl] / R[i + pl]), 2, out);
     for (int n = 0; n < 5; ++n) F[n * ntot + i] = out[n];
@@ -263,6 +291,7 @@ class FusedHydroWeno:
         self.k_eos = mod.get_function("hyd_eos")
         self.k_fxy = mod.get_function("w5_flux_xy")
         self.k_fz = mod.get_function("w5_flux_z")
+        self.wz = tuple(cp.ascontiguousarray(c, dtype=cp.float64) for c in hydro.weno_z_coef())  # z coefficients
         self.k_upd = mod.get_function("w5_update")
         if hydro.bottom == "open":
             from .gpu_hydro import open_bottom_setup
@@ -294,7 +323,7 @@ class FusedHydroWeno:
             _launch(self.k_fxy, nint, prims + (self.FX, ef, i32(0), i32(nz), i32(nx), i32(ny)))
             _launch(self.k_fxy, nint, prims + (self.FY, ef, i32(1), i32(nz), i32(nx), i32(ny)))
             _launch(self.k_fz, (nz + 1) * nx * ny, prims + (self.g, self.dz, self.FZ, ef, i32(nz), i32(nx), i32(ny),
-                                                            i32(1 if h.bottom == "closed" else 0)))
+                                                            i32(1 if h.bottom == "closed" else 0)) + self.wz)
             _launch(self.k_upd, nint, (h.rho, h.mx, h.my, h.mz, h.E, self.U0, self.FX, self.FY, self.FZ, self.R,
                                        self.g, self.dz, Q, f64(h.dx), f64(h.dy), f64(dt), f64(c0), f64(c1),
                                        i32(nz), i32(nx), i32(ny)))

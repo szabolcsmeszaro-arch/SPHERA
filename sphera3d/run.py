@@ -20,7 +20,8 @@ from .initial import _adiabatic_extension, build_initial_stratification, top_ext
 from .opacity_bins import build_binned_opacities, build_reference_model
 from .scaling import choose_model_type, resolve_setup, table_ranges
 from .rt import RadiativeTransfer3D
-from .viz import FrameWriter, input_summary, make_video
+from .viz import EXTRA_VIDEOS, VIDEO_PART_DIR, FrameWriter, finish_video, input_summary, video_streams
+
 
 SIGMA_SB = 5.670374419e-5
 
@@ -40,15 +41,21 @@ class _Tee:
 
 
 def _clear_previous_outputs(png_dir: str, snap_dir: str) -> tuple:
-    """Delete the frames (png/frame_*.png), relaxation pages (png_relax/relax*_*.png) and snapshots
-    (snapshots/snap_*.npz) of an earlier run of the same name.
+    """Delete the frames (png/frame_*.png), relaxation pages (png_relax/relax*_*.png), extra movie frames
+    (png_extra/{tomo,cube,hov,phase}_*.png), and snapshots (snapshots/snap_*.npz) of an earlier run of the same name.
 
     Only files with these name patterns are removed; anything else in the folders is left alone."""
     n_png = n_snap = 0
-    relax_dir = os.path.join(os.path.dirname(png_dir), "png_relax")
-    for f in glob.glob(os.path.join(png_dir, "frame_*.png")) + glob.glob(os.path.join(relax_dir, "relax*_*.png")):
-        os.remove(f)
-        n_png += 1
+    base = os.path.dirname(png_dir)
+    relax_dir = os.path.join(base, "png_relax")
+    extra_dir = os.path.join(base, "png_extra")
+    pats = [os.path.join(png_dir, "frame_*.png"), os.path.join(relax_dir, "relax*_*.png")]
+    pats += [os.path.join(extra_dir, f"{p}_*.png") for p in ("tomo", "cube", "hov", "phase")]
+    pats += [os.path.join(base, VIDEO_PART_DIR, "*.part[0-9][0-9][0-9].mp4*")]     # streamed video parts
+    for pat in pats:
+        for f in glob.glob(pat):
+            os.remove(f)
+            n_png += 1
     for f in glob.glob(os.path.join(snap_dir, "snap_*.npz")):
         os.remove(f)
         n_snap += 1
@@ -92,7 +99,8 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
     png_dir = os.path.join(out, "png")
     snap_dir = os.path.join(out, "snapshots")
     relax_dir = os.path.join(out, "png_relax")           # relaxation pages (relax.py)
-    for d in (out, png_dir, snap_dir, relax_dir, cfg.cache_dir):
+    extra_dir = os.path.join(out, "png_extra")           # extra diagnostic movies (viz_extra.py)
+    for d in (out, png_dir, snap_dir, relax_dir, extra_dir, cfg.cache_dir):
         os.makedirs(d, exist_ok=True)
     if restart_from:
         restart_from = os.path.abspath(restart_from)
@@ -147,10 +155,30 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
         _, T_up, P_up, rho_up = top_extension(ref, g_of_z, cfg.z_top)      # isothermal layers above the 1D model
         ranges = table_ranges(cfg, np.concatenate([ref.T, T_ext, T_up]), np.concatenate([ref.P_gas, P_ext, P_up]),
                               np.concatenate([ref.rho, rho_ext, rho_up]))
+
+        def _opacities(rg):
+            return build_binned_opacities(cfg, abund, eos_solver, xp, on_gpu, cfg.cache_dir, ref=ref, spec=spec,
+                                          states=ref_states, opacity_logT=rg["opacity_logT"],
+                                          opacity_logP=rg["opacity_logP"], planck_logT=rg["planck_logT"])
+        opa, ref = _opacities(ranges)
+        if cfg.s_bottom is None:
+            # the starting model below the 1D model is its mixing-length continuation (hotter at depth than the
+            # adiabat above when convection is inefficient - giants: nabla - nabla_ad up to ~0.6): size the tables
+            # for it too (until 2026-12-21 only for the adiabatic continuation)
+            from sphera.convection_hse import resolve_alpha_mlt as _ram
+            _a = _ram(cfg.alpha_mlt, cfg.teff, cfg.logg, cfg.m_h)[0] if cfg.bottom_mlt_alpha is None \
+                else float(cfg.bottom_mlt_alpha)
+            from .initial import mlt_extension
+            _, T_m, P_m, _ = mlt_extension(ref, eos_solver, opa, g_of_z, 1.1 * cfg.z_bottom, alpha_mlt=_a)
+            rho_m = np.array([s_.rho for s_ in eos_solver.solve_batch(T_m, P_m, with_thermo=False,
+                                                                       raise_on_fail=False)])
+            ranges2 = table_ranges(cfg, np.concatenate([ref.T, T_ext, T_up, T_m]),
+                                   np.concatenate([ref.P_gas, P_ext, P_up, P_m]),
+                                   np.concatenate([ref.rho, rho_ext, rho_up, rho_m]))
+            if any(tuple(ranges2[k]) != tuple(ranges[k]) for k in ("opacity_logT", "opacity_logP", "planck_logT")):
+                opa, ref = _opacities(ranges2)
+            ranges = ranges2
         eos_tab = build_eos_table(abund, cache_dir=cfg.cache_dir, **ranges["eos"])
-        opa, ref = build_binned_opacities(cfg, abund, eos_solver, xp, on_gpu, cfg.cache_dir, ref=ref, spec=spec,
-                                          states=ref_states, opacity_logT=ranges["opacity_logT"],
-                                          opacity_logP=ranges["opacity_logP"], planck_logT=ranges["planck_logT"])
         print(f"[3D] {opa.n_bin} opacity bins, wavelengths per bin {opa.info.get('wavelengths_per_bin')}; "
               f"tables: opacity log T {ranges['opacity_logT'][0]:.2f}..{ranges['opacity_logT'][1]:.2f}, "
               f"log P {ranges['opacity_logP'][0]:.2f}..{ranges['opacity_logP'][1]:.2f}")
@@ -284,7 +312,8 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
         next_png = k_png * cfg.png_every
         frame = _next_frame_index(png_dir)
         t_print = time.time()
-        writer = FrameWriter(cfg.frame_workers)          # PNG frames are drawn in background processes
+        writer = FrameWriter(cfg.frame_workers,           # PNG frames are drawn in background processes
+                             videos=video_streams(cfg, out, relax_pages=3))
         if writer.background:
             print(f"[3D] Drawing PNG frames in {writer.workers} background process(es)")
         frame_subtitle = input_summary(cfg, "box-in-star", s_bottom=s_used,
@@ -293,8 +322,15 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
         from .relax import BoxSampler, RelaxTracker, render_relax_page
         relax_mode = bool(cfg.run_until_relaxed)
         relax_stop = False
-        # flux test range: above the bottom heating layer (energy enters there as a source, not as a flux)
-        k_eval0 = min(int(np.searchsorted(z, cfg.z_bottom + cfg.bottom_relax_depth)) + 2, cfg.nz - 2)
+        # flux test range (and the deep entropy): closed bottom above the bottom heating layer (energy enters there as
+        # a source, not as a flux); open bottom (no heating layer) above the 3 cells next to the boundary, the first
+        # whose WENO5 stencil no longer reaches the ghosts (their window-mean total flux deviates: 64^3 Sun 0.37,
+        # 1.04, 0.94 x F_top in cells 0-2, within 3% above). Until 2026-12-21 the open bottom also skipped the
+        # heating-layer depth, the bottom ~20% of the convection zone
+        if cfg.bottom_boundary == "open":
+            k_eval0 = min(3, cfg.nz - 2)
+        else:
+            k_eval0 = min(int(np.searchsorted(z, cfg.z_bottom + cfg.bottom_relax_depth)) + 2, cfg.nz - 2)
         tracker = RelaxTracker("box-in-star", cfg, depth=-cfg.z_bottom, sample_every=scale["t_run"] / cfg.relax_samples,
                                z=z, k_eval0=k_eval0)
         sampler = BoxSampler(xp, opa_dev, opa, eos_tab, ref, z, dz, g_of_z(z[-1]), k_surf, k_eval0, mass0,
@@ -340,6 +376,15 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
         E_floor_total = 0.0                              # [erg]
         E_rad_total = 0.0                                # radiated through the top [erg]
 
+        from .viz_extra import (
+            extract_extra_frame_data,
+            phase_bounds_from_ref,
+            render_cutaway_frame,
+            render_hovmoller_frame,
+            render_phase_frame,
+            render_tomography_frame,
+        )
+        lt_grid_ph, T_bins_ph, ref_lt_ph, ref_T_ph = phase_bounds_from_ref(ref)
         corr_lnP_host = np.asarray(to_numpy(sampler.corr[0]), dtype=np.float64)
         corr_lnk_host = np.asarray(to_numpy(sampler.corr[1]), dtype=np.float64)
         dzc_host = np.diff(z)[:, None]
@@ -353,33 +398,58 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
             # are reused by the next step
             cpy = lambda a: np.array(to_numpy(a), dtype=np.float64)   # noqa: E731
             T_xz = cpy(prims[6][:, :, 0])
-            rho_xz = cpy(rho_[:, :, 0])
-            P_xz = cpy(prims[5][:, :, 0])
-            chi_xz = cpy(chi[:, :, :, 0])
-            S_xz = cpy(S[:, :, :, 0])
-            # calibrated Rosseland optical depth on the y = 0 slice (same formula as BoxSampler._T_on_tau)
-            dB = np.maximum(opa.planck(np, T_xz * 1.001) - S_xz, 0.0)
-            num = np.sum(dB, axis=0)
-            den = np.sum(dB * rho_xz / np.maximum(chi_xz, 1e-300), axis=0)
-            kap = np.where(num > 0.0, num / np.maximum(den, 1e-300),
-                           np.mean(chi_xz, axis=0) / np.maximum(rho_xz, 1e-300))
-            kap = kap * np.exp(np.interp(np.log(np.maximum(P_xz, 1e-300)), corr_lnP_host, corr_lnk_host))
-            kr = kap * rho_xz
-            tau_xz = np.empty_like(kr)
-            tau_xz[-1] = kap[-1] * P_xz[-1] / g_top
-            dtau = 0.5 * (kr[:-1] + kr[1:]) * dzc_host
-            tau_xz[:-1] = tau_xz[-1][None] + np.cumsum(dtau[::-1], axis=0)[::-1]
-            writer.submit(os.path.join(png_dir, f"frame_{frame:05d}.png"), t_now, x / MM, y / MM, z / MM, I_top,
+            want_extra = cfg.extra_movies_stride > 0 and frame % cfg.extra_movies_stride == 0
+            if want_extra:
+                extra = extract_extra_frame_data(xp, sampler, prims, chi, S, I_top,
+                                                 lt_grid_ph, T_bins_ph, ref_lt_ph, ref_T_ph)
+                tau_xz = extra["tau_xz"]
+            else:
+                extra = None
+                rho_xz = cpy(rho_[:, :, 0])
+                P_xz = cpy(prims[5][:, :, 0])
+                chi_xz = cpy(chi[:, :, :, 0])
+                S_xz = cpy(S[:, :, :, 0])
+                # calibrated Rosseland optical depth on the y = 0 slice (same formula as BoxSampler._T_on_tau)
+                dB = np.maximum(opa.planck(np, T_xz * 1.001) - S_xz, 0.0)
+                num = np.sum(dB, axis=0)
+                den = np.sum(dB * rho_xz / np.maximum(chi_xz, 1e-300), axis=0)
+                kap = np.where(num > 0.0, num / np.maximum(den, 1e-300),
+                               np.mean(chi_xz, axis=0) / np.maximum(rho_xz, 1e-300))
+                kap = kap * np.exp(np.interp(np.log(np.maximum(P_xz, 1e-300)), corr_lnP_host, corr_lnk_host))
+                kr = kap * rho_xz
+                tau_xz = np.empty_like(kr)
+                tau_xz[-1] = kap[-1] * P_xz[-1] / g_top
+                dtau = 0.5 * (kr[:-1] + kr[1:]) * dzc_host
+                tau_xz[:-1] = tau_xz[-1][None] + np.cumsum(dtau[::-1], axis=0)[::-1]
+            run_title = f"SPHERA-3D {cfg.run_name}"
+            teff_now = float(hist_now["teff"][-1]) if len(hist_now["teff"]) else float("nan")
+            x_m, y_m, z_m = x / MM, y / MM, z / MM
+            writer.submit(os.path.join(png_dir, f"frame_{frame:05d}.png"), t_now, x_m, y_m, z_m, I_top,
                           T_xz, cpy(vx_[:, :, 0]), cpy(vz_[:, :, 0]),
-                          cpy(vz_[k_surf]), z[k_surf] / MM, hist_now, cfg.teff, f"SPHERA-3D {cfg.run_name}",
+                          cpy(vz_[k_surf]), z[k_surf] / MM, hist_now, cfg.teff, run_title,
                           cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, subtitle=frame_subtitle,
                           tau_xz=tau_xz)
             if cfg.relax_frame_stride > 0 and frame % cfg.relax_frame_stride == 0 and tracker.t:
                 d = tracker.page_data()
                 for p in range(1, tracker.n_pages + 1):
                     writer.submit_with(render_relax_page, os.path.join(relax_dir, f"relax{p}_{frame:05d}.png"), p, d,
-                                       t_now, f"SPHERA-3D {cfg.run_name}", cfg.frame_width, cfg.frame_height,
+                                       t_now, run_title, cfg.frame_width, cfg.frame_height,
                                        t_unit_s, t_unit, subtitle=frame_subtitle)
+            if extra is not None:
+                writer.submit_with(render_tomography_frame, os.path.join(extra_dir, f"tomo_{frame:05d}.png"),
+                                   t_now, x_m, y_m, extra["tomo"], teff_now, cfg.teff, run_title,
+                                   cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle)
+                writer.submit_with(render_cutaway_frame, os.path.join(extra_dir, f"cube_{frame:05d}.png"),
+                                   t_now, x_m, y_m, z_m, extra["cube"], teff_now, cfg.teff, run_title,
+                                   cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle)
+                hov = tracker.hovmoller_data()
+                if hov is not None:
+                    writer.submit_with(render_hovmoller_frame, os.path.join(extra_dir, f"hov_{frame:05d}.png"),
+                                       t_now, z_m, hov, teff_now, cfg.teff, run_title,
+                                       cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle)
+                writer.submit_with(render_phase_frame, os.path.join(extra_dir, f"phase_{frame:05d}.png"),
+                                   t_now, extra["phase"], teff_now, cfg.teff, run_title,
+                                   cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle)
             frame += 1
 
         def radiation(prims):
@@ -404,8 +474,7 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
                 from .gpu_ops import radiative_lambda_sum
                 lam_sum = radiative_lambda_sum(opa_dev, chi, S, T, dz_d, dx, dy)
             else:
-                dT = 1.0e-3 * T
-                dBdT = (opa_dev.planck(xp, T + dT) - S) / dT
+                dBdT = opa_dev.dBdT(xp, T, S)            # slope of the table's interpolant (never 0 at its ends)
                 dtau_c = chi * dz_d
                 esc = xp.where(dtau_c > 1e-6, -xp.expm1(-dtau_c) / xp.maximum(dtau_c, 1e-300), 1.0)
                 k_thin = chi * esc
@@ -414,10 +483,8 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
                 w = xp.exp(-tau_a / 0.3)
                 lam_sum = xp.sum(dBdT * (w * k_thin + (1.0 - w) * xp.minimum(k_thin, k_diff)), axis=0)
                 del dBdT, dtau_c, esc, k_thin, k_diff, tau_a, w
-            de = 1.0e-3 * (e + eos_dev.e_off)
-            T2, _, _ = eos_dev.lookup(xp, rho, e + de)
-            cv = de / xp.maximum(T2 - T, 1e-6)
-            lam = 4.0 * math.pi * lam_sum / (rho * cv)
+            # 1 / c_v = dT/de of the EOS table's interpolant (a forward difference vanished at its hot end)
+            lam = 4.0 * math.pi * lam_sum * xp.maximum(eos_dev.dTde(xp, rho, e), 0.0) / rho
             return Q, F, lam, chi, S
 
         while t < cfg.t_end - 1e-9:
@@ -492,7 +559,9 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
             rad_upd.apply_after_step(Q, lam, T_now, dt, T_floor, T_ceil)
             floor_added = hydro.apply_temperature_floor()
             del prims_all, prims, rho, vx, vy, vz, dm, T_now, Q_src, Q, lam
-            E_rad_total += max(F_mean, 0.0) * cfg.Lx * cfg.Ly * dt
+            # radiated energy = what the Cartesian box loses, the flux referred to R1 (spherical RT dilutes the top
+            # flux by (R1 / r_top)^2; without the factor the floor fraction came out (r_top / R1)^2 too large)
+            E_rad_total += max(F_mean, 0.0) * r_top_over_R1 ** 2 * cfg.Lx * cfg.Ly * dt
             t += dt
             step += 1
 
@@ -588,13 +657,23 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
         writer.close()                                   # wait for the last frames before making the video
         if time.time() - t_wait > 1.0:
             print(f"[3D] Waited {time.time() - t_wait:.1f} s for the last frames to be drawn")
-        mp4 = make_video(png_dir, os.path.join(out, f"{cfg.run_name}.mp4"), cfg.video_fps, cfg.video_crf)
+        t_vid = time.time()
+        streamed = writer.videos.close() if writer.videos is not None else {}   # join the streamed parts
+        if streamed:
+            print(f"[3D] Streamed videos finished in {time.time() - t_vid:.1f} s")
+        fv = lambda pre, d, name, pat: finish_video(streamed, pre, d, os.path.join(out, name),  # noqa: E731
+                                                   cfg.video_fps, cfg.video_crf, pat)
+        mp4 = fv("frame", png_dir, f"{cfg.run_name}.mp4", "frame_*.png")
         relax_mp4 = []                               # one video per relaxation page
         for p in range(1, tracker.n_pages + 1):
-            v = make_video(relax_dir, os.path.join(out, f"{cfg.run_name}_relax{p}.mp4"), cfg.video_fps, cfg.video_crf,
-                           pattern=f"relax{p}_*.png")
+            v = fv(f"relax{p}", relax_dir, f"{cfg.run_name}_relax{p}.mp4", f"relax{p}_*.png")
             if v:
                 relax_mp4.append(v)
+        extra_mp4 = {}                               # additional time-evolving 3D diagnostic videos (viz_extra.py)
+        for key, stem, pre in EXTRA_VIDEOS:
+            v = fv(pre, extra_dir, f"{cfg.run_name}_{stem}.mp4", f"{pre}_*.png")
+            if v:
+                extra_mp4[key] = v
         try:                                         # MARCS / ATLAS9 files of the <3D> average
             from .export1d import export_box
             avg1d = export_box(cfg, out, snap_dir, ref, opa, abund, eos_solver, g_of_z, teff_mean, alpha_1d)
@@ -631,6 +710,7 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
             "video": mp4,
             "relaxation": tracker.summary(rx_ev, rx_mode) if rx_ev is not None else None,
             "relaxation_videos": relax_mp4,
+            "extra_videos": extra_mp4,
             "recentring": {"enabled": recenter_on, "events": recenter_events},
             "model_1d_average": avg1d,
             "structure_plot_1d_vs_3d": struct_png,
@@ -645,6 +725,8 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
         print(f"[3D] Video: {mp4}\n[3D] Frames: {png_dir}\n[3D] Summary: {os.path.join(out, 'summary.json')}")
         if relax_mp4:
             print(f"[3D] Relaxation pages: {relax_dir}\n[3D] Relaxation videos: " + ", ".join(relax_mp4))
+        if extra_mp4:
+            print(f"[3D] Extra diagnostic frames: {extra_dir}\n[3D] Extra videos: " + ", ".join(extra_mp4.values()))
         _print_1d_files(avg1d)
         if struct_png:
             print(f"[3D] 1D vs 3D structure plot: {struct_png}")
@@ -659,5 +741,10 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
                   f"(h:mm:ss, {s_w:.1f} s wall clock)")
         if writer is not None:
             writer.close(wait=False)                     # after an error: stop the workers, drop queued frames
+            if writer.videos is not None:                # finish the streamed parts and join them (stopped runs
+                try:                                     # keep watchable videos; no-op after a normal end)
+                    writer.videos.close()
+                except Exception as exc_v:
+                    print(f"[3D] Finishing the streamed videos failed ({exc_v!r})")
         sys.stdout = orig
         log_fh.close()

@@ -958,6 +958,7 @@ def solve_model_atmosphere(
 
         hse_stride = stride
         hse_shift_tol = HSE_SHIFT_R0_TOL
+        strict_switch = False   # set in the iteration that turns the r_0 shift off (see the end of the loop body)
 
         def _ross_stage(_k: int, T_k: float, P_k: float) -> Tuple[EOSState, float]:
             return opacity_engine.rosseland_at_tp(T_k, P_k, stride=hse_stride, with_thermo=False)
@@ -1141,6 +1142,7 @@ def solve_model_atmosphere(
                 # Converged, but this iteration's HSE used the r_0 shift: confirm with strict HSE before stopping
                 top_converged = False
                 hse_shift_tol = 0.0
+                strict_switch = True
                 print(f"    -> converged with the r0 shift (mismatch {hse.r0_rel_err:.1e} R1); confirming with strict HSE")
             if _is_better_snapshot(
                 passes_tol,
@@ -1364,11 +1366,14 @@ def solve_model_atmosphere(
             if math.isfinite(undamped_dT) and undamped_dT < tol_dT and passes_tol and eos_all_ok:
                 if stride == 1 and hse.r0_shortcut:
                     # Converged, but this iteration's HSE used the r_0 shift: take the step and confirm with strict HSE
+                    # (the message is printed once: the first check above may already have made the switch)
+                    if not strict_switch:
+                        print(
+                            f"    -> converged with the r0 shift (mismatch {hse.r0_rel_err:.1e} R1); "
+                            "confirming with strict HSE"
+                        )
                     hse_shift_tol = 0.0
-                    print(
-                        f"    -> converged with the r0 shift (mismatch {hse.r0_rel_err:.1e} R1); "
-                        "confirming with strict HSE"
-                    )
+                    strict_switch = True
                 else:
                     if _is_better_snapshot(
                         passes_tol,
@@ -1389,6 +1394,14 @@ def solve_model_atmosphere(
             g_rad = g_rad_next
             last_undamped_dT = undamped_dT
             dT_prev_raw = dT_raw.copy()
+            if strict_switch:
+                # The next iteration is the first with strict HSE. Its residual must not be judged against this
+                # shortcut iteration (no step rejection / backtracking with the shortcut Jacobian), and it may only
+                # converge on its own Newton step (second convergence check), not on this iteration's step size.
+                strict_switch = False
+                J_scaled_prev = None
+                prev_score = 1.0e30
+                last_undamped_dT = float("inf")
 
         if not stage_converged:
             print(

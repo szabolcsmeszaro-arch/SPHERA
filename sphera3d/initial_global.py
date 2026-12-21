@@ -108,7 +108,9 @@ def rosseland_from_bins(opa, T: float, P: float) -> float:
     mean, so 1/kappa_R = sum_b (dB_b/dT / kappa_b) / sum_b dB_b/dT exactly)."""
     TT = np.array([T])
     k = opa.kappa(np, TT, np.array([P]))[:, 0]
-    dB = (opa.planck(np, TT * 1.001) - opa.planck(np, TT))[:, 0]
+    # dB_b/dT of the table's interpolant (never 0: the forward difference vanished at and beyond the table's hot
+    # end, which gave 0 / 0 = NaN; until 2026-12-21)
+    dB = opa.dBdT(np, TT, opa.planck(np, TT))[:, 0]
     return float(np.sum(dB) / np.sum(dB / k))
 
 

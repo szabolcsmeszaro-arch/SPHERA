@@ -151,8 +151,29 @@ def average_box(snap_files, opa, corr, g_of_z, dlt: float = 0.05) -> Dict[str, A
             "kind": "<3D> average over surfaces of constant tau_Ross"}
 
 
-def average_global(snap_files, opa, corr, GM_of_r, dx: float, dlt: float = 0.05) -> Dict[str, Any]:
-    """Shell average of star-in-a-box snapshots (arrays [x, y, z], star at the centre), on a log tau_Ross grid."""
+def _fibonacci_dirs(n: int) -> np.ndarray:
+    """n nearly evenly spread unit vectors (Fibonacci sphere), (n, 3)."""
+    i = np.arange(n) + 0.5
+    mu = 1.0 - 2.0 * i / n
+    phi = math.pi * (1.0 + 5.0 ** 0.5) * i
+    s = np.sqrt(1.0 - mu * mu)
+    return np.stack([s * np.cos(phi), s * np.sin(phi), mu], axis=1)
+
+
+GLOBAL_RAYS = 512           # radial rays of the star-in-a-box average
+
+
+def average_global(snap_files, opa, corr, GM_of_r, dx: float, dlt: float = 0.05, n_dir: int = GLOBAL_RAYS) -> Dict[str, Any]:
+    """<3D>_tau average of star-in-a-box snapshots (arrays [x, y, z], star at the centre), as for the box in a star:
+    tau_Ross integrated inwards along GLOBAL_RAYS radial rays from the inscribed sphere's edge (trilinear samples
+    every dx / 2), then T, ln P, rho, kappa, r, rho v_r^2 and v_r^2 averaged over the rays on surfaces of constant
+    tau (each level over the rays that reach it), then over the snapshots. The convective flux is the shell average
+    at the rays' mean radius of each level. (Until 2026-12-21 tau came from the shell average <kappa rho>, the mean
+    over the columns' optical depths, which the dense, opaque columns dominate: tau = 1 too far out, and the
+    structure on it a mean over different depths.)"""
+    from scipy.ndimage import map_coordinates
+
+    D = _fibonacci_dirs(int(n_dir))
     per_snap = []
     for f in snap_files:
         with np.load(f, allow_pickle=False) as d:
@@ -163,7 +184,9 @@ def average_global(snap_files, opa, corr, GM_of_r, dx: float, dlt: float = 0.05)
         X, Y, Z = np.meshgrid(cc, cc, cc, indexing="ij")
         r = np.sqrt(X * X + Y * Y + Z * Z)
         vr = (vx * X + vy * Y + vz * Z) / np.maximum(r, 1e-30)
-        r_max = 0.5 * N * dx                                      # inscribed sphere: complete shells only
+        kap = _kappa(opa, corr, T, P)
+        # shells: the convective flux (as before)
+        r_max = 0.5 * N * dx                                      # inscribed sphere
         dr = 0.5 * dx
         ish = np.floor(r / dr).astype(np.int64).ravel()
         nsh = int(r_max / dr)
@@ -171,44 +194,60 @@ def average_global(snap_files, opa, corr, GM_of_r, dx: float, dlt: float = 0.05)
         ish = ish[m]
         cnt_raw = np.bincount(ish, minlength=nsh).astype(np.float64)
         cnt = np.maximum(cnt_raw, 1.0)
-        full = cnt_raw > 0          # shells holding cell centres (with dr = dx / 2 the innermost ones can be empty:
-                                    # centre radii are sqrt(odd^2 + odd^2 + odd^2) dx / 2, none in [0, 1) or [2, 3))
+        full = cnt_raw > 0
 
         def sh(q):
             return (np.bincount(ish, np.asarray(q).ravel()[m], minlength=nsh) / cnt)[full]
 
-        kap = _kappa(opa, corr, T, P)
-        rs = sh(r)                                                 # mean radius of the cells of each shell
-        nsh = len(rs)
-        T_s, P_s, rho_s, kr_s = sh(T), sh(P), sh(rho), sh(kap * rho)
+        rs = sh(r)
         h = e + P / rho
         mf = rho * vr
-        Fc = sh(mf * h) - sh(mf) * sh(h) + sh(0.5 * rho * (vx * vx + vy * vy + vz * vz) * vr)
-        pt = sh(rho * vr * vr)
-        v2 = sh(vr * vr)
-        T2 = sh(T * T)
-        g_top = GM_of_r(rs[-1]) / rs[-1] ** 2
-        tau = np.empty(nsh)
-        tau[-1] = kr_s[-1] / max(rho_s[-1], 1e-300) * P_s[-1] / g_top
-        for k in range(nsh - 2, -1, -1):
-            tau[k] = tau[k + 1] + 0.5 * (kr_s[k] + kr_s[k + 1]) * (rs[k + 1] - rs[k])
-        lt = np.log10(np.maximum(tau, 1e-300))
-        o = np.argsort(lt)
-        per_snap.append((lt[o], T_s[o], np.log(P_s[o]), rho_s[o], (kr_s / np.maximum(rho_s, 1e-300))[o], rs[o],
-                         pt[o], v2[o], T2[o], Fc[o]))
-    lo = max(float(p[0][0]) for p in per_snap)
-    hi = min(float(p[0][-1]) for p in per_snap)
+        Fc_sh = sh(mf * h) - sh(mf) * sh(h) + sh(0.5 * rho * (vx * vx + vy * vy + vz * vz) * vr)
+        # rays: samples every dx / 2 out to one cell inside the inscribed sphere
+        rr = np.arange(0.5 * dr, r_max - dx, dr)
+        pos = D[:, None, :] * rr[None, :, None]                  # (n_dir, n_r, 3)
+        idx = (pos / dx + 0.5 * N - 0.5).reshape(-1, 3).T
+        def samp(a):
+            return map_coordinates(a, idx, order=1, mode="nearest").reshape(len(D), len(rr))
+        kr = samp(kap * rho)
+        Ts, lPs, rhos = samp(T), samp(np.log(P)), samp(rho)
+        pts, v2s, kaps = samp(rho * vr * vr), samp(vr * vr), samp(kap)
+        g_top = GM_of_r(rr[-1]) / rr[-1] ** 2
+        tau = np.empty_like(kr)
+        tau[:, -1] = kaps[:, -1] * np.exp(lPs[:, -1]) / g_top
+        tau[:, :-1] = tau[:, -1:] + np.cumsum((0.5 * (kr[:, 1:] + kr[:, :-1]) * dr)[:, ::-1], axis=1)[:, ::-1]
+        lt = np.log10(np.maximum(tau, 1e-300))                    # decreasing outwards
+        per_snap.append((lt, Ts, lPs, rhos, kaps, rr, pts, v2s, rs, Fc_sh))
+    # common log tau grid: the range reached by at least half of the rays in every snapshot
+    lo = max(float(np.percentile(p[0][:, -1], 50)) for p in per_snap)
+    hi = min(float(np.percentile(p[0][:, 0], 50)) for p in per_snap)
     grid = np.arange(math.ceil(lo / dlt) * dlt, math.floor(hi / dlt) * dlt + 1e-9, dlt)
     sums = None
-    for p in per_snap:
-        vals = [np.interp(grid, p[0], q) for q in p[1:]]
+    for (lt, Ts, lPs, rhos, kaps, rr, pts, v2s, rs, Fc_sh) in per_snap:
+        acc = [np.zeros(len(grid)) for _ in range(8)]
+        nrc = np.zeros(len(grid))
+        for j in range(lt.shape[0]):
+            l = lt[j, ::-1]                                       # increasing inwards... reversed: increasing
+            reach = (grid >= l[0]) & (grid <= l[-1])
+            if not reach.any():
+                continue
+            vals = (Ts[j, ::-1], lPs[j, ::-1], rhos[j, ::-1], kaps[j, ::-1], rr[::-1], pts[j, ::-1], v2s[j, ::-1],
+                    Ts[j, ::-1] ** 2)
+            for a, q in zip(acc, vals):
+                a += np.where(reach, np.interp(grid, l, q), 0.0)
+            nrc += reach
+        nrc = np.maximum(nrc, 1.0)
+        T_m, lnP_m, rho_m, kap_m, r_m, pt_m, v2_m, T2_m = (a / nrc for a in acc)
+        o = np.argsort(rs)
+        Fc_m = np.interp(r_m, rs[o], Fc_sh[o])                     # shell flux at the level's mean radius
+        vals = [T_m, lnP_m, rho_m, kap_m, r_m, pt_m, v2_m, T2_m, Fc_m]
         sums = vals if sums is None else [a + b for a, b in zip(sums, vals)]
     n = float(len(per_snap))
-    T_m, lnP_m, rho_m, kap_m, r_m, pt_m, v2_m, T2_m, Fc_m = (s / n for s in sums)
+    T_m, lnP_m, rho_m, kap_m, r_m, pt_m, v2_m, T2_m, Fc_m = (s_ / n for s_ in sums)
     return {"lt": grid, "T": T_m, "P": np.exp(lnP_m), "rho": rho_m, "kap": kap_m, "r": r_m, "P_turb": pt_m,
             "v_conv": np.sqrt(np.maximum(v2_m, 0.0)), "F_conv": Fc_m, "n_snap": len(per_snap),
-            "T_sd": np.sqrt(np.maximum(T2_m - T_m * T_m, 0.0)),        # rms of T over the shells and snapshots
-            "kind": "average over spherical shells (radial tau_Ross from the box edge)"}
+            "T_sd": np.sqrt(np.maximum(T2_m - T_m * T_m, 0.0)),        # rms of T over the rays and snapshots
+            "kind": f"<3D>_tau average over {int(n_dir)} radial rays (tau_Ross integrated inwards from the box edge)"}
 
 
 def _join(lt_out, lt3, q3, lt_ref, q_ref, log=True):
@@ -226,7 +265,8 @@ def _join(lt_out, lt3, q3, lt_ref, q_ref, log=True):
 
 
 def build_model(avg, ref, refp, cfg, abund, eos_solver, teff: float, logg: float, R1: float, mass_msun: float,
-                r_of_lt, alpha_mlt: Optional[float] = None):
+                r_of_lt, alpha_mlt: Optional[float] = None, fconv_cartesian: bool = False,
+                plane_parallel: bool = False):
     """AtmosphereModel (sphera.solver) of the averaged structure, on the 1D reference model's depth grid
     (extended to the MARCS range log tau_Ross = -5 ... +2 if needed)."""
     from sphera.convection_hse import ALPHA_MLT
@@ -238,7 +278,9 @@ def build_model(avg, ref, refp, cfg, abund, eos_solver, teff: float, logg: float
     P = _join(lt_out, avg["lt"], avg["P"], lt_ref, refp["P"])
     kap = _join(lt_out, avg["lt"], avg["kap"], lt_ref, refp["kap"])
     vconv = np.interp(lt_out, avg["lt"], avg["v_conv"])
-    pturb = np.interp(lt_out, avg["lt"], avg["P_turb"], left=0.0)
+    # P_turb as its ratio to P, continued at the end values beyond the 3D range (until 2026-12-21 it dropped to 0
+    # above the 3D range while v_conv was continued, and P_gas + P_turb could step)
+    pturb = P * np.interp(lt_out, avg["lt"], avg["P_turb"] / avg["P"])
     tau = 10.0 ** lt_out
     r = r_of_lt(lt_out)
     states = []
@@ -254,9 +296,20 @@ def build_model(avg, ref, refp, cfg, abund, eos_solver, teff: float, logg: float
     P_rad = F / C_LIGHT * (tau + 2.0 / 3.0)                      # grey Eddington
     area = (R1 / r) ** 2
     F_conv = np.clip(np.interp(lt_out, avg["lt"], avg["F_conv"], left=0.0), 0.0, None)
+    if fconv_cartesian:          # box in a star: the Cartesian box's F_conv is per unit area at R1 (it does not
+        F_conv = F_conv * area   # dilute with r): the flux at r is F_conv (R1 / r)^2, as F (R1 / r)^2
     F_conv = np.minimum(F_conv, F * area)
     g_rad = kap * (F * area - F_conv) / C_LIGHT                 # radiative flux only (was the total F)
-    rhox = (P + pturb) / g
+    # column mass from hydrostatic equilibrium with the local gravity g(r) = g (R1 / r)^2: RHOX = P_tot(top) / g(top)
+    # + int dP_tot / g(r), P_tot = P_gas + P_rad + P_turb (both files; before 2026-12-21 (P + P_turb) / g with the
+    # surface g, which underestimates the column mass where g falls outwards (extended giants), and without P_rad
+    # in the ATLAS9 file while the MARCS writer included it)
+    g_r = g * area
+    P_tot = P + P_rad + pturb
+    rhox = np.empty_like(P_tot)
+    rhox[0] = P_tot[0] / g_r[0]
+    rhox[1:] = rhox[0] + np.cumsum(np.diff(P_tot) * 2.0 / (g_r[1:] + g_r[:-1]))
+    rhox = np.maximum.accumulate(np.maximum(rhox, 1e-300))
     model = AtmosphereModel(
         teff=float(teff), logg=float(logg), mass_msun=float(mass_msun), abund=abund, vmicro_kms=float(cfg.vmicro),
         molecules=list(cfg.molecules), log_tau_ross=lt_out, tau_ross=tau, r=r, R1=float(R1), rhox=rhox, T=T,
@@ -265,13 +318,13 @@ def build_model(avg, ref, refp, cfg, abund, eos_solver, teff: float, logg: float
         v_conv_layer=vconv, v_sound=np.array([s.v_sound for s in states]), pradk=float(2.0 / 3.0 * F / C_LIGHT),
         P_rad=P_rad, n_iterations=0, max_flux_err_pct=0.0, max_div_err_pct=0.0, wl_nm=np.zeros(0),
         H_surf_lam=np.zeros(0), eos_states=states, converged=True,
-        alpha_mlt=float(alpha_mlt) if alpha_mlt is not None else ALPHA_MLT, plane_parallel=False)
+        alpha_mlt=float(alpha_mlt) if alpha_mlt is not None else ALPHA_MLT, plane_parallel=bool(plane_parallel))
     return model, pturb
 
 
 def _relabel(marcs_path, atlas_path, label, model, pturb):
-    """Mark the files as a 3D average and fill the MARCS Pturb column with <rho v_z^2> (adding Pturb / g to the
-    RHOX column, which the writer computed as (Pg + Prad) / g)."""
+    """Mark the files as a 3D average, fill the MARCS Pturb column with <rho v_z^2> and replace its RHOX column
+    (the writer's (Pg + Prad) / g_surf) by the model's hydrostatic column mass (build_model), as in the ATLAS9 file."""
     from scipy.interpolate import PchipInterpolator
     from sphera.solar_abundances import DEFAULT_SOLAR_MIXTURE
     stamp = datetime.now().strftime("%Y%m%d")
@@ -289,11 +342,11 @@ def _relabel(marcs_path, atlas_path, label, model, pturb):
             lt = float(s[3:9])
             lines[i] = s[:-12] + f"{max(float(pt_of(lt)), 0.0):12.4E}"
         k2 = next(i for i, s in enumerate(lines) if s.startswith(" k lgTauR    KappaRoss"))
-        g = 10.0 ** float(model.logg)
+        lrx_of = PchipInterpolator(model.log_tau_ross, np.log(model.rhox))      # monotonic
         for i in range(k2 + 1, k2 + 57):
             s = lines[i]
             lt = float(s[3:9])
-            lines[i] = s[:-14] + f"{float(s[-14:]) + max(float(pt_of(lt)), 0.0) / g:14.6E}"
+            lines[i] = s[:-14] + f"{float(np.exp(lrx_of(lt))):14.6E}"
     except (StopIteration, ValueError, IndexError):
         pass
     with open(marcs_path, "w", encoding="ascii", newline="\n") as fh:
@@ -346,7 +399,10 @@ def export_box(cfg, out_dir, snap_dir, ref, opa, abund, eos_solver, g_of_z, teff
                t_window=(t0, t1))
     try:                                   # the plot is still drawn when the files cannot be written
         model, pturb = build_model(avg, ref, refp, cfg, abund, eos_solver, teff_3d, float(cfg.logg), R1,
-                                   float(cfg.mass_msun), r_of_lt, alpha_mlt)
+                                   float(cfg.mass_msun), r_of_lt, alpha_mlt, fconv_cartesian=True,
+                                   # plane-parallel RT (log g >= 4): the MARCS plane-parallel convention, as the 1D
+                                   # code's own models (was always spherical until 2026-12-21)
+                                   plane_parallel=getattr(cfg, "rt_geometry", "spherical") != "spherical")
         paths = write_average_files(out_dir, cfg.run_name, model, pturb, label)
     except Exception as exc:
         return {"error": f"{type(exc).__name__}: {exc}", "_avg": avg}

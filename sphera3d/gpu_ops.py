@@ -68,7 +68,8 @@ def _k(name: str):
     elif name == "radlam":
         # sum_b k_b dB_b/dT per cell (implicit radiative-relaxation rate of run.py), one thread per column (from the
         # top down, accumulating each bin's optical depth above the cell), without (n_bin, cells) temporaries.
-        # dB/dT by a forward difference over dT = 1e-3 T with the Planck table (as planck_lookup). k_b: the part of
+        # dB/dT: the slope of the Planck table's interpolant at T, B d ln B / dT (BinnedOpacity.dBdT; a forward
+        # difference vanished at and beyond the hot end of the table). k_b: the part of
         # the cell's emission that leaves it, chi esc (esc = (1 - exp(-dtau)) / dtau, dtau = chi_b dz), for cells
         # below the surface (optical depth above tau_a: weight 1 - exp(-tau_a / 0.3)) at most the diffusion rate to
         # the neighbours, (2 / (3 chi)) (1/dx^2 + 1/dy^2 + 1/dz^2) (as the star-in-a-box model, run_global.py)
@@ -82,19 +83,17 @@ def _k(name: str):
             for (int k = nz - 1; k >= 0; --k) {
                 long long q = (long long)k * plane + i;
                 double Tq = T[q];
-                double dT = 1.0e-3 * Tq;
-                double x = (log10(Tq + dT) - x0) * dxi;
+                double x = (log10(Tq) - x0) * dxi;
                 x = fmin(fmax(x, 0.0), nTB - 1.000001);
                 int ii = (int)x;
-                double f = x - ii;
+                double sl = dxi / (2.302585092994046 * Tq);      // d(table index) / dT
                 double dzk = dz[k];
                 double cdiff = (2.0 / 3.0) * (cxy + 1.0 / (dzk * dzk));
                 double acc = 0.0;
                 for (int b = 0; b < nb; ++b) {
                     long long c = (long long)b * npts + q;
                     long long a = (long long)b * nTB + ii;
-                    double B2 = exp((1.0 - f) * tab[a] + f * tab[a + 1]);
-                    double dBdT = (B2 - S[c]) / dT;
+                    double dBdT = S[c] * (tab[a + 1] - tab[a]) * sl;
                     double ch = chi[c];
                     double dtau = ch * dzk;
                     double esc = (dtau > 1.0e-6) ? (-expm1(-dtau) / fmax(dtau, 1.0e-300)) : 1.0;

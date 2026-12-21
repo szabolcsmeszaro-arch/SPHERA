@@ -29,7 +29,17 @@ exceeded the energy the flow supplies by 1 + dt lambda (Arcturus 32^3: the RT ra
 previous steps inside the hydro step (no splitting): its lag amplified step-to-step oscillations where
 dt lambda >> 1 and the model blew up after ~700 steps.
 
-Safety (unchanged): no net cooling below the coolest tabulated temperature, no net heating above the hottest.
+Safety: no net cooling below the coolest tabulated temperature (T_floor), no net heating above the hottest (T_ceil),
+and a cell is not carried past them within the step: cooling stops at e(T_floor, rho*), heating at e(T_ceil, rho*)
+(until 2026-12-21 only the sign was limited, from the temperature before dt Q_eff was added, so one step could
+overshoot - below T_floor the temperature floor then refilled the cell).
+
+The rate lambda is computed with the start-of-step density rho^n (lambda ~ 1 / (rho c_v)); the gas it acts on has
+the density rho* after the hydro step, so the update uses lambda* = lambda rho^n / rho*. (With lambda itself, a
+cell drained by the flow within the step, rho* << rho^n, moved towards its radiative equilibrium by Q / (lambda rho*),
+rho^n / rho* times the equilibrium shift Q / (lambda rho^n); until 2026-12-21.) A small O(dt) residual remains in a
+fluctuating flow: the correlation <lambda rho* (e^{n+1} - e^n)> between the rate and the step's energy change is not
+zero, so the ray-traced heating and the energy actually removed differ at second order in the time step.
 energy_conserving = False gives the former Q / (1 + dt lambda) inside the hydro step."""
 
 from typing import Any
@@ -44,6 +54,8 @@ class RadiativeUpdate:
         self.numba = bool(use_numba)
         self.on = bool(energy_conserving)
         self.e0 = None               # specific internal energy of the interior at the start of the step
+        self.rho0 = None             # density of the interior at the start of the step (lambda's density)
+        self._edge = None            # (T_floor, T_ceil, log10 rho grid, e(T_floor), e(T_ceil)) of the EOS table
         self.zero = None             # radiative source passed to the hydro step (zeros in the split update)
 
     def hydro_source(self, Q, lam, T, rho, e, dt: float, T_floor: float, T_ceil: float):
@@ -62,10 +74,24 @@ class RadiativeUpdate:
         if self.numba:
             if self.e0 is None:
                 self.e0 = np.empty(T.size)
-            self.e0[:] = e.reshape(-1)               # e is a reused buffer: copy
+                self.rho0 = np.empty(T.size)
+            self.e0[:] = e.reshape(-1)               # e, rho are reused buffers: copy
+            self.rho0[:] = rho.reshape(-1)
         else:
             self.e0 = e.copy()
+            self.rho0 = rho.copy()
         return self.zero
+
+    def _edge_tables(self, T_floor: float, T_ceil: float):
+        """log10 rho grid and e at T_floor and T_ceil on it (EOS table), cached for the current pair."""
+        if self._edge is None or self._edge[0] != T_floor or self._edge[1] != T_ceil:
+            eos = self.h.eos
+            lr = np.asarray(eos.lrho, dtype=np.float64)
+            efl = eos.e_at_temperature(float(T_floor))
+            ece = eos.e_at_temperature(float(T_ceil))
+            xp = self.xp
+            self._edge = (T_floor, T_ceil, lr, efl, ece, xp.asarray(lr), xp.asarray(efl), xp.asarray(ece))
+        return self._edge
 
     def apply_after_step(self, Q, lam, T, dt: float, T_floor: float, T_ceil: float):
         """After the hydro step (and the bottom heating layer): add dt Q_eff, Q_eff = (Q - dt lam H) / (1 + dt lam)
@@ -86,15 +112,24 @@ class RadiativeUpdate:
             from .cpu_numba import _flat, k_rad_after_step
             n0 = s.start * h.nx * h.ny
             n1 = s.stop * h.nx * h.ny
+            _, _, lr, efl, ece = self._edge_tables(T_floor, T_ceil)[:5]
             k_rad_after_step(h.rho.reshape(-1)[n0:n1], h.mx.reshape(-1)[n0:n1], h.my.reshape(-1)[n0:n1],
-                             h.mz.reshape(-1)[n0:n1], h.E.reshape(-1)[n0:n1], self.e0, Q.reshape(-1), _flat(lam),
-                             _flat(T), dt, float(T_floor), float(T_ceil))
+                             h.mz.reshape(-1)[n0:n1], h.E.reshape(-1)[n0:n1], self.e0, self.rho0, Q.reshape(-1),
+                             _flat(lam), _flat(T), dt, float(T_floor), float(T_ceil), lr, efl, ece)
             return Q
         rho = h.rho[s]
         rhoe = h.E[s] - 0.5 * (h.mx[s] ** 2 + h.my[s] ** 2 + h.mz[s] ** 2) / rho
         H = (rhoe - rho * self.e0) / dt
-        a = dt * lam
+        a = dt * lam * (self.rho0 / rho)                 # lambda* = lambda rho^n / rho*
         Qe = (Q - a * H) / (1.0 + a)
         Qe = xp.where(T < T_floor, xp.maximum(Qe, 0.0), xp.where(T > T_ceil, xp.minimum(Qe, 0.0), Qe))
+        # not past the table-edge temperatures within the step
+        *_, lr_d, efl_d, ece_d = self._edge_tables(T_floor, T_ceil)
+        lrho = xp.log10(rho)
+        e_s = rhoe / rho
+        e_fl = xp.interp(lrho, lr_d, efl_d)
+        e_ce = xp.interp(lrho, lr_d, ece_d)
+        Qe = xp.where((Qe < 0.0) & (e_s > e_fl), xp.maximum(Qe, rho * (e_fl - e_s) / dt), Qe)
+        Qe = xp.where((Qe > 0.0) & (e_s < e_ce), xp.minimum(Qe, rho * (e_ce - e_s) / dt), Qe)
         h.E[s] = h.E[s] + dt * Qe
         return Qe

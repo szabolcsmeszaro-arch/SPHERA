@@ -158,6 +158,31 @@ def _shift_sample(a, sx: float, sy: float):
             + fx * ((1.0 - fy) * a[..., x1[:, None], y0[None, :]] + fy * a[..., x1[:, None], y1[None, :]]))
 
 
+def lagrange3(s, k, k0, nz):
+    """Weights (w_a, w_b, w_c) and levels (a, b, c) of the 3-point Lagrange derivative at level k of a ray with path
+    coordinate s on levels k0 .. nz-1: central inside, one-sided 3-point at the top; 2-point if only 2 levels. On a
+    tangent ray s ~ sqrt(r - p) near the turning level, so the two spacings above it keep the ratio sqrt(2) - 1 at
+    any resolution and the plain central difference stayed first order there (an O(dz^1/2) error)."""
+    if nz - k0 < 3:
+        h = s[k0 + 1] - s[k0]
+        return (-1.0 / h, 1.0 / h, 0.0), (k0, k0 + 1, k0 + 1)
+    if k >= nz - 1:
+        a1, a2 = s[nz - 2] - s[nz - 3], s[nz - 1] - s[nz - 2]
+        return ((a2 / (a1 * (a1 + a2)), -(a1 + a2) / (a1 * a2), (2.0 * a2 + a1) / (a2 * (a1 + a2))),
+                (nz - 3, nz - 2, nz - 1))
+    h1, h2 = s[k] - s[k - 1], s[k + 1] - s[k]
+    return (-h2 / (h1 * (h1 + h2)), (h2 - h1) / (h1 * h2), h1 / (h2 * (h1 + h2))), (k - 1, k, k + 1)
+
+
+def _ray_derivative(I_, D_, s, k0, nz):
+    """dI/ds on levels k0 .. nz-1 (lagrange3); at k0 that of the level above (core rays: the bottom diffusion
+    condition flattens q_up between the two lowest levels; tangent rays: zero weight at the turning level)."""
+    for k in range(k0 + 1, nz):
+        (wa, wb, wc), (a, b, c) = lagrange3(s, k, k0, nz)
+        D_[k] = wa * I_[a] + wb * I_[b] + wc * I_[c]
+    D_[k0] = D_[k0 + 1]
+
+
 def _interval(c0, c1, ds):
     from .rt import _log_mean
     dtau = _log_mean(np, c0, c1) * ds                    # chi exponential in space (rt.py)
@@ -218,7 +243,7 @@ class SphericalRT:
                 c1 = _shift_sample(chi[:, 1], sxu[1], syu[1])
                 s1 = _shift_sample(S[:, 1], sxu[1], syu[1])
                 dtau0, _, _ = _interval(c_prev, c1, s[1] - s[0])
-                q = -(s1 - s_prev) / np.maximum(dtau0, 1.0e-300)          # diffusion at the bottom
+                q = np.maximum(-(s1 - s_prev) / np.maximum(dtau0, 1.0), -s_prev)   # diffusion at the bottom: dS/dtau over at least unit optical depth, I_up >= 0
             else:
                 q = ID[k0] - s_prev                                       # turning point: I_up = I_dn
             QU[k0], IU[k0] = q, q + s_prev
@@ -233,10 +258,7 @@ class SphericalRT:
             # dI/ds along both halves (s increasing upward)
             DU = np.zeros_like(IU); DD = np.zeros_like(ID)
             for I_, D_ in ((IU, DU), (ID, DD)):
-                D_[k0] = (I_[k0 + 1] - I_[k0]) / (s[k0 + 1] - s[k0])
-                for k in range(k0 + 1, nz - 1):
-                    D_[k] = (I_[k + 1] - I_[k - 1]) / (s[k + 1] - s[k - 1])
-                D_[nz - 1] = (I_[nz - 1] - I_[nz - 2]) / (s[nz - 1] - s[nz - 2])
+                _ray_derivative(I_, D_, s, k0, nz)
             for k in range(k0, nz):
                 w = R["w"][f][k]
                 if w == 0.0:

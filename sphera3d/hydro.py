@@ -86,6 +86,23 @@ def _hllc(xp, rL, uL, aL, bL, pL, EL, cL, rR, uR, aR, bR, pR, ER, cR):
     return out
 
 
+def open_flux_scale(xp, m):
+    """Per-column factor of the open bottom's continued mass flux m: inflows (m > 0) and outflows (m < 0) scaled
+    separately to the smaller of their totals, so the net flux is zero, no column changes direction and no flux is
+    amplified (0 where only one direction exists). Backend scalars, no host synchronisation. (Scaling both to the
+    mean of the totals, 2026-12-21 morning, amplified the inflows by mean / inflow total when the inflows were
+    weak: after a re-centring upwards the new bottom layers are at rest while the downflows still arrive, and the
+    few inflow columns got a huge ghost mass flux that shocked the bottom cell beyond the tables - Arcturus 64^3
+    at 12.8 d.)"""
+    mp = xp.sum(xp.maximum(m, 0.0))
+    mn = -xp.sum(xp.minimum(m, 0.0))
+    ok = (mp > 0.0) & (mn > 0.0)
+    mt = xp.minimum(mp, mn)
+    a = xp.where(ok, mt / xp.where(mp > 0.0, mp, 1.0), 0.0)
+    b = xp.where(ok, mt / xp.where(mn > 0.0, mn, 1.0), 0.0)
+    return xp.where(m > 0.0, a, b)
+
+
 class Hydro3D:
     def __init__(self, xp, eos, nx, ny, nz, dx, dy, dz_cells, z_centers, R1, mass_g, e_bottom_in, P_bottom_ghost,
                  cfl=0.4, radial_damping_time=0.0, bottom="closed", e_relax=None, relax_depth=0.0, relax_time=0.0,
@@ -148,6 +165,15 @@ class Hydro3D:
         from .cpu_numba import available
         self.use_cpu_kernels = (not is_cupy(xp)) and available()
         self._cpu = None
+
+    def weno_z_coef(self, host: bool = False):
+        """(CP, DP, CM, DM): grid-specific WENO5 coefficients in z (hydro_weno.weno_z_coefficients), backend arrays
+        (host=True: NumPy), computed once."""
+        if getattr(self, "_wz_np", None) is None:
+            from .hydro_weno import weno_z_coefficients
+            self._wz_np = tuple(np.ascontiguousarray(c) for c in weno_z_coefficients(self.dz_np))
+            self._wz = tuple(self.xp.asarray(c) for c in self._wz_np)
+        return self._wz_np if host else self._wz
 
     # ------------------------------------------------------------------ state access
     @property
@@ -228,33 +254,66 @@ class Hydro3D:
           model's hydrostatic ghost pressure, i.e. the column mass), uniform total pressure across the layer: a
           column whose flow speeds up gets a lower ghost pressure, which brakes it (no runaway), and the mean
           momentum flux <rho v_z^2> is accounted for (the former fixed mean gas pressure pushed mass in);
-        * inflows (v_z > 0 in the bottom cell) on the inflow adiabat at that pressure (fixed entropy: rho and
-          e = e_adiabat(rho) solved together), at rest horizontally; outflows keep the bottom cell's e, v_x, v_y;
-        * mass flux continued, not velocity: (rho v_z)_ghost = OPEN_INFLOW_DAMP x (rho v_z) of the bottom cell for
-          inflows, = it for outflows, minus the layer's horizontal mean (zero net mass flux through the bottom).
+        * inflows (v_z > 0 in the bottom cell) on the inflow adiabat at that pressure: P(rho, e_ad(rho)) = P_want
+          solved for rho by Newton's method in log rho (_adiabat_rho; before 2026-12-21 two fixed-point passes
+          rho <- HSE(P_want, e), e <- e_ad(rho), which contract only by Gamma - 1 ~ 2/3 per pass and left the
+          inflow off the adiabat, the more so after a re-centring changed P_bot), at rest horizontally; outflows keep
+          the bottom cell's e, v_x, v_y;
+        * mass flux continued, not velocity: m = (rho v_z) of the bottom cell (x OPEN_INFLOW_DAMP for inflows); the
+          inflows and the outflows are then scaled separately to the mean of their totals, so the net mass flux
+          through the bottom is zero and every column keeps its direction (subtracting the layer mean, as before
+          2026-12-21, shifted all columns up by the damped inflow surplus and turned weak outflows into ghost
+          inflows carrying the outflows' e and v_x, v_y). The totals are scaled to the smaller of the two (never
+          amplified); with a balanced bottom layer both continue at OPEN_INFLOW_DAMP (0.9).
         """
         xp = self.xp
         kb = NG
         rb, vb, eb = rho[kb], vz[kb], e[kb]
         inflow = vb > 0.0
         mflux = rb * vb * xp.where(inflow, OPEN_INFLOW_DAMP, 1.0)
-        ram = rb * vb * vb
+        mg = mflux * open_flux_scale(xp, mflux)
         for m in range(1, NG + 1):
             k = kb - m
             Pb = self.P_bot[NG - m]
-            P_want = xp.maximum(Pb - ram, 0.5 * Pb)
-            e_g = xp.where(inflow, self.e_in[NG - m], eb)
-            r_g = self._hse_rho(P_want, 0.0, e_g, rb)
-            if self.ad_lr is not None:                  # rho and e on the adiabat together (2 passes)
-                for _ in range(2):
-                    e_g = xp.where(inflow, xp.interp(xp.log10(r_g), self.ad_lr, self.ad_e), eb)
-                    r_g = self._hse_rho(P_want, 0.0, e_g, r_g)
-            mg = mflux - xp.mean(mflux)                 # zero net mass flux through the bottom
+            # total pressure P + rho_g v_g^2 = P_bot with the ghost's own ram pressure mg^2 / rho_g (2 passes; the
+            # bottom cell's rho v^2, used until 2026-12-21, overstated it by ~1 - 0.9^2 of rho v^2 for the damped
+            # inflows and after the flux scaling)
+            r_g = rb
+            for _ in range(2):
+                P_want = xp.maximum(Pb - mg * mg / r_g, 0.5 * Pb)
+                r_out = self._hse_rho(P_want, 0.0, eb, r_g)
+                if self.ad_lr is not None:
+                    r_in, e_inf = self._adiabat_rho(P_want, r_g)
+                else:
+                    e_inf = self.e_in[NG - m]
+                    r_in = self._hse_rho(P_want, 0.0, e_inf, r_g)
+                r_g = xp.where(inflow, r_in, r_out)
             rho[k] = r_g
-            e[k] = e_g
+            e[k] = xp.where(inflow, e_inf, eb)
             vz[k] = mg / r_g
             vx[k] = xp.where(inflow, 0.0, vx[kb])
             vy[k] = xp.where(inflow, 0.0, vy[kb])
+
+    ADIABAT_NEWTON_ITER = 6
+    ADIABAT_DLR = 1.0e-3            # step of the numerical derivative d ln P / d log10 rho along the adiabat
+
+    def _adiabat_rho(self, P_want, r0):
+        """(rho, e) on the inflow adiabat with P(rho, e_ad(rho)) = P_want: Newton's method in log10 rho from r0
+        (derivative by a forward difference; steps limited to 0.3 dex). Same operations as the GPU / Numba
+        kernels (adiabat_rho)."""
+        xp = self.xp
+        lr = xp.log10(r0) + 0.0 * P_want
+        lPw = xp.log(P_want)
+        h = self.ADIABAT_DLR
+        for _ in range(self.ADIABAT_NEWTON_ITER):
+            e0 = xp.interp(lr, self.ad_lr, self.ad_e)
+            e1 = xp.interp(lr + h, self.ad_lr, self.ad_e)
+            P0 = self.eos.lookup(xp, 10.0 ** lr, e0)[1]
+            P1 = self.eos.lookup(xp, 10.0 ** (lr + h), e1)[1]
+            d = (xp.log(P1) - xp.log(P0)) / h
+            d = xp.where(d > 0.1, d, 2.3)
+            lr = lr + xp.clip(-(xp.log(P0) - lPw) / d, -0.3, 0.3)
+        return 10.0 ** lr, xp.interp(lr, self.ad_lr, self.ad_e)
 
     # ------------------------------------------------------------------ time step
     def max_rate(self, prims):
@@ -476,8 +535,9 @@ class Hydro3D:
         then from the EOS table at the new rho and T: interpolating e itself across the hydrogen ionisation zone,
         where T(e) is far from linear, overshot T by up to ~1700 K; the grid is stretched). Above the old top:
         isothermal hydrostatic continuation of each column (its top T, rho
-        falling with the column's pressure scale height, v_z = 0); below the old bottom: the bottom layer continued
-        with the horizontal mean density scale height, e on the inflow adiabat (or the bottom e), at rest. Material
+        falling with the column's pressure scale height, v_z = 0); below the old bottom: horizontally uniform layers
+        at rest on the bottom layers' quadratic ln <P + rho v_z^2>(z) continued down, in hydrostatic equilibrium with
+        it (rho = -dP/dz / g), e from the EOS; the open bottom's P_bot then comes from the same fit. Material
         shifted out of the box is removed, so the mass changes (that is the purpose: the box mass sets where the
         photosphere ends up). The ghost cells follow from the interior at the next step."""
         xp = self.xp
@@ -491,7 +551,9 @@ class Hydro3D:
         below = zt < z[0]
         rho, vx, vy, vz, e, P, T = (a[s] for a in self.primitives()[:7])
         if self.bottom == "open":       # the held ghost pressures relative to the old interior's extrapolation
-            off = self._P_bot_offsets(self._bottom_lnP(P, rho, vz), z)
+            lp_old = self._bottom_lnP(P, rho, vz)
+            off = self._P_bot_offsets(lp_old, z)
+            fit_old = self._lnP_fit(lp_old, z)
         lr = xp.log(rho)
         lT = xp.log(T)
         jd = xp.asarray(j)
@@ -506,19 +568,35 @@ class Hydro3D:
             H = P[-1] / (rho[-1] * float(g_top))                        # (nx, ny) pressure scale height of the top
             dza = xp.asarray(zt[ka] - z[-1])[:, None, None]
             lr_n[ka] = lr[-1][None] - dza / H[None]
+            # floored at RHO_FLOOR_REL x the layer mean continued with the mean scale height: a cold pocket (small H)
+            # fell off without limit (underflow), and the density floor runs only in the next step (until 2026-12-21)
+            lr_mean = math.log(float(xp.mean(rho[-1])))
+            H_mean = float(xp.mean(P[-1])) / (float(xp.mean(rho[-1])) * float(g_top))
+            lr_fl = math.log(RHO_FLOOR_REL) + lr_mean - xp.asarray(zt[ka] - z[-1])[:, None, None] / H_mean
+            lr_n[ka] = xp.maximum(lr_n[ka], lr_fl)
             lT_n[ka] = lT[-1][None]
             vz_n[ka] = 0.0
         e_n = self._e_of_T(xp.exp(lr_n), xp.exp(lT_n))
         if below.any():
+            # new layers below the old bottom: horizontally uniform and at rest, on the old bottom layers' quadratic
+            # ln <P + rho v_z^2>(z) continued down (the same fit gives P_bot below), in hydrostatic equilibrium with
+            # it: rho = -dP/dz / g, e from the EOS at (rho, P). (Before 2026-12-21 each column continued the bottom
+            # layer's own density with the inflow adiabat's e: overpressure spikes in dense downflow columns. Uniform
+            # layers on the adiabat, or with the mean density continued, with P_bot refitted through them, still
+            # made the box take in 1.5-1.7% of its mass within 4 min of an 85 km upward shift (32^3 Sun): the fit
+            # through the new layer, extrapolated 2 cells down, amplified their small mismatch ~3x.)
             kb = np.nonzero(below)[0]
-            m0, m1 = float(xp.mean(lr[0])), float(xp.mean(lr[1]))
-            H_rho = (z[1] - z[0]) / max(m0 - m1, 1e-6)                    # density scale height at the bottom
-            dzb = xp.asarray(z[0] - zt[kb])[:, None, None]
-            lr_n[kb] = lr[0][None] + dzb / H_rho
-            if self.ad_lr is not None:
-                e_n[kb] = xp.interp(lr_n[kb] / math.log(10.0), self.ad_lr, self.ad_e)
+            if self.bottom == "open":
+                fit_b = fit_old
             else:
-                e_n[kb] = e[0][None]
+                fit_b = self._lnP_fit(self._bottom_lnP(P, rho, vz), z)
+            zr = zt[kb] - z[0]
+            Pk = np.exp(np.polyval(fit_b, zr))
+            dlnP = np.minimum(np.polyval(np.polyder(fit_b), zr), -1e-12)
+            rk = xp.asarray(-Pk * dlnP / self.g_np[NG + kb])
+            ek = self._e_of_P(rk, xp.asarray(Pk))
+            lr_n[kb] = xp.log(rk)[:, None, None] + 0.0 * lr_n[kb]
+            e_n[kb] = ek[:, None, None] + 0.0 * e_n[kb]
             vx_n[kb] = 0.0
             vy_n[kb] = 0.0
             vz_n[kb] = 0.0
@@ -534,9 +612,13 @@ class Hydro3D:
             # pressure at its own height times its old offset from the old interior's extrapolation. (One common
             # factor, the bottom cell's pressure ratio, was too small for the ghosts below it: H_p shrinks upward,
             # so after a downward shift of 94 km the box lost another 0.36% of its mass while it settled.)
-            nf = min(self.BOT_FIT_LAYERS, nz)
-            P_new = xp.stack([self.eos.lookup(xp, r[k], e_n[k])[1] for k in range(nf)])
-            self.set_P_bot(self._P_bot_from_offsets(self._bottom_lnP(P_new, r[:nf], vz_n[:nf]), z, off))
+            if below.any():          # upward shift: the old structure's fit at the ghosts' old heights z_g + delta
+                self.set_P_bot([math.exp(float(np.polyval(fit_old, zg + float(delta) - z[0])) + o)
+                                for o, zg in zip(off, self._z_ghost(z))])
+            else:                    # downward shift: the new (real) bottom layers' fit
+                nf = min(self.BOT_FIT_LAYERS, nz)
+                P_new = xp.stack([self.eos.lookup(xp, r[k], e_n[k])[1] for k in range(nf)])
+                self.set_P_bot(self._P_bot_from_offsets(self._bottom_lnP(P_new, r[:nf], vz_n[:nf]), z, off))
 
     BOT_FIT_LAYERS = 5      # bottom layers of the quadratic ln P_total(z) fit used to rescale P_bot at a re-centring
 
@@ -576,13 +658,38 @@ class Hydro3D:
         self.set_P_bot(self._P_bot_from_offsets(self._bottom_lnP(P, rho, vz), z, off))
 
     def set_P_bot(self, values):
-        """New held pressures of the open bottom's ghost layers (also in the GPU / Numba kernels' arguments)."""
+        """New held pressures of the open bottom's ghost layers (also in the GPU / Numba kernels' arguments), and
+        the inflow e at the ghost levels with them: on the inflow adiabat at the new pressures (re-centring changes
+        P_bot by 10-30%; e_in kept from the start then no longer matched; it is the inflow e only without an
+        adiabat, else the kernels solve on the adiabat directly)."""
         self.P_bot = [float(v) for v in values]
+        if self.ad_lr is not None and float(self.xp.max(self.rho[NG])) > 0.0:
+            xp = self.xp
+            r0 = xp.mean(self.rho[NG]) + xp.zeros(len(self.P_bot))
+            r, e = r0, None
+            for _ in range(5):                           # 5 x 6 Newton steps: converged from any start
+                r, e = self._adiabat_rho(xp.asarray(np.asarray(self.P_bot, dtype=np.float64)), r)
+            self.e_in = xp.asarray(e, dtype=xp.float64)
         for fh in (self._fused, self._cpu):
             if fh is not None and hasattr(fh, "ob_args"):
-                arr = fh.ob_args[0]                     # NumPy (Numba path) or CuPy (fused GPU path) array
-                arr[...] = np.asarray(self.P_bot, dtype=np.float64) if isinstance(arr, np.ndarray) \
-                    else self.xp.asarray(np.asarray(self.P_bot, dtype=np.float64))
+                for j, vals in ((0, self.P_bot), (1, self.e_in)):
+                    arr = fh.ob_args[j]                 # NumPy (Numba path) or CuPy (fused GPU path) array
+                    v = np.asarray(vals.get() if hasattr(vals, "get") else vals, dtype=np.float64)
+                    arr[...] = v if isinstance(arr, np.ndarray) else self.xp.asarray(v)
+
+    def _e_of_P(self, rho, P, n_iter=50):
+        """Specific internal energy at (rho, P) from the EOS table (bisection in log(e + e_off); P(rho, e) increases
+        with e)."""
+        xp, eos = self.xp, self.eos
+        lo = xp.full(rho.shape, float(eos.le[0]))
+        hi = xp.full(rho.shape, float(eos.le[-1]))
+        for _ in range(n_iter):
+            mid = 0.5 * (lo + hi)
+            Pm = eos.lookup(xp, rho, 10.0 ** mid - eos.e_off)[1]
+            low = Pm < P
+            lo = xp.where(low, mid, lo)
+            hi = xp.where(low, hi, mid)
+        return 10.0 ** (0.5 * (lo + hi)) - eos.e_off
 
     def _e_of_T(self, rho, T, n_iter=50):
         """Specific internal energy at (rho, T) from the EOS table (bisection in log(e + e_off) over the table's

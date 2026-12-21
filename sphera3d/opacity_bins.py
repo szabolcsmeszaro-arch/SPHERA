@@ -19,6 +19,7 @@ Opacities are mass opacities [cm^2/g]; B_b is in erg/s/cm^2/sr (sum_b B_b = sigm
 
 import hashlib
 import json
+import math
 import os
 import time
 from dataclasses import dataclass, field
@@ -78,6 +79,16 @@ class BinnedOpacity:
         i = x.astype(xp.int32)
         f = x - i
         return xp.exp((1.0 - f) * self.ln_B[:, i] + f * self.ln_B[:, i + 1])
+
+    def dBdT(self, xp: Any, T: Any, B: Any):
+        """dB_b/dT of the table's interpolant (ln B linear in log T) at T, given B = planck(T): B d ln B / dT, the
+        slope of the interval of T (at and beyond the table ends that of the end interval). A forward difference
+        B(1.001 T) - B(T) was 0 at and beyond the hot end of the table, which switched the implicit radiative
+        relaxation off for exactly the overheated cells (until 2026-12-21)."""
+        dl = float(self.lT_B[1] - self.lT_B[0])
+        x = xp.clip((xp.log10(T) - float(self.lT_B[0])) / dl, 0.0, len(self.lT_B) - 1.000001)
+        i = x.astype(xp.int32)
+        return B * (self.ln_B[:, i + 1] - self.ln_B[:, i]) / (dl * math.log(10.0) * T)
 
     def save(self, path: str) -> None:
         tmp = path + ".tmp.npz"
@@ -142,18 +153,20 @@ C2_NM_K = 1.4387769e7          # second radiation constant hc/k [nm K]
 
 def _planck_fraction_above(x):
     """Fraction of sigma T^4 / pi in the Planck function at x = hc / (lambda k T) > x (lambda shorter):
-    (15 / pi^4) sum_n e^{-n x} (x^3/n + 3 x^2/n^2 + 6 x/n^3 + 6/n^4) (x >= 0.05)."""
+    (15 / pi^4) sum_n e^{-n x} (x^3/n + 3 x^2/n^2 + 6 x/n^3 + 6/n^4) for x >= 1, 1 - the Rayleigh-Jeans side below
+    (the 200-term series converges slowly at small x, i.e. high T: x < 0.05 above ~3 MK at 91 nm)."""
     x = np.asarray(x, dtype=np.float64)
     out = np.zeros_like(x)
     for n in range(1, 200):
         out += np.exp(-n * x) * (x ** 3 / n + 3 * x ** 2 / n ** 2 + 6 * x / n ** 3 + 6.0 / n ** 4)
-    return (15.0 / np.pi ** 4) * out
+    return np.where(x < 1.0, 1.0 - _planck_fraction_below(np.minimum(x, 1.0)), (15.0 / np.pi ** 4) * out)
 
 
 def _planck_fraction_below(x):
-    """Fraction of sigma T^4 / pi at x' < x (lambda longer), Rayleigh-Jeans side, x < ~1."""
+    """Fraction of sigma T^4 / pi at x' < x (lambda longer), Rayleigh-Jeans side, x < ~1 (series of
+    int_0^x t^3 / (e^t - 1) dt, to x^9)."""
     x = np.asarray(x, dtype=np.float64)
-    return (15.0 / np.pi ** 4) * (x ** 3 / 3.0 - x ** 4 / 8.0 + x ** 5 / 60.0 - x ** 7 / 5040.0)
+    return (15.0 / np.pi ** 4) * (x ** 3 / 3.0 - x ** 4 / 8.0 + x ** 5 / 60.0 - x ** 7 / 5040.0 + x ** 9 / 272160.0)
 
 
 def add_planck_tails(opa, wl_min_nm: float, wl_max_nm: float, share_short=None, share_long=None) -> None:
@@ -359,7 +372,9 @@ def build_binned_opacities(cfg, abund, eos, xp, on_gpu: bool, cache_dir: str, re
     tau_b = np.empty_like(kR_ref)
     tau_b[0] = tau_top * kR_ref[0] / chi_R_top
     tau_b[1:] = tau_b[0] + np.cumsum(0.5 * (kR_ref[1:] + kR_ref[:-1]) * dr[:, None], axis=0)
-    lPref = np.log10(ref.P_gas)
+    # the gas pressure's monotonic envelope (np.interp needs increasing abscissae; P_gas of an extended giant can
+    # dip where radiation pressure takes over - before 2026-12-21 that broke the P -> tau_b mapping)
+    lPref = np.maximum.accumulate(np.log10(ref.P_gas)) + 1e-12 * np.arange(len(ref.P_gas))
 
     def log_tau_b_at(lP_q, b):
         lt = np.log10(np.maximum(tau_b[:, b], 1e-300))
@@ -402,6 +417,13 @@ def build_binned_opacities(cfg, abund, eos, xp, on_gpu: bool, cache_dir: str, re
             continue
         for ip in np.where(~np.all(np.isfinite(row) & (row > 0), axis=1))[0]:
             row[ip] = row[good[np.argmin(np.abs(good - ip))]]
+    # temperature rows with no converged point at all: the nearest good row (until 2026-12-21 they kept NaN)
+    row_ok = np.array([np.all(np.isfinite(kap_b[it]) & (kap_b[it] > 0)) for it in range(len(lT))])
+    if not row_ok.any():
+        raise ValueError("binned opacity table: no temperature row has a converged EOS point")
+    good_rows = np.where(row_ok)[0]
+    for it in np.where(~row_ok)[0]:
+        kap_b[it] = kap_b[good_rows[np.argmin(np.abs(good_rows - it))]]
     ln_kappa = np.log(np.maximum(np.moveaxis(kap_b, 2, 0), 1e-30))
 
     # ---- 4) bin-integrated Planck functions

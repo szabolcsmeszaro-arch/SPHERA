@@ -2,6 +2,10 @@
 
 import glob
 import os
+import queue
+import re
+import subprocess
+import threading
 from collections import deque
 from typing import Dict, List, Optional, Sequence
 
@@ -425,9 +429,10 @@ class FrameWriter:
     Frame data are plain NumPy arrays (copied at submission), so the workers never touch the GPU.
     """
 
-    def __init__(self, workers: int = 2, render=None):
+    def __init__(self, workers: int = 2, render=None, videos: "Optional[VideoStreams]" = None):
         self.render = render_frame if render is None else render   # top-level function (picklable)
         self.workers = max(int(workers), 0)
+        self.videos = videos           # streaming video encoders (VideoStreams): finished frames go there in order
         self._pool = None
         self._pending = deque()
         if self.workers > 0:
@@ -451,11 +456,14 @@ class FrameWriter:
         """Draw path with the top-level function render (e.g. the relaxation pages, relax.render_relax_page)."""
         if self._pool is None:
             render(path, *args, **kwargs)
+            self._emit(path)
             return
+        self._collect_done()                       # frames finished meanwhile go to the videos right away
         while len(self._pending) >= 4 * self.workers:
             self._collect_oldest()
             if self._pool is None:
                 render(path, *args, **kwargs)
+                self._emit(path)
                 return
         try:
             fut = self._pool.submit(render, path, *args, **kwargs)
@@ -463,8 +471,18 @@ class FrameWriter:
             print(f"[3D] Background frame drawing stopped ({exc!r}); drawing frames in the main process")
             self._fallback()
             render(path, *args, **kwargs)
+            self._emit(path)
             return
         self._pending.append((fut, render, path, args, kwargs))
+
+    def _emit(self, path: str) -> None:
+        if self.videos is not None:
+            self.videos.add(path)
+
+    def _collect_done(self) -> None:
+        """Collect the finished frames at the head of the queue (submission order; never waits)."""
+        while self._pending and self._pool is not None and self._pending[0][0].done():
+            self._collect_oldest()
 
     def _collect_oldest(self) -> None:
         fut, render, path, args, kwargs = self._pending.popleft()
@@ -473,8 +491,11 @@ class FrameWriter:
         except Exception as exc:
             print(f"[3D] Background drawing of {os.path.basename(path)} failed ({exc!r}); "
                   "drawing this and all later frames in the main process")
+            render(path, *args, **kwargs)          # this frame first: the videos take the frames in order
+            self._emit(path)
             self._fallback()
-            render(path, *args, **kwargs)
+            return
+        self._emit(path)
 
     def _fallback(self) -> None:
         """Stop the pool; draw every still-queued frame in the calling process."""
@@ -493,6 +514,7 @@ class FrameWriter:
                     ok = False
             if not ok:
                 render(path, *args, **kwargs)
+            self._emit(path)
 
     def close(self, wait: bool = True) -> None:
         """Wait for all queued frames (wait=True) or drop them (wait=False, e.g. after an error)."""
@@ -507,6 +529,206 @@ class FrameWriter:
                 self._pool.shutdown(wait=wait, cancel_futures=not wait)
                 self._pool = None
             self._pending.clear()
+
+
+VIDEO_PART_DIR = "video_parts"
+
+
+class VideoStreams:
+    """Encodes the frames into their MP4 videos while the run goes on, instead of all at the end.
+
+    One ffmpeg process per video stays open; a background thread decodes every finished frame (FrameWriter, in
+    order; PIL, ~30 ms at 1920 x 1080, mostly outside the GIL: +4% on a pure-Python main thread even when it never
+    pauses) and pipes the raw pixels to it (H.264, libx264 preset medium, crf, look-ahead 10 frames). Each run
+    session writes its own fragmented MP4 part, video_parts/<video>.partNNN.mp4, playable while it grows; frames
+    show up ~14 frames late (the encoder's look-ahead and B-frames; piping the PNG files themselves delayed them by
+    ~30 frames, ffmpeg's PNG parsing; -tune zerolatency: 2 frames but 38% larger files). close() joins the parts
+    of all sessions (a restart adds a part) into the final <video>.mp4 without re-encoding. The ffmpeg processes
+    use ~25 ms of CPU per frame and video, which the GPU-bound simulation does not wait for (rebuilding every
+    video after every frame grows with the square of the number of frames and cannot keep up).
+
+    videos: frame-name prefix (the part of the PNG name before _NNNNN.png: 'frame', 'relax1', 'tomo', ...) ->
+    path of the final MP4. Frames with other prefixes are ignored.
+    """
+
+    def __init__(self, out_dir: str, videos: Dict[str, str], fps: int, crf: int, threads: int = 2):
+        import imageio_ffmpeg
+
+        self.exe = imageio_ffmpeg.get_ffmpeg_exe()
+        self.videos = dict(videos)
+        self.part_dir = os.path.join(out_dir, VIDEO_PART_DIR)
+        os.makedirs(self.part_dir, exist_ok=True)
+        self.fps, self.crf, self.threads = int(fps), int(crf), int(threads)
+        self.n_frames: Dict[str, int] = {}
+        self._sent: Dict[str, List[str]] = {}     # PNG files streamed in this session, per video
+        self._procs: Dict[str, tuple] = {}
+        self._failed: Dict[str, str] = {}
+        self._q: "queue.Queue" = queue.Queue()
+        self._closed = False
+        self._thread = threading.Thread(target=self._run, name="video-streams", daemon=True)
+        self._thread.start()
+
+    @staticmethod
+    def _stem(mp4_path: str) -> str:
+        return os.path.splitext(os.path.basename(mp4_path))[0]
+
+    def parts(self, prefix: str) -> List[str]:
+        return sorted(glob.glob(os.path.join(self.part_dir, glob.escape(self._stem(self.videos[prefix]))
+                                             + ".part[0-9][0-9][0-9].mp4")))
+
+    def add(self, path: str) -> None:
+        m = re.fullmatch(r"(.+)_(\d+)\.png", os.path.basename(path))
+        if m and m.group(1) in self.videos:
+            self._q.put((m.group(1), path))
+
+    def _open(self, prefix: str, w: int, h: int):
+        part = os.path.join(self.part_dir, f"{self._stem(self.videos[prefix])}.part{len(self.parts(prefix)) + 1:03d}.mp4")
+        # output: one fragment per frame, written at once; x264 look-ahead 10 frames (default 40)
+        cmd = [self.exe, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}",
+               "-framerate", str(self.fps), "-i", "-", "-c:v", "libx264", "-preset", "medium", "-crf", str(self.crf), "-pix_fmt", "yuv420p",
+               "-threads", str(self.threads), "-x264-params", "rc-lookahead=10:sync-lookahead=0",
+               "-flush_packets", "1", "-movflags", "+frag_every_frame+empty_moov+default_base_moof", part]
+        log = open(part + ".log", "wb")
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=log, creationflags=flags)
+        self._procs[prefix] = (proc, part, log, (w, h))
+        return proc
+
+    def _run(self) -> None:
+        while True:
+            item = self._q.get()
+            if item is None:
+                return
+            prefix, path = item
+            if prefix in self._failed:
+                continue
+            try:
+                from PIL import Image
+
+                with Image.open(path) as im:
+                    rgb = im.convert("RGB")
+                size = rgb.size
+                if prefix not in self._procs:
+                    if size[0] % 2 or size[1] % 2:
+                        raise ValueError(f"frame size {size[0]}x{size[1]} must be even for H.264")
+                    self._open(prefix, *size)
+                proc, _, _, size0 = self._procs[prefix]
+                if size != size0:                    # e.g. a frame size changed by hand: as make_video, skip it
+                    continue
+                proc.stdin.write(rgb.tobytes())
+                proc.stdin.flush()
+                self.n_frames[prefix] = self.n_frames.get(prefix, 0) + 1
+                self._sent.setdefault(prefix, []).append(os.path.abspath(path))
+            except Exception as exc:                 # ffmpeg gone, file missing, ...: the end of the run re-encodes
+                self._failed[prefix] = repr(exc)
+                print(f"[3D] Streaming video {os.path.basename(self.videos[prefix])} stopped ({exc!r}); it will be "
+                      "made from the PNG frames at the end", flush=True)
+                if prefix in self._procs:
+                    try:
+                        self._procs[prefix][0].kill()
+                    except Exception:
+                        pass
+
+    def close(self, finalize: bool = True) -> Dict[str, str]:
+        """Finish this session's parts; finalize: join all parts of every video into its final MP4.
+        Returns {prefix: final MP4 path} for the videos that were made ('' where streaming failed: re-encode)."""
+        if self._closed:
+            return {}
+        self._closed = True
+        self._q.put(None)
+        self._thread.join()
+        for prefix, (proc, part, log, _) in self._procs.items():
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                rc = proc.wait(timeout=900)
+            except Exception:
+                proc.kill()
+                rc = -1
+            log.close()
+            if rc != 0 and prefix not in self._failed:
+                self._failed[prefix] = f"ffmpeg exit code {rc}"
+            if rc == 0:                              # the frames this part holds (checked when the parts are joined)
+                with open(part + ".frames", "w", encoding="utf-8") as fh:
+                    fh.write("\n".join(self._sent.get(prefix, [])) + "\n")
+            if os.path.isfile(part + ".log") and os.path.getsize(part + ".log") == 0:
+                os.remove(part + ".log")
+        if not finalize:
+            return {}
+        out = {}
+        for prefix, final in self.videos.items():
+            parts = self.parts(prefix)
+            if prefix in self._failed or not parts or not self._parts_match_frames(prefix, parts):
+                out[prefix] = ""
+                continue
+            out[prefix] = self._join(parts, final)
+        return out
+
+    def _parts_match_frames(self, prefix: str, parts: List[str]) -> bool:
+        """True when the parts hold exactly the PNG frames of this video now on disk, in order (not so after a
+        session was stopped without finishing its part, or frames were deleted or redrawn between sessions: the
+        video is then encoded from the PNG frames)."""
+        held = []
+        for p in parts:
+            if not os.path.isfile(p + ".frames"):
+                return False
+            with open(p + ".frames", encoding="utf-8") as fh:
+                held += [ln.strip() for ln in fh if ln.strip()]
+        if not held:
+            return False
+        on_disk = sorted(glob.glob(os.path.join(glob.escape(os.path.dirname(held[0])), f"{prefix}_*.png")))
+        return [os.path.normcase(os.path.abspath(f)) for f in on_disk] == [os.path.normcase(f) for f in held]
+
+    def _join(self, parts: List[str], final: str) -> str:
+        lst = final + ".parts.txt"
+        tmp = final + ".tmp.mp4"
+        with open(lst, "w", encoding="utf-8") as fh:
+            for p in parts:
+                fh.write("file '" + os.path.abspath(p).replace("\\", "/").replace("'", "'\\''") + "'\n")
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        cmd = [self.exe, "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy",
+               "-movflags", "+faststart", tmp]
+        r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=flags)
+        os.remove(lst)
+        if r.returncode != 0 or not os.path.isfile(tmp):
+            print(f"[3D] Joining the video parts of {os.path.basename(final)} failed "
+                  f"({r.stderr.decode(errors='replace').strip()[:200]}); it will be made from the PNG frames")
+            if os.path.isfile(tmp):
+                os.remove(tmp)
+            return ""
+        os.replace(tmp, final)
+        return final
+
+
+# extra diagnostic movies (viz_extra.py): (summary key, video name, frame-name prefix in png_extra/)
+EXTRA_VIDEOS = (("tomography", "tomography", "tomo"), ("cutaway3d", "cutaway3d", "cube"),
+                ("hovmoller", "hovmoller", "hov"), ("T_tau_phase", "T_tau_phase", "phase"))
+
+
+def video_streams(cfg, out: str, relax_pages: int, extra: bool = True):
+    """Streaming video encoders (cfg.video_streaming) for the frames, the relaxation pages and the extra movies, or
+    None (off, or ffmpeg not available: the videos are then encoded from the PNG frames at the end)."""
+    if not getattr(cfg, "video_streaming", True):
+        return None
+    names = {"frame": os.path.join(out, f"{cfg.run_name}.mp4")}
+    names.update({f"relax{p}": os.path.join(out, f"{cfg.run_name}_relax{p}.mp4") for p in range(1, relax_pages + 1)})
+    if extra:
+        names.update({pre: os.path.join(out, f"{cfg.run_name}_{stem}.mp4") for _, stem, pre in EXTRA_VIDEOS})
+    try:
+        vs = VideoStreams(out, names, cfg.video_fps, cfg.video_crf)
+    except Exception as exc:
+        print(f"[3D] Streaming video encoding unavailable ({exc!r}); the videos are made at the end of the run")
+        return None
+    print(f"[3D] Videos encoded during the run ({len(names)} streams; growing parts in "
+          f"{os.path.join(out, VIDEO_PART_DIR)}, joined into the final MP4s at the end)")
+    return vs
+
+
+def finish_video(streamed: dict, prefix: str, png_dir: str, mp4: str, fps: int, crf: int, pattern: str) -> str:
+    """The streamed video of prefix, or (streaming off or failed) the video encoded now from the PNG frames."""
+    return streamed.get(prefix) or make_video(png_dir, mp4, fps, crf, pattern=pattern)
 
 
 def make_video(png_dir: str, mp4_path: str, fps: int = 12, crf: int = 20, pattern: str = "frame_*.png") -> str:

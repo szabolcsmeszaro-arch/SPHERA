@@ -30,7 +30,7 @@ from .initial_global import (build_global_profile, estimate_interior, mlt_envelo
 from .opacity_bins import build_binned_opacities
 from .rt_global import GlobalRT
 from .scaling import resolve_global, table_ranges
-from .viz import FrameWriter, input_summary, make_video, render_frame_global
+from .viz import FrameWriter, finish_video, input_summary, render_frame_global, video_streams
 
 SIGMA_SB = 5.670374419e-5
 L_SUN = 3.828e33
@@ -72,6 +72,11 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
     r_opa = table_ranges(cfg, np.concatenate([ref.T, T_i]), np.concatenate([ref.P_gas, P_i, [P_floor]]),
                          np.concatenate([ref.rho, rho_i, [rho_floor]]))
     lo, hi, st = r_opa["opacity_logT"]
+    # the Planck table reaches the central temperature + 0.35 dex: the EOS table built below gets +0.3 dex on the
+    # interior's hottest T (core fluctuations), and the Planck table, sized before that, ended below it (until
+    # 2026-12-21)
+    pl_lo, pl_hi = r_opa["planck_logT"]
+    r_opa["planck_logT"] = (pl_lo, max(float(pl_hi), round(math.log10(float(np.max(T_i))) + 0.35, 3)))
     opa_T_cap = max(float(cfg.opacity_logT[1]), 5.0)
     if hi > opa_T_cap + 1e-9:
         r_opa["opacity_logT"] = (lo, round(lo + math.floor((opa_T_cap - lo) / st + 1e-9) * st, 10), st)
@@ -179,7 +184,8 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
         t_unit_s, t_unit = 3600.0, "h"
     hist = {"t": [], "teff": [], "teff_c": [], "L_ratio": [], "Lrt_ratio": [], "Lcore_ratio": [], "R_ratio": [],
             "Rc_ratio": [], "vrms": [], "mass": [], "de_core": []}
-    L_core_now = [0.0]          # energy supplied by the core per unit time in the last step [erg/s]
+    L_core_now = [float("nan")]  # energy supplied by the core per unit time in the last step [erg/s] (NaN: not
+                                 # known yet - first step of a run or of a restart)
     t, step = 0.0, 0
     if restart_from:
         with np.load(restart_from, allow_pickle=False) as sn:
@@ -229,7 +235,8 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
     next_png = k_png * cfg.png_every
     frame = frame_index0
     t_print = time.time()
-    writer = FrameWriter(cfg.frame_workers, render=render_frame_global)
+    writer = FrameWriter(cfg.frame_workers, render=render_frame_global,
+                         videos=video_streams(cfg, out, relax_pages=2, extra=False))
     if writer.background:
         print(f"[3D] Drawing PNG frames in {writer.workers} background process(es)")
     title = f"SPHERA-3D star-in-a-box {cfg.run_name}"
@@ -277,7 +284,10 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
             f = e - e0 - dt * (Q0 - xp.sum(k_b * (B - S0), axis=0)) / rho
             lo = xp.where(f < 0.0, e, lo)
             hi = xp.where(f > 0.0, e, hi)
-            de = 1.0e-3 * (xp.abs(e) + eos_dev.e_off)
+            # step of the numerical c_v: 1e-3 of e + e_off (> 0: the table's offset energy scale); it was
+            # 1e-3 (|e| + e_off), larger than e + e_off itself where e ~ -e_off (cool molecular gas), which jumped
+            # across the H2 dissociation zone and corrupted c_v and the Newton step (until 2026-12-21)
+            de = 1.0e-3 * xp.maximum(e + eos_dev.e_off, 1.0)
             T2, _, _ = eos_dev.lookup(xp, rho, e + de)
             cv_l = de / xp.maximum(T2 - T, 1e-6 * T)
             dfde = 1.0 + dt * xp.sum(k_b * dBdT, axis=0) / (rho * cv_l)
@@ -365,7 +375,7 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
         teff_c = (L_out / (4.0 * math.pi * SIGMA_SB * Rc ** 2)) ** 0.25 if (L_out > 0 and math.isfinite(Rc)) else float("nan")
         hist["Rc_ratio"].append(Rc / R1); hist["teff_c"].append(teff_c)
         hist["t"].append(t); hist["teff"].append(teff); hist["L_ratio"].append(L_out / L_in)
-        hist["Lcore_ratio"].append(L_core_now[0] / L_in)
+        hist["Lcore_ratio"].append(L_core_now[0] / L_in)   # updated by the caller once this step's E_core is known
         hist["R_ratio"].append(Rs / R1); hist["vrms"].append(math.sqrt(ke2 / msum))
         hist["mass"].append(msum * dx ** 3 / mass0)
         return L_out, host[3:3 + len(extra_scalars)]
@@ -416,7 +426,11 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
             finite, n_edge, fl_added, E_core, L_rt = (float(v) for v in ex)
             hist["Lrt_ratio"].append(L_rt / L_in)
             if step > 0 and dt_prev > 0:
+                # the core's supply over the last step, in this step's history entry (record() wrote the previous
+                # value: a one-step lag; after a restart, where E_core and dt_prev start again from 0, it is NaN
+                # until known - it was 0, which entered L_core and the relaxation's energy criterion)
                 L_core_now[0] = (E_core - E_core_prev) / dt_prev
+                hist["Lcore_ratio"][-1] = L_core_now[0] / L_in
             E_core_prev = E_core
             E_floor_total += fl_added
             if finite != 1.0:
@@ -521,11 +535,13 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
         writer.close()
         if time.time() - t_wait > 1.0:
             print(f"[3D] Waited {time.time() - t_wait:.1f} s for the last frames to be drawn")
-        mp4 = make_video(png_dir, os.path.join(out, f"{cfg.run_name}.mp4"), cfg.video_fps, cfg.video_crf)
+        streamed = writer.videos.close() if writer.videos is not None else {}   # join the streamed parts
+        mp4 = finish_video(streamed, "frame", png_dir, os.path.join(out, f"{cfg.run_name}.mp4"), cfg.video_fps,
+                           cfg.video_crf, "frame_*.png")
         relax_mp4 = []                               # one video per relaxation page
         for pg in range(1, tracker.n_pages + 1):
-            v = make_video(relax_dir, os.path.join(out, f"{cfg.run_name}_relax{pg}.mp4"), cfg.video_fps, cfg.video_crf,
-                           pattern=f"relax{pg}_*.png")
+            v = finish_video(streamed, f"relax{pg}", relax_dir, os.path.join(out, f"{cfg.run_name}_relax{pg}.mp4"),
+                             cfg.video_fps, cfg.video_crf, f"relax{pg}_*.png")
             if v:
                 relax_mp4.append(v)
         try:                                         # MARCS / ATLAS9 files of the shell-averaged 3D model
@@ -598,3 +614,8 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
         return summary
     finally:
         writer.close(wait=False)
+        if writer.videos is not None:                    # stopped runs keep watchable videos; no-op after a normal end
+            try:
+                writer.videos.close()
+            except Exception as exc_v:
+                print(f"[3D] Finishing the streamed videos failed ({exc_v!r})")

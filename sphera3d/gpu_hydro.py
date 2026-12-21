@@ -68,12 +68,44 @@ __device__ double interp1(double x, const double* xs, const double* fs, int n)
     return fs[lo] + (fs[lo + 1] - fs[lo]) * (x - xs[lo]) / (xs[lo + 1] - xs[lo]);
 }
 
-// open bottom (Hydro3D.open_bottom_ghosts), pass 1, one thread per column: the bottom ghost layers' density and
-// e (total pressure P_bot - rho v_z^2 of the bottom cell; inflows on the adiabat, at rest horizontally; outflows
-// with the bottom cell's e, v_x, v_y) and the column's continued mass flux MF (inflows x damp)
-extern "C" __global__ void hyd_open_bottom(double* R, double* VX, double* VY, double* VZ, double* EE, double* MF,
-                                           const double* Pbot, const double* ein, const double* adl,
-                                           const double* ade, int nad, double damp, int nx, int ny, EOS_ARGS)
+// density (and e) on the inflow adiabat with P(rho, e_ad(rho)) = Pw: Newton's method in log10 rho from r0
+// (Hydro3D._adiabat_rho, same operations)
+__device__ double adiabat_rho(double Pw, double r0, const double* adl, const double* ade, int nad, double* e_out,
+                              EOS_ARGS)
+{
+    double lr = log10(r0), lPw = log(Pw), h = 1.0e-3;
+    for (int it = 0; it < 6; ++it) {
+        double e0 = interp1(lr, adl, ade, nad), e1 = interp1(lr + h, adl, ade, nad), P0, P1;
+        eos_pg(pow(10.0, lr), e0, EOS_PASS, &P0, 0);
+        eos_pg(pow(10.0, lr + h), e1, EOS_PASS, &P1, 0);
+        double d = (log(P1) - log(P0)) / h;
+        if (!(d > 0.1)) d = 2.3;
+        lr += fmin(fmax(-(log(P0) - lPw) / d, -0.3), 0.3);
+    }
+    *e_out = interp1(lr, adl, ade, nad);
+    return pow(10.0, lr);
+}
+
+// open bottom (Hydro3D.open_bottom_ghosts), pass 1, one thread per column: the column's continued mass flux MF
+// (the bottom cell's rho v_z, x damp for inflows)
+extern "C" __global__ void hyd_open_flux(const double* R, const double* VZ, double* MF, double damp, int nx, int ny)
+{
+    long long c = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long pl = (long long)nx * ny;
+    if (c >= pl) return;
+    long long ib = (long long)NG * pl + c;
+    double vb = VZ[ib];
+    MF[c] = R[ib] * vb * (vb > 0.0 ? damp : 1.0);
+}
+
+// open bottom, pass 2 (after the layer sums of MF: sums[0] = sum of the positive MF, sums[1] = minus the sum of the
+// negative), one thread per column: the ghost mass flux mg = MF x the scale of its direction (both directions
+// scaled to the smaller total: zero net flux, no column changes direction, nothing amplified; hydro.open_flux_scale),
+// and the ghost layers: total pressure P + mg^2 / rho_g = P_bot (2 passes), inflows on the adiabat and at rest
+// horizontally, outflows with the bottom cell's e, v_x, v_y; v_z = mg / rho_g
+extern "C" __global__ void hyd_open_bottom(double* R, double* VX, double* VY, double* VZ, double* EE, const double* MF,
+                                           const double* sums, const double* Pbot, const double* ein,
+                                           const double* adl, const double* ade, int nad, int nx, int ny, EOS_ARGS)
 {
     long long c = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     long long pl = (long long)nx * ny;
@@ -81,36 +113,25 @@ extern "C" __global__ void hyd_open_bottom(double* R, double* VX, double* VY, do
     long long ib = (long long)NG * pl + c;
     double rb = R[ib], vb = VZ[ib], eb = EE[ib];
     bool inflow = vb > 0.0;
-    MF[c] = rb * vb * (inflow ? damp : 1.0);
-    double ram = rb * vb * vb;
+    double mp = sums[0], mn = sums[1];
+    bool ok = (mp > 0.0) && (mn > 0.0);
+    double mt = fmin(mp, mn);
+    double f = MF[c] > 0.0 ? (ok ? mt / mp : 0.0) : (ok ? mt / mn : 0.0);
+    double mg = MF[c] * f;
     for (int m = 1; m <= NG; ++m) {
         long long i = (long long)(NG - m) * pl + c;
         double Pb = Pbot[NG - m];
-        double Pw = fmax(Pb - ram, 0.5 * Pb);
-        double eg = inflow ? ein[NG - m] : eb;
-        double rg = hse_rho(Pw, 0.0, eg, rb, EOS_PASS);
-        if (nad > 0) {
-            for (int pass = 0; pass < 2; ++pass) {
-                if (inflow) eg = interp1(log10(rg), adl, ade, nad);
-                rg = hse_rho(Pw, 0.0, eg, rg, EOS_PASS);
-            }
+        double eg = eb, rg = rb;
+        for (int pass = 0; pass < 2; ++pass) {
+            double Pw = fmax(Pb - mg * mg / rg, 0.5 * Pb);
+            if (!inflow) { eg = eb; rg = hse_rho(Pw, 0.0, eb, rg, EOS_PASS); }
+            else if (nad > 0) rg = adiabat_rho(Pw, rg, adl, ade, nad, &eg, EOS_PASS);
+            else { eg = ein[NG - m]; rg = hse_rho(Pw, 0.0, eg, rg, EOS_PASS); }
         }
         R[i] = rg; EE[i] = eg;
         VX[i] = inflow ? 0.0 : VX[ib];
         VY[i] = inflow ? 0.0 : VY[ib];
-    }
-}
-
-// open bottom, pass 2: ghost v_z from the mass flux minus its layer mean (zero net mass flux; mean: device scalar)
-extern "C" __global__ void hyd_open_vz(const double* R, double* VZ, const double* MF, const double* mean, int nx, int ny)
-{
-    long long c = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    long long pl = (long long)nx * ny;
-    if (c >= pl) return;
-    double mg = MF[c] - mean[0];
-    for (int m = 1; m <= NG; ++m) {
-        long long i = (long long)(NG - m) * pl + c;
-        VZ[i] = mg / R[i];
+        VZ[i] = mg / rg;
     }
 }
 
@@ -365,8 +386,8 @@ def open_bottom_setup(fh, hydro, mod):
     fh with buffers R, VX, VY, VZ, EE and eos_args (FusedHydro, gpu_hydro_weno.FusedWeno)."""
     import cupy as cp
 
+    fh.k_obf = mod.get_function("hyd_open_flux")
     fh.k_ob = mod.get_function("hyd_open_bottom")
-    fh.k_obv = mod.get_function("hyd_open_vz")
     fh.MF = cp.empty(hydro.nx * hydro.ny)
     has_ad = hydro.ad_lr is not None
     adl = cp.ascontiguousarray(hydro.ad_lr if has_ad else cp.zeros(1), dtype=cp.float64)
@@ -374,17 +395,19 @@ def open_bottom_setup(fh, hydro, mod):
     from .hydro import OPEN_INFLOW_DAMP
     fh.ob_args = (cp.asarray(np.asarray(hydro.P_bot, dtype=np.float64)),
                   cp.ascontiguousarray(hydro.e_in, dtype=cp.float64), adl, ade,
-                  np.int32(int(adl.size) if has_ad else 0), np.float64(OPEN_INFLOW_DAMP))
+                  np.int32(int(adl.size) if has_ad else 0))
+    fh.ob_damp = np.float64(OPEN_INFLOW_DAMP)
 
 
 def open_bottom_launch(fh, hydro):
-    """The open-bottom ghost layers on fh's buffers: 2 small kernels + one mean (no host synchronisation)."""
+    """The open-bottom ghost layers on fh's buffers: 2 small kernels + two sums (no host synchronisation)."""
     import cupy as cp
 
     pl = hydro.nx * hydro.ny
     nxy = (np.int32(hydro.nx), np.int32(hydro.ny))
-    _launch(fh.k_ob, pl, (fh.R, fh.VX, fh.VY, fh.VZ, fh.EE, fh.MF) + fh.ob_args + nxy + fh.eos_args)
-    _launch(fh.k_obv, pl, (fh.R, fh.VZ, fh.MF, cp.mean(fh.MF)) + nxy)
+    _launch(fh.k_obf, pl, (fh.R, fh.VZ, fh.MF, fh.ob_damp) + nxy)
+    sums = cp.stack([cp.sum(cp.maximum(fh.MF, 0.0)), -cp.sum(cp.minimum(fh.MF, 0.0))])
+    _launch(fh.k_ob, pl, (fh.R, fh.VX, fh.VY, fh.VZ, fh.EE, fh.MF, sums) + fh.ob_args + nxy + fh.eos_args)
 
 
 class FusedHydro:

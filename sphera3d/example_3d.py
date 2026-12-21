@@ -95,7 +95,7 @@ def main() -> None:
     # log tau_Ross = -8 of the 1D model (continued above its top), so the 3D model covers log tau -6.9
     # (the run prints H_p and the resulting box; Arcturus: ~2600 Mm wide). Very extended stars (H_p not small
     # compared with the radius, e.g. logg < ~0.5) get a box limited to 0.5 R wide and 0.25 R deep, with a warning.
-    nx, ny, nz = 64, 64, 64        # Number of cells in x, y, z. nz > 64: the extra vertical cells first refine the
+    nx, ny, nz = 32, 32, 32        # Number of cells in x, y, z. nz > 64: the extra vertical cells first refine the
                                    # layers above the surface at the same surface cell (time step; ~1.5x cost at
                                    # nz 96: the Sun's cells at +5 H_p 0.52 -> 0.16 H_p, uniform 0.094 H_p at nz 128),
                                    # then the whole grid
@@ -187,6 +187,8 @@ def main() -> None:
     video_fps = 30                 # Video frames per second
     video_crf = 20                 # H.264 quality (CRF): 0 = lossless, 18 ~ visually lossless, 23 = default, 51 = worst
     frame_workers = 2              # Background processes drawing the PNG frames (0 = draw in the main process)
+    video_streaming = True         # Encode the videos while the run goes on (growing parts in video_parts/, joined
+                                   # at the end); False = encode them from the PNG frames at the end of the run
 
     cfg = RunConfig(
         teff=teff,
@@ -254,6 +256,7 @@ def main() -> None:
         video_fps=video_fps,
         video_crf=video_crf,
         frame_workers=frame_workers,
+        video_streaming=video_streaming,
     )
 
     print(f"[SPHERA-3D] Running Teff={teff:.0f} K, logg={logg:+.2f}, [M/H]={m_h:+.2f} on {nx}x{ny}x{nz} cells ...")

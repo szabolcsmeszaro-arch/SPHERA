@@ -19,6 +19,7 @@ the zero point is good to ~0.1%. Other codes use other zero points: compare entr
 """
 
 import hashlib
+import math
 import os
 import time
 from dataclasses import dataclass
@@ -110,6 +111,25 @@ class EOSTable:
             return ((1.0 - fx) * ((1.0 - fy) * tab[i, j] + fy * tab[i, j + 1])
                     + fx * ((1.0 - fy) * tab[i + 1, j] + fy * tab[i + 1, j + 1]))
         return interp(self.T), 10.0 ** interp(self.logP), interp(self.gamma1)
+
+    def dTde(self, xp: Any, rho: Any, e: Any):
+        """dT/de of the table's interpolant at (rho, e) (bilinear in log rho, log(e + e_off)): the slope of the e
+        interval, at and beyond the table ends that of the end interval. c_v = 1 / dTde. (A forward difference
+        T(e + de) - T(e) was 0 at the hot end of the table, c_v ~ 1e7 x too large, and the implicit radiative
+        relaxation off for exactly the overheated cells; until 2026-12-21.)"""
+        x = (xp.log10(xp.maximum(rho, 1.0e-300)) - self.lrho[0]) / (self.lrho[1] - self.lrho[0])
+        ee = xp.maximum(e + self.e_off, 1.0)
+        dy = float(self.le[1] - self.le[0])
+        y = (xp.log10(ee) - self.le[0]) / dy
+        nx, ny = len(self.lrho), len(self.le)
+        x = xp.clip(x, 0.0, nx - 1.000001)
+        y = xp.clip(y, 0.0, ny - 1.000001)
+        i = x.astype(xp.int32)
+        j = y.astype(xp.int32)
+        fx = x - i
+        T = self.T
+        dTdy = (1.0 - fx) * (T[i, j + 1] - T[i, j]) + fx * (T[i + 1, j + 1] - T[i + 1, j])
+        return dTdy / (dy * math.log(10.0) * ee)
 
     def save(self, path: str) -> None:
         tmp = path + ".tmp.npz"

@@ -36,14 +36,15 @@ def _solar_tag(ab) -> str:
 def _atlas9_title(model: AtmosphereModel) -> str:
     """TITLE card that never exceeds 80 columns.
 
-    Fields are added in priority order: the abundance parameters, CONV/NOCONV, SOL=<table> (non-default solar
-    table), then the flux (F) and flux-divergence (D) accuracy. A field that would push the card past column 80 is
-    left out; F and D are always in the MARCS .mod header (line 2) and the run log."""
+    Fields are added in priority order: the abundance parameters ([O/M] only when it differs from [A/M], i.e. when
+    o_m was set explicitly), CONV/NOCONV, SOL=<table> (non-default solar table), then the flux (F) and
+    flux-divergence (D) accuracy. A field that would push the card past column 80 is left out; F and D are always in
+    the MARCS .mod header (line 2) and the run log. A converged model (F and D below 10 %) always fits every field
+    unless [O/M] is shown; with the longest solar label (SOL=AGSS09) the card is then exactly 80 columns."""
     ab = model.abund
-    title = (
-        f"TITLE  SPHERA [M/H]={ab.m_h:+.2f} [A/M]={ab.alpha_m:+.2f} "
-        f"[C/M]={ab.c_m:+.2f} [O/M]={ab.o_m:+.2f}"
-    )
+    title = f"TITLE SPHERA [M/H]={ab.m_h:+.2f} [A/M]={ab.alpha_m:+.2f} [C/M]={ab.c_m:+.2f}"
+    if abs(ab.o_m - ab.alpha_m) > 0.005:   # shown only when it does not follow [A/M] (it would print the same value)
+        title += f" [O/M]={ab.o_m:+.2f}"
     fields = [
         "CONV" if model.converged else "NOCONV",
         _solar_tag(ab),

@@ -162,17 +162,15 @@ if _HAVE_NUMBA:
         for k in range(nz - 1, -1, -1):
             i = k * plane + col
             Ti = T[i]
-            dT = 1.0e-3 * Ti
-            x = (math.log10(Ti + dT) - x0) * dxi
+            x = (math.log10(Ti) - x0) * dxi
             x = min(max(x, 0.0), nTB - 1.000001)
             ii = int(x)
-            f = x - ii
+            sl = dxi / (2.302585092994046 * Ti)       # d(table index) / dT: dB/dT of the table's interpolant
             dzk = dz[k]
             cdiff = (2.0 / 3.0) * (cxy + 1.0 / (dzk * dzk))
             acc = 0.0
             for b in range(nb):
-                B2 = math.exp((1.0 - f) * tab[b, ii] + f * tab[b, ii + 1])
-                dBdT = (B2 - S[b, i]) / dT
+                dBdT = S[b, i] * (tab[b, ii + 1] - tab[b, ii]) * sl
                 ch = chi[b, i]
                 dtau = ch * dzk
                 esc = (-math.expm1(-dtau) / max(dtau, 1.0e-300)) if dtau > 1.0e-6 else 1.0
@@ -204,44 +202,71 @@ if _HAVE_NUMBA:
             r = r * min(max(1.0 + dr / r, 0.5), 2.0)
         return r
 
+    @ijit
+    def _adiabat_rho(Pw, r0, adl, ade, tlP, x0, dxi, y0, dyi, e_off, nxe, nye):
+        """(rho, e) on the inflow adiabat with P(rho, e_ad(rho)) = Pw (Hydro3D._adiabat_rho, same operations)."""
+        lr = math.log10(r0)
+        lPw = math.log(Pw)
+        h = 1.0e-3
+        for _ in range(6):
+            e0 = _interp1(lr, adl, ade)
+            e1 = _interp1(lr + h, adl, ade)
+            P0 = _eos_p(10.0 ** lr, e0, tlP, x0, dxi, y0, dyi, e_off, nxe, nye)
+            P1 = _eos_p(10.0 ** (lr + h), e1, tlP, x0, dxi, y0, dyi, e_off, nxe, nye)
+            d = (math.log(P1) - math.log(P0)) / h
+            if not d > 0.1:
+                d = 2.3
+            lr += min(max(-(math.log(P0) - lPw) / d, -0.3), 0.3)
+        return 10.0 ** lr, _interp1(lr, adl, ade)
+
     @pjit
-    def k_open_bottom(W, MF, Pbot, ein, adl, ade, nad, damp, nx, ny, tlP, x0, dxi, y0, dyi, e_off, nxe, nye):
-        """Open bottom, pass 1 (gpu_hydro 'hyd_open_bottom' = hydro.open_bottom_ghosts), one column per iteration:
-        ghost density and e (total pressure held, inflows on the adiabat), v_x, v_y and the mass flux MF."""
+    def k_open_flux(W, MF, damp, nx, ny):
+        """Open bottom, pass 1 (gpu_hydro 'hyd_open_flux'): the columns' continued mass flux MF (x damp for
+        inflows)."""
         pl = nx * ny
+        for c in prange(pl):
+            ib = NG * pl + c
+            vb = W[3, ib]
+            MF[c] = W[0, ib] * vb * (damp if vb > 0.0 else 1.0)
+
+    @pjit
+    def k_open_bottom(W, MF, mp, mn, Pbot, ein, adl, ade, nad, nx, ny, tlP, x0, dxi, y0, dyi, e_off, nxe, nye):
+        """Open bottom, pass 2 (gpu_hydro 'hyd_open_bottom' = hydro.open_bottom_ghosts): ghost mass flux mg = MF x
+        the scale of its direction (both scaled to the smaller of the totals mp, mn: zero net flux, nothing
+        amplified), ghost density and e (total pressure P + mg^2 / rho_g = P_bot, 2 passes; inflows on the
+        adiabat), v_x, v_y, v_z = mg / rho_g."""
+        pl = nx * ny
+        ok = (mp > 0.0) and (mn > 0.0)
+        mt = min(mp, mn)
+        fa = mt / mp if ok else 0.0
+        fb = mt / mn if ok else 0.0
         for c in prange(pl):
             ib = NG * pl + c
             rb = W[0, ib]
             vb = W[3, ib]
             eb = W[5, ib]
             inflow = vb > 0.0
-            MF[c] = rb * vb * (damp if inflow else 1.0)
-            ram = rb * vb * vb
+            mg = MF[c] * (fa if MF[c] > 0.0 else fb)
             for m in range(1, NG + 1):
                 i = (NG - m) * pl + c
                 Pb = Pbot[NG - m]
-                Pw = max(Pb - ram, 0.5 * Pb)
-                eg = ein[NG - m] if inflow else eb
-                rg = _hse_rho(Pw, 0.0, eg, rb, tlP, x0, dxi, y0, dyi, e_off, nxe, nye)
-                if nad > 0:
-                    for _ in range(2):
-                        if inflow:
-                            eg = _interp1(math.log10(rg), adl, ade)
+                eg = eb
+                rg = rb
+                for _ in range(2):
+                    Pw = max(Pb - mg * mg / rg, 0.5 * Pb)
+                    if not inflow:
+                        eg = eb
+                        rg = _hse_rho(Pw, 0.0, eb, rg, tlP, x0, dxi, y0, dyi, e_off, nxe, nye)
+                    elif nad > 0:
+                        rg, eg = _adiabat_rho(Pw, rg, adl, ade, tlP, x0, dxi, y0, dyi, e_off, nxe, nye)
+                    else:
+                        eg = ein[NG - m]
                         rg = _hse_rho(Pw, 0.0, eg, rg, tlP, x0, dxi, y0, dyi, e_off, nxe, nye)
                 W[0, i] = rg
                 W[5, i] = eg
                 W[1, i] = 0.0 if inflow else W[1, ib]
                 W[2, i] = 0.0 if inflow else W[2, ib]
-
-    @pjit
-    def k_open_vz(W, MF, mean, nx, ny):
-        """Open bottom, pass 2: ghost v_z = (MF - its layer mean) / rho (gpu_hydro 'hyd_open_vz')."""
-        pl = nx * ny
-        for c in prange(pl):
-            mg = MF[c] - mean
-            for m in range(1, NG + 1):
-                i = (NG - m) * pl + c
-                W[3, i] = mg / W[0, i]
+                W[3, i] = mg / rg
 
     @pjit
     def k_prim(rho, mx, my, mz, E, W, e_floor):
@@ -362,21 +387,20 @@ if _HAVE_NUMBA:
             return FL0, FL1, FL2, FL3, FL4
         if SR <= 0.0:
             return FR0, FR1, FR2, FR3, FR4
-        UL0, UL1, UL2, UL3, UL4 = rL, rL * uL, rL * aL, rL * bL, EL
-        UR0, UR1, UR2, UR3, UR4 = rR, rR * uR, rR * aR, rR * bR, ER
-        fL = dL / (SL - Ss)
-        fR = dR / (SR - Ss)
-        A0, A1, A2, A3, A4 = fL, fL * Ss, fL * aL, fL * bL, fL * (EL / rL + (Ss - uL) * (Ss + pL / dL))
-        B0, B1, B2, B3, B4 = fR, fR * Ss, fR * aR, fR * bR, fR * (ER / rR + (Ss - uR) * (Ss + pR / dR))
+        # low-Mach HLLC (hydro_weno.py): HLLC star flux of the upwind side of the contact, F = S* U*_K + p*_LM D*;
+        # only the star pressure is brought towards the mean with phi, the mass flux is plain HLLC
+        if Ss >= 0.0:
+            rK, uK, aK, bK, pK, EK, SK, dK = rL, uL, aL, bL, pL, EL, SL, dL
+        else:
+            rK, uK, aK, bK, pK, EK, SK, dK = rR, uR, aR, bR, pR, ER, SR, dR
+        f = dK / (SK - Ss)
+        ps = 0.5 * (pL + pR + dL * (Ss - uL) + dR * (Ss - uR))
+        pa = 0.5 * (pL + pR)
         Ma = max(abs(uL) / cL, abs(uR) / cR)
         phi = math.sin(min(1.0, Ma / MA_LIMIT) * (0.5 * 3.141592653589793))
-        aSs = abs(Ss)
-        o0 = 0.5 * (FL0 + FR0) + 0.5 * (phi * SL * (A0 - UL0) + aSs * (A0 - B0) + phi * SR * (B0 - UR0))
-        o1 = 0.5 * (FL1 + FR1) + 0.5 * (phi * SL * (A1 - UL1) + aSs * (A1 - B1) + phi * SR * (B1 - UR1))
-        o2 = 0.5 * (FL2 + FR2) + 0.5 * (phi * SL * (A2 - UL2) + aSs * (A2 - B2) + phi * SR * (B2 - UR2))
-        o3 = 0.5 * (FL3 + FR3) + 0.5 * (phi * SL * (A3 - UL3) + aSs * (A3 - B3) + phi * SR * (B3 - UR3))
-        o4 = 0.5 * (FL4 + FR4) + 0.5 * (phi * SL * (A4 - UL4) + aSs * (A4 - B4) + phi * SR * (B4 - UR4))
-        return o0, o1, o2, o3, o4
+        plm = pa + phi * (ps - pa)
+        m = Ss * f
+        return m, m * Ss + plm, m * aK, m * bK, m * (EK / rK + (Ss - uK) * (Ss + pK / dK)) + plm * Ss
 
     @ijit
     def _face(WL, WR, cL, cR, d, lm):
@@ -548,8 +572,9 @@ if _HAVE_NUMBA:
         return (w0 * q0 + w1 * q1 + w2 * q2) / (w0 + w1 + w2)
 
     @ijit
-    def _w5_bad(S, ef):
-        return (S[0] <= 0.0) or (S[4] <= 0.0) or (S[5] <= ef)
+    def _w5_bad(S, ef, rc, pc):
+        """Face state with rho or P below FACE_FLOOR x the cell's, or e below the floor (gpu_hydro_weno 'w5_bad')."""
+        return (S[0] <= FACE_FLOOR * rc) or (S[4] <= FACE_FLOOR * pc) or (S[5] <= ef)
 
     @pjit
     def k_w5_flux_xy(W, C2, F, ef, d, nz, nx, ny):
@@ -572,10 +597,10 @@ if _HAVE_NUMBA:
                 for n in range(6):
                     WL[n] = _w5z(W[n, q[0]], W[n, q[1]], W[n, q[2]], W[n, q[3]], W[n, q[4]])
                     WR[n] = _w5z(W[n, q[5]], W[n, q[4]], W[n, q[3]], W[n, q[2]], W[n, q[1]])
-                if _w5_bad(WL, ef):
+                if _w5_bad(WL, ef, W[0, q[2]], W[4, q[2]]):
                     for n in range(6):
                         WL[n] = W[n, q[2]]
-                if _w5_bad(WR, ef):
+                if _w5_bad(WR, ef, W[0, q[3]], W[4, q[3]]):
                     for n in range(6):
                         WR[n] = W[n, q[3]]
                 o0, o1, o2, o3, o4 = _face(WL, WR, _cface(C2[q[2]], WL, W[4, q[2]] / W[0, q[2]]),
@@ -592,7 +617,32 @@ if _HAVE_NUMBA:
         return 0.5 * (W[0, j * pl + c] * g[j] * dz[j] + W[0, (j + 1) * pl + c] * g[j + 1] * dz[j + 1])
 
     @ijit
-    def _w5_state_z(W, g, dz, k, N, pl, c, side, ef, S):
+    def _w5z_nu(a, b, c, d, e, C, D):
+        """WENO-Z with grid-specific coefficients C (9,), D (3,) (hydro_weno.weno5z_nu)."""
+        q0 = C[0] * a + C[1] * b + C[2] * c
+        q1 = C[3] * b + C[4] * c + C[5] * d
+        q2 = C[6] * c + C[7] * d + C[8] * e
+        s0 = a - 2.0 * b + c
+        t0 = a - 4.0 * b + 3.0 * c
+        s1 = b - 2.0 * c + d
+        t1 = b - d
+        s2 = c - 2.0 * d + e
+        t2 = 3.0 * c - 4.0 * d + e
+        b0 = 13.0 / 12.0 * (s0 * s0) + 0.25 * (t0 * t0)
+        b1 = 13.0 / 12.0 * (s1 * s1) + 0.25 * (t1 * t1)
+        b2 = 13.0 / 12.0 * (s2 * s2) + 0.25 * (t2 * t2)
+        eps = 1.0e-40 + 2.0e-13 * (a * a + b * b + c * c + d * d + e * e)
+        t5 = abs(b0 - b2)
+        r0 = t5 / (b0 + eps)
+        r1 = t5 / (b1 + eps)
+        r2 = t5 / (b2 + eps)
+        w0 = D[0] * (1.0 + r0 * r0)
+        w1 = D[1] * (1.0 + r1 * r1)
+        w2 = D[2] * (1.0 + r2 * r2)
+        return (w0 * q0 + w1 * q1 + w2 * q2) / (w0 + w1 + w2)
+
+    @ijit
+    def _w5_state_z(W, g, dz, k, N, pl, c, side, ef, S, CP, DP, CM, DM):
         """z state of cell k of column c at k+1/2 (side = +1) or k-1/2 (side = -1) (gpu_hydro_weno 'w5_state_z')."""
         i = k * pl + c
         half = 0.5 * (W[0, i] * g[k]) * dz[k]
@@ -605,9 +655,9 @@ if _HAVE_NUMBA:
                 if n == 4:
                     continue
                 if side > 0:
-                    S[n] = _w5z(W[n, im2], W[n, im1], W[n, i], W[n, ip1], W[n, ip2])
+                    S[n] = _w5z_nu(W[n, im2], W[n, im1], W[n, i], W[n, ip1], W[n, ip2], CP[k], DP[k])
                 else:
-                    S[n] = _w5z(W[n, ip2], W[n, ip1], W[n, i], W[n, im1], W[n, im2])
+                    S[n] = _w5z_nu(W[n, ip2], W[n, ip1], W[n, i], W[n, im1], W[n, im2], CM[k], DM[k])
             Pk = W[4, i]
             Hm2 = _w5_H(W, g, dz, k - 2, pl, c)
             Hm1 = _w5_H(W, g, dz, k - 1, pl, c)
@@ -618,17 +668,17 @@ if _HAVE_NUMBA:
             dp1 = W[4, ip1] - (Pk - H0)
             dp2 = W[4, ip2] - (Pk - H0 - Hp1)
             if side > 0:
-                S[4] = Pk - half + _w5z(dm2, dm1, 0.0, dp1, dp2)
+                S[4] = Pk - half + _w5z_nu(dm2, dm1, 0.0, dp1, dp2, CP[k], DP[k])
             else:
-                S[4] = Pk + half + _w5z(dp2, dp1, 0.0, dm1, dm2)
-            if not _w5_bad(S, ef):
+                S[4] = Pk + half + _w5z_nu(dp2, dp1, 0.0, dm1, dm2, CM[k], DM[k])
+            if not _w5_bad(S, ef, W[0, i], W[4, i]):
                 return
         for n in range(6):
             S[n] = W[n, i]
         S[4] = max(W[4, i] - half, FACE_FLOOR * W[4, i]) if side > 0 else W[4, i] + half
 
     @pjit
-    def k_w5_flux_z(W, C2, g, dz, F, ef, nz, nx, ny, closed):
+    def k_w5_flux_z(W, C2, g, dz, F, ef, nz, nx, ny, closed, CP, DP, CM, DM):
         """z flux through the faces k+1/2, k = NG-1 .. NG+nz-1; the closed-bottom wall face k = NG-1."""
         pl = nx * ny
         N = nz + 2 * NG
@@ -640,7 +690,7 @@ if _HAVE_NUMBA:
             for j in range(ny):
                 c = ix * ny + j
                 i = k * pl + c
-                _w5_state_z(W, g, dz, k + 1, N, pl, c, -1, ef, WR)
+                _w5_state_z(W, g, dz, k + 1, N, pl, c, -1, ef, WR, CP, DP, CM, DM)
                 if closed and k == NG - 1:   # wall face: no mass/energy flux, wall pressure only
                     F[0, i] = 0.0
                     F[1, i] = 0.0
@@ -648,7 +698,7 @@ if _HAVE_NUMBA:
                     F[3, i] = _wall_p(WR[4], WR[0], WR[3], math.sqrt(C2[i + pl]))
                     F[4, i] = 0.0
                     continue
-                _w5_state_z(W, g, dz, k, N, pl, c, 1, ef, WL)
+                _w5_state_z(W, g, dz, k, N, pl, c, 1, ef, WL, CP, DP, CM, DM)
                 o0, o1, o2, o3, o4 = _face(WL, WR, _cface(C2[i], WL, W[4, i] / W[0, i]),
                                            _cface(C2[i + pl], WR, W[4, i + pl] / W[0, i + pl]), 2, True)
                 F[0, i] = o0
@@ -735,8 +785,7 @@ if _HAVE_NUMBA:
     @pjit
     def k_lambda(T, chi, S, dz, Btab, x0, dxi, plane, cxy, rho, e, tT, ex0, edxi, ey0, edyi, e_off, nxe, nye, lam):
         """Implicit radiative-relaxation rate of run.py in one pass: lam = 4 pi sum_b k_b dB_b/dT / (rho c_v)
-        (k_b: _radlam_col), with c_v = de / (T(rho, e + de) - T), de = 1e-3 (e + e_off) (EOS table, as
-        eos_lookup)."""
+        (k_b: _radlam_col), with 1 / c_v = dT/de of the EOS table's interpolant (EOSTable.dTde)."""
         nb = Btab.shape[0]
         nz = dz.size
         for col in prange(plane):
@@ -744,11 +793,11 @@ if _HAVE_NUMBA:
             _radlam_col(col, T, chi, S, dz, Btab, x0, dxi, plane, cxy, tau, lam)
             for k in range(nz):
                 i = k * plane + col
-                de = 1.0e-3 * (e[i] + e_off)
-                a, bb, w00, w01, w10, w11 = _eos_w(rho[i], e[i] + de, ex0, edxi, ey0, edyi, e_off, nxe, nye)
-                T2 = w00 * tT[a] + w01 * tT[a + 1] + w10 * tT[bb] + w11 * tT[bb + 1]
-                cv = de / max(T2 - T[i], 1e-6)
-                lam[i] = 4.0 * 3.141592653589793 * lam[i] / (rho[i] * cv)
+                a, bb, w00, w01, w10, w11 = _eos_w(rho[i], e[i], ex0, edxi, ey0, edyi, e_off, nxe, nye)
+                fx = w10 + w11
+                dTdy = (1.0 - fx) * (tT[a + 1] - tT[a]) + fx * (tT[bb + 1] - tT[bb])
+                dTde = max(dTdy * edyi / (2.302585092994046 * max(e[i] + e_off, 1.0)), 0.0)
+                lam[i] = 4.0 * 3.141592653589793 * lam[i] * dTde / rho[i]
 
     @pjit
     def k_step_diag(rho, vx, vy, vz, T, E, dz, T_lo, T_hi, nz, pl, out):
@@ -792,10 +841,11 @@ if _HAVE_NUMBA:
                 Q[i] = q
 
     @pjit
-    def k_rad_after_step(rho, mx, my, mz, E, e0, Q, lam, T, dt, T_floor, T_ceil):
+    def k_rad_after_step(rho, mx, my, mz, E, e0, rho0, Q, lam, T, dt, T_floor, T_ceil, lr, efl, ece):
         """Energy-consistent radiative energy after the hydro step (rad_update.py), interior cells (flat):
-        H = rho (e - e0) / dt (e0: specific internal energy at the start of the step), Q <- Q_eff =
-        (Q - dt lam H) / (1 + dt lam) with the table-edge safety, E += dt Q_eff."""
+        H = rho (e - e0) / dt (e0, rho0: at the start of the step), Q <- Q_eff = (Q - dt lam* H) / (1 + dt lam*),
+        lam* = lam rho0 / rho, with the table-edge safety (sign, and not past e(T_floor), e(T_ceil) on the log10 rho
+        grid lr), E += dt Q_eff."""
         n = Q.size
         nrow = (n + 511) // 512
         for r in prange(nrow):
@@ -804,12 +854,20 @@ if _HAVE_NUMBA:
             for i in range(i0, i1):
                 re = E[i] - 0.5 * (mx[i] * mx[i] + my[i] * my[i] + mz[i] * mz[i]) / rho[i]
                 H = (re - rho[i] * e0[i]) / dt
-                a = dt * lam[i]
+                a = dt * lam[i] * (rho0[i] / rho[i])
                 q = (Q[i] - a * H) / (1.0 + a)
                 if T[i] < T_floor:
                     q = max(q, 0.0)
                 elif T[i] > T_ceil:
                     q = min(q, 0.0)
+                lrh = math.log10(rho[i])
+                es = re / rho[i]
+                e_fl = _interp1(lrh, lr, efl)
+                e_ce = _interp1(lrh, lr, ece)
+                if q < 0.0 and es > e_fl:
+                    q = max(q, rho[i] * (e_fl - es) / dt)
+                elif q > 0.0 and es < e_ce:
+                    q = min(q, rho[i] * (e_ce - es) / dt)
                 Q[i] = q
                 E[i] = E[i] + dt * q
 
@@ -1022,7 +1080,7 @@ if _HAVE_NUMBA:
                 c1 = _shs(chi, b, 1, ix, j, ox[1], oy[1], fx[1], fy[1], nx, ny)
                 s1 = _shs(S, b, 1, ix, j, ox[1], oy[1], fx[1], fy[1], nx, ny)
                 e, phi, dtau = _interval(cp_, c1, hz[0], m)
-                qq = -(s1 - sp_) / max(dtau, 1.0e-300)            # diffusion at the bottom
+                qq = max(-(s1 - sp_) / max(dtau, 1.0), -sp_)    # diffusion at the bottom (rt.py)
                 QU[0, j] = qq
                 a = (s1 - sp_) * phi
                 EE[0, j] = e
@@ -1064,13 +1122,24 @@ if _HAVE_NUMBA:
                     qs[b, k, ix, j] = qup + qdn
                     QU[k, j] = qup - qdn
                     q[j] = qdn
-            # column derivative of q_up - q_dn (2nd order on the stretched grid; one-sided at the ends)
-            for j in range(ny):
-                qd[b, 0, ix, j] = (QU[1, j] - QU[0, j]) / hz[0]
-                qd[b, nz - 1, ix, j] = (QU[nz - 1, j] - QU[nz - 2, j]) / hz[nz - 2]
+            # column derivative of q_up - q_dn: 3-point Lagrange, one-sided 3-point at the top, at the bottom that of
+            # the level above (rt.py)
             for k in range(1, nz - 1):
+                h1 = hz[k - 1]
+                h2 = hz[k]
+                wa = -h2 / (h1 * (h1 + h2))
+                wb = (h2 - h1) / (h1 * h2)
+                wc = h1 / (h2 * (h1 + h2))
                 for j in range(ny):
-                    qd[b, k, ix, j] = (QU[k + 1, j] - QU[k - 1, j]) / z2[k - 1]
+                    qd[b, k, ix, j] = wa * QU[k - 1, j] + wb * QU[k, j] + wc * QU[k + 1, j]
+            a1 = hz[nz - 3]
+            a2 = hz[nz - 2]
+            ta = a2 / (a1 * (a1 + a2))
+            tb = -(a1 + a2) / (a1 * a2)
+            tc = (2.0 * a2 + a1) / (a2 * (a1 + a2))
+            for j in range(ny):
+                qd[b, nz - 1, ix, j] = ta * QU[nz - 3, j] + tb * QU[nz - 2, j] + tc * QU[nz - 1, j]
+                qd[b, 0, ix, j] = qd[b, 1, ix, j]
 
     @pjit
     def k_rt_heat(chi, wJ, qs, qd, uox, uoy, ufx, ufy, wf, wmuf, Q, jms, want_jms):
@@ -1158,7 +1227,7 @@ if _HAVE_NUMBA:
                     c1 = _shs(chi, b, 1, ix, j, uox[1], uoy[1], ufx[1], ufy[1], nx, ny)
                     s1 = _shs(S, b, 1, ix, j, uox[1], uoy[1], ufx[1], ufy[1], nx, ny)
                     e, phi, dtau = _interval(c_prev, c1, s[1] - s[0], 1.0)
-                    qq = -(s1 - s_prev) / max(dtau, 1.0e-300)          # diffusion at the bottom
+                    qq = max(-(s1 - s_prev) / max(dtau, 1.0), -s_prev)   # diffusion at the bottom (rt.py)
                 else:
                     qq = ID[k0, j] - s_prev                              # turning point: I_up = I_dn
                 QU[b, k0, ix, j] = qq
@@ -1180,19 +1249,34 @@ if _HAVE_NUMBA:
                     sh[j] = s_k
             for j in range(ny):
                 FO[b, ix, j] = q[j] + sh[j]
-            # dI/ds along both halves (s increasing upward; one-sided at the ends)
-            d0 = s[k0 + 1] - s[k0]
-            d1 = s[nz - 1] - s[nz - 2]
-            for j in range(ny):
-                DU[b, k0, ix, j] = (IU[k0 + 1, j] - IU[k0, j]) / d0
-                DD[b, k0, ix, j] = (ID[k0 + 1, j] - ID[k0, j]) / d0
-                DU[b, nz - 1, ix, j] = (IU[nz - 1, j] - IU[nz - 2, j]) / d1
-                DD[b, nz - 1, ix, j] = (ID[nz - 1, j] - ID[nz - 2, j]) / d1
-            for k in range(k0 + 1, nz - 1):
-                dk = s[k + 1] - s[k - 1]
+            # dI/ds along both halves (s increasing upward): 3-point Lagrange (rt_spherical.lagrange3), one-sided
+            # 3-point at the top, at k0 that of the level above
+            if nz - k0 < 3:
+                d0 = s[k0 + 1] - s[k0]
                 for j in range(ny):
-                    DU[b, k, ix, j] = (IU[k + 1, j] - IU[k - 1, j]) / dk
-                    DD[b, k, ix, j] = (ID[k + 1, j] - ID[k - 1, j]) / dk
+                    for kk in (k0, k0 + 1):
+                        DU[b, kk, ix, j] = (IU[k0 + 1, j] - IU[k0, j]) / d0
+                        DD[b, kk, ix, j] = (ID[k0 + 1, j] - ID[k0, j]) / d0
+            else:
+                for k in range(k0 + 1, nz - 1):
+                    h1 = s[k] - s[k - 1]
+                    h2 = s[k + 1] - s[k]
+                    wa = -h2 / (h1 * (h1 + h2))
+                    wb = (h2 - h1) / (h1 * h2)
+                    wc = h1 / (h2 * (h1 + h2))
+                    for j in range(ny):
+                        DU[b, k, ix, j] = wa * IU[k - 1, j] + wb * IU[k, j] + wc * IU[k + 1, j]
+                        DD[b, k, ix, j] = wa * ID[k - 1, j] + wb * ID[k, j] + wc * ID[k + 1, j]
+                a1 = s[nz - 2] - s[nz - 3]
+                a2 = s[nz - 1] - s[nz - 2]
+                ta = a2 / (a1 * (a1 + a2))
+                tb = -(a1 + a2) / (a1 * a2)
+                tc = (2.0 * a2 + a1) / (a2 * (a1 + a2))
+                for j in range(ny):
+                    DU[b, nz - 1, ix, j] = ta * IU[nz - 3, j] + tb * IU[nz - 2, j] + tc * IU[nz - 1, j]
+                    DD[b, nz - 1, ix, j] = ta * ID[nz - 3, j] + tb * ID[nz - 2, j] + tc * ID[nz - 1, j]
+                    DU[b, k0, ix, j] = DU[b, k0 + 1, ix, j]
+                    DD[b, k0, ix, j] = DD[b, k0 + 1, ix, j]
 
     @pjit
     def k_rts_heat(chi, wJ, QU, QD, DU, DD, xuox, xuoy, xufx, xufy, xdox, xdoy, xdfx, xdfy, w, Q, jms, want_jms):
@@ -1317,7 +1401,8 @@ class CpuHydro:
             self.ob_args = (np.asarray(h.P_bot, dtype=np.float64), np.ascontiguousarray(h.e_in, dtype=np.float64),
                             np.ascontiguousarray(h.ad_lr if has_ad else np.zeros(1), dtype=np.float64),
                             np.ascontiguousarray(h.ad_e if has_ad else np.zeros(1), dtype=np.float64),
-                            int(len(h.ad_lr)) if has_ad else 0, float(OPEN_INFLOW_DAMP))
+                            int(len(h.ad_lr)) if has_ad else 0)
+            self.ob_damp = float(OPEN_INFLOW_DAMP)
         if h.scheme == "weno5":
             self.FX = np.zeros((5, self.ntot))
             self.FY = np.zeros((5, self.ntot))
@@ -1340,8 +1425,9 @@ class CpuHydro:
         k_prim(rho, mx, my, mz, E, self.W, float(h.e_floor))
         k_ghost(self.W, self.g, self.dz, h.nz, h.nx, h.ny, self.tlP, *self.ea)
         if h.bottom == "open":                  # open bottom (= hydro.open_bottom_ghosts, gpu_hydro 'hyd_open_bottom')
-            k_open_bottom(self.W, self.MF, *self.ob_args, h.nx, h.ny, self.tlP, *self.ea)
-            k_open_vz(self.W, self.MF, float(np.mean(self.MF)), h.nx, h.ny)
+            k_open_flux(self.W, self.MF, self.ob_damp, h.nx, h.ny)
+            k_open_bottom(self.W, self.MF, float(np.sum(np.maximum(self.MF, 0.0))), float(-np.sum(np.minimum(self.MF, 0.0))),
+                          *self.ob_args, h.nx, h.ny, self.tlP, *self.ea)
         k_eos_pc2(self.W, self.C2, self.tlP, self.tG, *self.ea)
 
     def step(self, dt, Q_rad):
@@ -1359,7 +1445,8 @@ class CpuHydro:
                 self._prims()
                 k_w5_flux_xy(self.W, self.C2, self.FX, ef, 0, h.nz, h.nx, h.ny)
                 k_w5_flux_xy(self.W, self.C2, self.FY, ef, 1, h.nz, h.nx, h.ny)
-                k_w5_flux_z(self.W, self.C2, self.g, self.dz, self.FZ, ef, h.nz, h.nx, h.ny, h.bottom == "closed")
+                k_w5_flux_z(self.W, self.C2, self.g, self.dz, self.FZ, ef, h.nz, h.nx, h.ny, h.bottom == "closed",
+                            *h.weno_z_coef(host=True))
                 k_w5_update(rho, mx, my, mz, E, self.U0, self.FX, self.FY, self.FZ, self.W, self.g, self.dz, Q,
                             float(h.dx), float(h.dy), dt, float(c0), float(c1), h.nz, h.nx, h.ny)
         else:

@@ -94,8 +94,9 @@ def _ref_1d(ref, eos):
     lt, z, T, P, rho = (g(a) for a in (ref.log_tau_ross, ref.z, ref.T, ref.P_gas, ref.rho))
     tau = 10.0 ** lt
     out = {"lt": lt, "z": z, "T": T, "P": P, "rho": rho, "r": ref.R1 + z, "grey": False}
+    # legacy fallback chi = tau |d ln tau / dz| / rho (dtau/dz on a grid where tau spans decades was inaccurate)
     out["chi"] = g(ref.chi_ross) if getattr(ref, "chi_ross", None) is not None else \
-        np.abs(np.gradient(tau, z)) / rho
+        tau * np.abs(np.gradient(np.log(tau), z)) / rho
     if getattr(ref, "rhox", None) is not None:
         out["rhox"] = g(ref.rhox)
     else:                                                 # column mass from the top (top layer: P / g)
