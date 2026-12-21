@@ -866,6 +866,18 @@ def _mass_panel(ax, tt, S, d, w0, w1, t_unit, show_xlabel):
     _legend(ax, loc="best")
 
 
+def _recent_mean(y) -> float:
+    """Mean of the finite values in the last quarter of y, else of all its finite values, else NaN (no warning: a
+    log tau level the box does not reach for a while - e.g. -4 while the start-up lifts the photosphere - is NaN
+    there, and np.nanmean of an all-NaN slice warned at every page)."""
+    y = np.asarray(y, dtype=np.float64)
+    for part in (y[-max(len(y) // 4, 1):], y):
+        f = part[np.isfinite(part)]
+        if f.size:
+            return float(np.mean(f))
+    return float("nan")
+
+
 def render_relax_page(path: str, page: int, d: dict, t: float, title: str, width: int, height: int,
                       t_unit_s: float, t_unit: str, subtitle: str = "") -> None:
     """One relaxation page (page 1..n_pages) at time t."""
@@ -1058,7 +1070,7 @@ def render_relax_page(path: str, page: int, d: dict, t: float, title: str, width
                 y = S.get(f"T_tau{L:+.0f}")
                 if y is None or not np.isfinite(y).any():
                     continue
-                ref = float(np.nanmean(y[-max(len(y) // 4, 1):]))
+                ref = _recent_mean(y)
                 ax.plot(tt, y - ref, lw=1.3, color=col, label=rf"$\log\tau = {L:+.0f}$ ({ref:.0f} K)")
             _style_time_ax(ax, r"$\langle T\rangle(\tau) - \overline{T}_\mathrm{recent}$ [K]",
                            w0, w1, t_unit, show_xlabel=False)
@@ -1085,13 +1097,13 @@ def render_relax_page(path: str, page: int, d: dict, t: float, title: str, width
                        label=rf"allowed ($\pm {tol_s:g}\%$ of the jump)")
             ax.axhline(0.0, color=_RX_SPINE, lw=0.8)
             jmp = np.asarray(S["s_deep"], dtype=np.float64) - np.asarray(S["s_min"], dtype=np.float64)
-            jref = float(np.nanmean(jmp[-max(len(jmp) // 4, 1):])) if np.isfinite(jmp).any() else float("nan")
+            jref = _recent_mean(jmp)
             for key, col, lab in (("s_deep", _RX_RED, r"$s_\mathrm{deep}$ (adiabat)"),
                                   ("s_min", _RX_BLUE, r"$s_\mathrm{min}$ (superadiabatic top)")):
                 y = np.asarray(S[key], dtype=np.float64)
                 if not np.isfinite(y).any() or not (math.isfinite(jref) and jref > 0.0):
                     continue
-                ref = float(np.nanmean(y[-max(len(y) // 4, 1):]))
+                ref = _recent_mean(y)
                 if math.isfinite(ref):
                     exp_r = int(math.floor(math.log10(abs(ref)))) if ref != 0.0 else 0
                     ax.plot(tt, 100.0 * (y - ref) / jref, color=col, lw=1.5,
