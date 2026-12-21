@@ -1240,7 +1240,7 @@ def render_cutaway_global_frame(
             pane.fill = False
             pane.set_edgecolor(th["grid_c"])
         for axis in ("x", "y", "z"):
-            ax1.tick_params(axis=axis, colors=th["sub_fg"], labelsize=10.5)
+            ax1.tick_params(axis=axis, colors=th["sub_fg"], labelsize=11)
         ax1.set_title(r"3D Octant Cutaway: $\log T$ interior, $\tau_\mathrm{Ross}=1$ shell (cyan cut)",
                       fontsize=12.0, fontweight="bold", color=th["fg"], pad=4)
 
@@ -1271,7 +1271,7 @@ def render_cutaway_global_frame(
             pane.fill = False
             pane.set_edgecolor(th["grid_c"])
         for axis in ("x", "y", "z"):
-            ax2.tick_params(axis=axis, colors=th["sub_fg"], labelsize=10.2)
+            ax2.tick_params(axis=axis, colors=th["sub_fg"], labelsize=11)
         ax2.set_title(r"Corrugated $\tau_\mathrm{Ross} = 1$ Photosphere"
                       + f"\n($\\langle R\\rangle = {r_mean:.2f}\\,R_1$, peak-to-valley {ptp_r:.2f} $R_1$; dashed: $R_1$)",
                       fontsize=11.5, fontweight="bold", color=th["fg"], pad=4)
@@ -1280,7 +1280,7 @@ def render_cutaway_global_frame(
         cax2 = fig.add_axes([0.615, 0.082, 0.28, 0.022])
         cb2 = fig.colorbar(sm_Ts, cax=cax2, orientation="horizontal")
         cb2.outline.set_edgecolor(th["spine_c"])
-        cb2.ax.tick_params(labelsize=9.2)
+        cb2.ax.tick_params(labelsize=10)
         cb2.set_label(r"$T(\tau_\mathrm{Ross}=1)$ [K]", color=th["fg"], labelpad=3)
 
         _title(fig, f"{title}   3D cutaway & optical surface", t, t_unit_s, t_unit, teff_now, teff_in,
