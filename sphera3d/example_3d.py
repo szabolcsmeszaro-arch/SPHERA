@@ -33,9 +33,9 @@ from sphera3d import MM, RunConfig, run_3d  # noqa: E402
 def main() -> None:
     """Configure the star, the box and the output, and run one 3D model."""
     # Stellar parameters (they also set the 1D SPHERA reference model used for the opacity binning and start)
-    teff = 4286                  # Effective temperature [K]
-    logg = 1.66                    # Surface gravity log10(g [cm/s^2]) at tau_Ross = 1
-    m_h = -0.52                     # Overall metallicity [M/H] [dex]
+    teff = 5777                  # Effective temperature [K]
+    logg = 4.436                    # Surface gravity log10(g [cm/s^2]) at tau_Ross = 1
+    m_h = 0.0                     # Overall metallicity [M/H] [dex]
     alpha_m = 0.0                  # Alpha-element enhancement [alpha/M] [dex]
     c_m = 0.0                      # Carbon abundance offset [C/M] [dex]
     o_m = None                     # Optional oxygen [O/M] [dex] (None = follows [alpha/M])
@@ -95,7 +95,7 @@ def main() -> None:
     # log tau_Ross = -8 of the 1D model (continued above its top), so the 3D model covers log tau -6.9
     # (the run prints H_p and the resulting box; Arcturus: ~2600 Mm wide). Very extended stars (H_p not small
     # compared with the radius, e.g. logg < ~0.5) get a box limited to 0.5 R wide and 0.25 R deep, with a warning.
-    nx, ny, nz = 32, 32, 32        # Number of cells in x, y, z. nz > 64: the extra vertical cells first refine the
+    nx, ny, nz = 128, 128, 128        # Number of cells in x, y, z. nz > 64: the extra vertical cells first refine the
                                    # layers above the surface at the same surface cell (time step; ~1.5x cost at
                                    # nz 96: the Sun's cells at +5 H_p 0.52 -> 0.16 H_p, uniform 0.094 H_p at nz 128),
                                    # then the whole grid
@@ -177,7 +177,7 @@ def main() -> None:
     relax_teff_tol = 0.002         # Teff steady: no trend beyond 2 sigma or this x Teff
     relax_flux_tol = 0.05          # Total energy flux constant with depth within this fraction
     relax_frame_stride = 1         # Relaxation pages with every n-th frame (0 = none)
-    run_name = "Arcturus"            # Output folder name: <output_dir>/<run_name>/
+    run_name = "Sun"            # Output folder name: <output_dir>/<run_name>/
 
     # PNG frames and video
     n_frames = 600                 # Number of PNG frames (= video frames), evenly spaced in time from t = 0 to the
