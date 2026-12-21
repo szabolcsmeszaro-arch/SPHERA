@@ -237,6 +237,7 @@ class RunConfig:
     # video_parts/<video>.partNNN.mp4 grows during the run, the parts of all sessions are joined at the end);
     # False: all videos are encoded from the PNG frames at the end of the run, as before 2026-12-21
     video_streaming: bool = True
+    show_velocity_arrows: bool = True  # Draw velocity quiver arrows on the T slice of frame_*.png (False = hide)
     use_gpu: bool = True
     run_name: str = "sun_64"
     # SPHERA folder (input data: gfall08oct17.dat, exomol_data/, physics_data/)

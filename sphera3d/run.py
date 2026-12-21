@@ -428,7 +428,7 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
                           T_xz, cpy(vx_[:, :, 0]), cpy(vz_[:, :, 0]),
                           cpy(vz_[k_surf]), z[k_surf] / MM, hist_now, cfg.teff, run_title,
                           cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, subtitle=frame_subtitle,
-                          tau_xz=tau_xz)
+                          tau_xz=tau_xz, show_arrows=cfg.show_velocity_arrows)
             if cfg.relax_frame_stride > 0 and frame % cfg.relax_frame_stride == 0 and tracker.t:
                 d = tracker.page_data()
                 for p in range(1, tracker.n_pages + 1):

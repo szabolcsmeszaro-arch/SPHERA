@@ -189,6 +189,7 @@ def main() -> None:
     frame_workers = 2              # Background processes drawing the PNG frames (0 = draw in the main process)
     video_streaming = True         # Encode the videos while the run goes on (growing parts in video_parts/, joined
                                    # at the end); False = encode them from the PNG frames at the end of the run
+    show_velocity_arrows = False    # Draw velocity arrows on the temperature slice of frame_*.png (False = hide)
 
     cfg = RunConfig(
         teff=teff,
@@ -257,6 +258,7 @@ def main() -> None:
         video_crf=video_crf,
         frame_workers=frame_workers,
         video_streaming=video_streaming,
+        show_velocity_arrows=show_velocity_arrows,
     )
 
     print(f"[SPHERA-3D] Running Teff={teff:.0f} K, logg={logg:+.2f}, [M/H]={m_h:+.2f} on {nx}x{ny}x{nz} cells ...")

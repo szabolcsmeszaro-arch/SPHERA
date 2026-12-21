@@ -41,6 +41,26 @@ TOMO_LEVELS_GLOBAL: Tuple[Tuple[float, str], ...] = (
 )
 
 
+def _face_avg(a: np.ndarray) -> np.ndarray:
+    """Average vertex values onto (M - 1, N - 1) quad centers so Matplotlib facecolors align smoothly."""
+    return 0.25 * (a[:-1, :-1] + a[1:, :-1] + a[:-1, 1:] + a[1:, 1:])
+
+
+def _resize_smooth(a: np.ndarray, n_out: int, sigma: float = 0.0,
+                   periodic_0: bool = False, periodic_1: bool = False) -> np.ndarray:
+    """Visual-only Gaussian smoothing + bicubic spline resampling onto an (n_out, n_out) mesh."""
+    from scipy.ndimage import gaussian_filter, zoom
+
+    a = np.asarray(a, dtype=np.float64)
+    if a.shape[0] < 4 or a.shape[1] < 4:
+        return _resize_2d(a, n_out, n_out)
+    if sigma > 0.0:
+        m0 = "wrap" if periodic_0 else "nearest"
+        m1 = "wrap" if periodic_1 else "nearest"
+        a = gaussian_filter(a, sigma=sigma, mode=(m0, m1))
+    return zoom(a, (n_out / a.shape[0], n_out / a.shape[1]), order=3, mode="nearest")
+
+
 def _resize_2d(a: np.ndarray, ny_out: int, nx_out: int) -> np.ndarray:
     """Fast pure-NumPy bilinear resampling of a 2D array to (ny_out, nx_out)."""
     a = np.asarray(a, dtype=np.float64)
@@ -326,13 +346,19 @@ def render_cutaway_frame(
             if bad.any():
                 arr[bad] = float(np.nanmean(arr)) if (~bad).any() else 0.0
 
-        # Target 96x96 mesh for smooth surfaces & fast Matplotlib 3D rendering on any box grid (64..240)
-        n_surf = 96
-        I_s = _resize_2d(I_rel, n_surf, n_surf)
-        T_y0_s = _resize_2d(T_y0, n_surf, n_surf)
-        T_xm_s = _resize_2d(T_xm, n_surf, n_surf)
-        z_rel_km = _resize_2d(z_tau1_mm * 1000.0, n_surf, n_surf)
-        T_t1_s = _resize_2d(T_tau1, n_surf, n_surf)
+        # True (unsmoothed) peak-to-valley relief for the title
+        ptp_km = float(np.nanmax(z_tau1_mm * 1000.0) - np.nanmin(z_tau1_mm * 1000.0)) if np.any(np.isfinite(z_tau1_mm)) else 0.0
+
+        # Visual-only smoothing + bicubic upsampling onto a fine 160x160 mesh for smooth 3D rendering
+        from scipy.ndimage import gaussian_filter
+
+        n_surf = 160
+        I_s = _resize_smooth(I_rel, n_surf, sigma=0.7, periodic_0=True, periodic_1=True)
+        T_y0_s = np.exp(_resize_smooth(np.log(T_y0), n_surf, sigma=0.6, periodic_0=False, periodic_1=True))
+        T_xm_s = np.exp(_resize_smooth(np.log(T_xm), n_surf, sigma=0.6, periodic_0=False, periodic_1=True))
+        z_tau1_sm = gaussian_filter(z_tau1_mm, sigma=1.1, mode="wrap")
+        z_rel_km = _resize_smooth(z_tau1_sm * 1000.0, n_surf, sigma=0.0)
+        T_t1_s = _resize_smooth(T_tau1, n_surf, sigma=0.85, periodic_0=True, periodic_1=True)
 
         xm0, xm1 = float(x_mm[0]), float(x_mm[-1])
         ym0, ym1 = float(y_mm[0]), float(y_mm[-1])
@@ -357,22 +383,22 @@ def render_cutaway_frame(
 
         Xt, Yt = np.meshgrid(xu, yu, indexing="ij")
         Zt = np.full_like(Xt, zm1)
-        ax1.plot_surface(Xt, Yt, Zt, facecolors=plt.cm.afmhot(norm_I(np.clip(I_s, iv0, iv1))),
+        ax1.plot_surface(Xt, Yt, Zt, facecolors=plt.cm.afmhot(norm_I(np.clip(_face_avg(I_s), iv0, iv1))),
                          rstride=1, cstride=1, shade=False, antialiased=False)
 
         Zf, Xf = np.meshgrid(zu, xu, indexing="ij")
         Yf = np.full_like(Xf, ym0)
-        ax1.plot_surface(Xf, Yf, Zf, facecolors=plt.cm.magma(norm_T(np.clip(T_y0_s, T_lo, T_hi))),
+        ax1.plot_surface(Xf, Yf, Zf, facecolors=plt.cm.magma(norm_T(np.clip(_face_avg(T_y0_s), T_lo, T_hi))),
                          rstride=1, cstride=1, shade=False, antialiased=False)
 
         Zr, Yr = np.meshgrid(zu, yu, indexing="ij")
         Xr = np.full_like(Yr, xm1)
-        ax1.plot_surface(Xr, Yr, Zr, facecolors=plt.cm.magma(norm_T(np.clip(T_xm_s, T_lo, T_hi))),
+        ax1.plot_surface(Xr, Yr, Zr, facecolors=plt.cm.magma(norm_T(np.clip(_face_avg(T_xm_s), T_lo, T_hi))),
                          rstride=1, cstride=1, shade=False, antialiased=False)
 
-        ax1.plot(x_mm, np.full_like(x_mm, ym0 - 0.003 * (ym1 - ym0)), z_tau1_mm[:, 0],
+        ax1.plot(x_mm, np.full_like(x_mm, ym0 - 0.003 * (ym1 - ym0)), z_tau1_sm[:, 0],
                  color=th["tau_c"], lw=2.0, zorder=20)
-        ax1.plot(np.full_like(y_mm, xm1 + 0.003 * (xm1 - xm0)), y_mm, z_tau1_mm[-1, :],
+        ax1.plot(np.full_like(y_mm, xm1 + 0.003 * (xm1 - xm0)), y_mm, z_tau1_sm[-1, :],
                  color=th["tau_c"], lw=2.0, zorder=20)
 
         edge_kw = dict(color="#FFFFFF", lw=0.7, alpha=0.45, zorder=25)
@@ -404,16 +430,15 @@ def render_cutaway_frame(
         # --- Right: 3D Corrugated tau_Ross = 1 Surface Relief ---
         ax2 = fig.add_axes([0.555, 0.145, 0.39, 0.67], projection="3d", facecolor=th["bg"])
         ax2.set_facecolor(th["bg"])
-        tv0, tv1 = np.nanpercentile(T_t1_s, [1.5, 98.5])
+        tv0, tv1 = np.nanpercentile(T_tau1, [1.5, 98.5])
         if not (math.isfinite(tv0) and math.isfinite(tv1)) or tv1 <= tv0 + 1.0:
-            cm = float(np.nanmean(T_t1_s)) if np.any(np.isfinite(T_t1_s)) else 5000.0
+            cm = float(np.nanmean(T_tau1)) if np.any(np.isfinite(T_tau1)) else 5000.0
             tv0, tv1 = cm - 50.0, cm + 50.0
         norm_Ts = plt.Normalize(vmin=tv0, vmax=tv1)
-        ax2.plot_surface(Xt, Yt, z_rel_km, facecolors=plt.cm.afmhot(norm_Ts(np.clip(T_t1_s, tv0, tv1))),
+        ax2.plot_surface(Xt, Yt, z_rel_km, facecolors=plt.cm.afmhot(norm_Ts(np.clip(_face_avg(T_t1_s), tv0, tv1))),
                          rstride=1, cstride=1, shade=True, antialiased=False)
         ax2.view_init(elev=35, azim=-52)
         ax2.set_box_aspect((1.0, 1.0, 0.38))
-        ptp_km = float(np.nanmax(z_rel_km) - np.nanmin(z_rel_km)) if np.any(np.isfinite(z_rel_km)) else 0.0
         if ptp_km < 1.0:
             zmid = float(np.nanmean(z_rel_km)) if np.any(np.isfinite(z_rel_km)) else 0.0
             ax2.set_zlim(zmid - 50.0, zmid + 50.0)
@@ -895,19 +920,14 @@ def _weighted_stats(arr: np.ndarray, w: np.ndarray) -> Tuple[float, float]:
 
 
 def _sample_2d_uniform(a: np.ndarray, c: np.ndarray, xq: np.ndarray, yq: np.ndarray) -> np.ndarray:
-    """Fast pure-NumPy bilinear interpolation of a 2D array a(ix, iy) defined on uniform grid c x c."""
+    """Bicubic spline interpolation of a 2D array a(ix, iy) defined on uniform grid c x c."""
+    from scipy.ndimage import map_coordinates
+
     n = len(c)
     dx = float(c[1] - c[0])
-    ux = np.clip((xq - float(c[0])) / dx, 0.0, n - 1.000001)
-    uy = np.clip((yq - float(c[0])) / dx, 0.0, n - 1.000001)
-    ix = np.floor(ux).astype(np.int64)
-    iy = np.floor(uy).astype(np.int64)
-    fx = ux - ix
-    fy = uy - iy
-    return ((1.0 - fx) * (1.0 - fy) * a[ix, iy]
-            + (1.0 - fx) * fy * a[ix, iy + 1]
-            + fx * (1.0 - fy) * a[ix + 1, iy]
-            + fx * fy * a[ix + 1, iy + 1])
+    ux = np.clip((xq - float(c[0])) / dx, 0.0, n - 1.0)
+    uy = np.clip((yq - float(c[0])) / dx, 0.0, n - 1.0)
+    return map_coordinates(a, [ux, uy], order=3, mode="nearest")
 
 
 def _wrap_sphere(lat: np.ndarray, lon: np.ndarray, field: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -924,17 +944,43 @@ def _wrap_sphere(lat: np.ndarray, lon: np.ndarray, field: np.ndarray) -> Tuple[n
 
 def _interp_sphere(lat_w: np.ndarray, lon_w: np.ndarray, f_w: np.ndarray,
                    lat_q: np.ndarray, lon_q: np.ndarray) -> np.ndarray:
-    """Bilinear interpolation on the wrapped (lat_w, lon_w) sphere for arbitrary query arrays (lat_q, lon_q)."""
+    """Bicubic spline interpolation on the wrapped (lat_w, lon_w) sphere for arbitrary query arrays (lat_q, lon_q)."""
+    from scipy.ndimage import map_coordinates
+
     lq = np.clip(lat_q, -0.5 * math.pi, 0.5 * math.pi)
     pq = (lon_q + math.pi) % (2.0 * math.pi) - math.pi
-    i0 = np.clip(np.searchsorted(lat_w, lq, side="right") - 1, 0, len(lat_w) - 2)
-    j0 = np.clip(np.searchsorted(lon_w, pq, side="right") - 1, 0, len(lon_w) - 2)
-    fl = (lq - lat_w[i0]) / np.maximum(lat_w[i0 + 1] - lat_w[i0], 1e-12)
-    fp = (pq - lon_w[j0]) / np.maximum(lon_w[j0 + 1] - lon_w[j0], 1e-12)
-    return ((1.0 - fl) * (1.0 - fp) * f_w[i0, j0]
-            + (1.0 - fl) * fp * f_w[i0, j0 + 1]
-            + fl * (1.0 - fp) * f_w[i0 + 1, j0]
-            + fl * fp * f_w[i0 + 1, j0 + 1])
+    u_lat = np.interp(lq, lat_w, np.arange(len(lat_w), dtype=np.float64))
+    u_lon = np.interp(pq, lon_w, np.arange(len(lon_w), dtype=np.float64))
+    return map_coordinates(f_w, [u_lat, u_lon], order=3, mode="nearest")
+
+
+def _smooth_mollweide(lat: np.ndarray, lon: np.ndarray, field: np.ndarray,
+                      n_lat_out: int = 108, n_lon_out: int = 216,
+                      sigma: Tuple[float, float] = (0.75, 0.90)) -> np.ndarray:
+    """Visual-only periodic-in-longitude smoothing + bicubic upsampling for Mollweide maps, preserving NaN masks."""
+    from scipy.ndimage import gaussian_filter
+
+    arr = np.asarray(field, dtype=np.float64)
+    ok = np.isfinite(arr)
+    if np.count_nonzero(ok) < 4:
+        return np.full((n_lat_out, n_lon_out), np.nan, dtype=np.float64)
+    valid = ok.astype(np.float64)
+    num = gaussian_filter(np.where(ok, arr, 0.0), sigma=sigma, mode=("nearest", "wrap"))
+    den = gaussian_filter(valid, sigma=sigma, mode=("nearest", "wrap"))
+    sm = np.where(den > 1e-6, num / np.maximum(den, 1e-6), np.nan)
+    fill = float(np.nanmean(sm)) if np.any(np.isfinite(sm)) else 0.0
+    sm_filled = np.where(np.isfinite(sm), sm, fill)
+
+    lat_w, lon_w, f_w = _wrap_sphere(lat, lon, sm_filled)
+    _, _, v_w = _wrap_sphere(lat, lon, valid)
+    dlat = math.pi / n_lat_out
+    dlon = 2.0 * math.pi / n_lon_out
+    la_q = np.linspace(-0.5 * math.pi + 0.5 * dlat, 0.5 * math.pi - 0.5 * dlat, n_lat_out)
+    lo_q = np.linspace(-math.pi + 0.5 * dlon, math.pi - 0.5 * dlon, n_lon_out)
+    LA, LO = np.meshgrid(la_q, lo_q, indexing="ij")
+    f_hi = _interp_sphere(lat_w, lon_w, f_w, LA, LO)
+    v_hi = _interp_sphere(lat_w, lon_w, v_w, LA, LO)
+    return np.where(v_hi >= 0.5, f_hi, np.nan)
 
 
 def render_tomography_global_frame(
@@ -955,8 +1001,9 @@ def render_tomography_global_frame(
     """Global Movie 1: Full-sphere Mollweide maps of T (top) and v_r (bottom) on 4 constant log10 tau_Ross shells."""
     th = _DARK_THEME
     n_lat, n_lon = len(lat), len(lon)
-    lat_edges = np.linspace(-0.5 * math.pi, 0.5 * math.pi, n_lat + 1)
-    lon_edges = np.linspace(-math.pi, math.pi, n_lon + 1)
+    n_lat_hi, n_lon_hi = 108, 216
+    lat_edges = np.linspace(-0.5 * math.pi, 0.5 * math.pi, n_lat_hi + 1)
+    lon_edges = np.linspace(-math.pi, math.pi, n_lon_hi + 1)
     w_ang = np.cos(lat)[:, None] * np.ones((1, n_lon), dtype=np.float64)
 
     with plt.rc_context(_rc_theme(dark=True, font_size=12)):
@@ -990,7 +1037,8 @@ def render_tomography_global_frame(
             if not (math.isfinite(vmin_t) and math.isfinite(vmax_t)) or vmax_t <= vmin_t + 1.0:
                 c0 = t_mean if math.isfinite(t_mean) else 3000.0
                 vmin_t, vmax_t = c0 - 50.0, c0 + 50.0
-            im = ax.pcolormesh(lon_edges, lat_edges, T_s, cmap="magma", vmin=vmin_t, vmax=vmax_t,
+            T_plot = _smooth_mollweide(lat, lon, T_s, n_lat_hi, n_lon_hi)
+            im = ax.pcolormesh(lon_edges, lat_edges, T_plot, cmap="magma", vmin=vmin_t, vmax=vmax_t,
                                shading="flat", rasterized=True)
             ax.grid(True, color="#FFFFFF", lw=0.35, alpha=0.25)
             ax.set_xticks(np.deg2rad([-120.0, -60.0, 0.0, 60.0, 120.0]))
@@ -1019,7 +1067,8 @@ def render_tomography_global_frame(
             ax.set_facecolor(th["panel_bg"])
             fin_v = vr_s[np.isfinite(vr_s)]
             vlim = max(float(np.percentile(np.abs(fin_v), 99)), 0.3) if fin_v.size >= 4 else 1.0
-            im2 = ax.pcolormesh(lon_edges, lat_edges, vr_s, cmap="RdBu_r", vmin=-vlim, vmax=vlim,
+            vr_plot = _smooth_mollweide(lat, lon, vr_s, n_lat_hi, n_lon_hi)
+            im2 = ax.pcolormesh(lon_edges, lat_edges, vr_plot, cmap="RdBu_r", vmin=-vlim, vmax=vlim,
                                 shading="flat", rasterized=True)
             ax.grid(True, color="#FFFFFF", lw=0.35, alpha=0.25)
             ax.set_xticks(np.deg2rad([-120.0, -60.0, 0.0, 60.0, 120.0]))
@@ -1079,8 +1128,19 @@ def render_cutaway_global_frame(
             arr[bad] = float(np.nanmean(arr)) if (~bad).any() else fb
     r_tau1 = np.clip(r_tau1, max(r_core * 0.5, 0.05), r_max)
 
-    lat_w, lon_w, r_w = _wrap_sphere(lat, lon, r_tau1)
-    _, _, Ts_w = _wrap_sphere(lat, lon, T_tau1)
+    # Statistics and color limits stay on the unsmoothed simulation data
+    w_ang = np.cos(lat)[:, None] * np.ones((1, len(lon)), dtype=np.float64)
+    r_mean, _ = _weighted_stats(r_tau1, w_ang)
+    ptp_r = float(np.max(r_tau1) - np.min(r_tau1))
+
+    # Visual-only periodic-in-longitude smoothing for smooth 3D rendering
+    from scipy.ndimage import gaussian_filter
+
+    r_sm = np.clip(gaussian_filter(r_tau1, sigma=(0.9, 1.1), mode=("nearest", "wrap")),
+                   max(r_core * 0.5, 0.05), r_max)
+    T_sm = np.maximum(gaussian_filter(T_tau1, sigma=(0.75, 0.9), mode=("nearest", "wrap")), 1.0)
+    lat_w, lon_w, r_w = _wrap_sphere(lat, lon, r_sm)
+    _, _, Ts_w = _wrap_sphere(lat, lon, T_sm)
 
     # Color scales: afmhot for tau=1 photosphere T, log magma for interior cutaway slices
     tv0, tv1 = np.percentile(T_tau1, [1.5, 98.5])
@@ -1089,8 +1149,12 @@ def render_cutaway_global_frame(
         tv0, tv1 = cm - 50.0, cm + 50.0
     norm_Ts = plt.Normalize(vmin=tv0, vmax=tv1)
 
+    lT_xy = gaussian_filter(np.log(T_xy), sigma=0.6)
+    lT_xz = gaussian_filter(np.log(T_xz), sigma=0.6)
+    lT_yz = gaussian_filter(np.log(T_yz), sigma=0.6)
+
     # Polar interior cutaway meshes (watertight to the removed front octant: x > 0, y < 0, z > 0)
-    n_rc, n_ac = 44, 32
+    n_rc, n_ac = 72, 56
     s_rad = np.linspace(0.0, 1.0, n_rc)[:, None]
 
     # 1) z = 0 plane, quadrant x >= 0, y <= 0 (lon in [-pi/2, 0], lat = 0)
@@ -1098,21 +1162,21 @@ def render_cutaway_global_frame(
     rb_xy = _interp_sphere(lat_w, lon_w, r_w, np.zeros_like(phi_xy), phi_xy)
     r_xy = s_rad * rb_xy[None, :]
     X_xy, Y_xy, Z_xy = r_xy * np.cos(phi_xy)[None, :], r_xy * np.sin(phi_xy)[None, :], np.zeros_like(r_xy)
-    T_cut_xy = np.maximum(_sample_2d_uniform(T_xy, c_r1, X_xy, Y_xy), 1.0)
+    T_cut_xy = np.exp(_sample_2d_uniform(lT_xy, c_r1, X_xy, Y_xy))
 
     # 2) y = 0 plane, quadrant x >= 0, z >= 0 (lat in [0, pi/2], lon = 0)
     th_xz = np.linspace(0.0, 0.5 * math.pi, n_ac)
     rb_xz = _interp_sphere(lat_w, lon_w, r_w, th_xz, np.zeros_like(th_xz))
     r_xz = s_rad * rb_xz[None, :]
     X_xz, Y_xz, Z_xz = r_xz * np.cos(th_xz)[None, :], np.zeros_like(r_xz), r_xz * np.sin(th_xz)[None, :]
-    T_cut_xz = np.maximum(_sample_2d_uniform(T_xz, c_r1, X_xz, Z_xz), 1.0)
+    T_cut_xz = np.exp(_sample_2d_uniform(lT_xz, c_r1, X_xz, Z_xz))
 
     # 3) x = 0 plane, quadrant y <= 0, z >= 0 (lat in [0, pi/2], lon = -pi/2)
     th_yz = np.linspace(0.0, 0.5 * math.pi, n_ac)
     rb_yz = _interp_sphere(lat_w, lon_w, r_w, th_yz, np.full_like(th_yz, -0.5 * math.pi))
     r_yz = s_rad * rb_yz[None, :]
     X_yz, Y_yz, Z_yz = np.zeros_like(r_yz), -r_yz * np.cos(th_yz)[None, :], r_yz * np.sin(th_yz)[None, :]
-    T_cut_yz = np.maximum(_sample_2d_uniform(T_yz, c_r1, Y_yz, Z_yz), 1.0)
+    T_cut_yz = np.exp(_sample_2d_uniform(lT_yz, c_r1, Y_yz, Z_yz))
 
     T_int_all = np.concatenate([T_cut_xy.ravel(), T_cut_xz.ravel(), T_cut_yz.ravel()])
     T_lo = max(float(np.percentile(T_int_all, 0.5)), 200.0)
@@ -1138,18 +1202,18 @@ def render_cutaway_global_frame(
         ax1.set_facecolor(th["bg"])
 
         # Outer photosphere shell minus front octant (x > 0, y < 0, z > 0)
-        Xs, Ys, Zs, Tss = _sphere_patch(np.linspace(-0.5 * math.pi, 0.0, 26), np.linspace(-math.pi, math.pi, 73))
-        ax1.plot_surface(Xs, Ys, Zs, facecolors=plt.cm.afmhot(norm_Ts(np.clip(Tss, tv0, tv1))),
+        Xs, Ys, Zs, Tss = _sphere_patch(np.linspace(-0.5 * math.pi, 0.0, 56), np.linspace(-math.pi, math.pi, 160))
+        ax1.plot_surface(Xs, Ys, Zs, facecolors=plt.cm.afmhot(norm_Ts(np.clip(_face_avg(Tss), tv0, tv1))),
                          rstride=1, cstride=1, shade=True, antialiased=False, zorder=1)
-        Xn, Yn, Zn, Tsn = _sphere_patch(np.linspace(0.0, 0.5 * math.pi, 26), np.linspace(0.0, 1.5 * math.pi, 55))
-        ax1.plot_surface(Xn, Yn, Zn, facecolors=plt.cm.afmhot(norm_Ts(np.clip(Tsn, tv0, tv1))),
+        Xn, Yn, Zn, Tsn = _sphere_patch(np.linspace(0.0, 0.5 * math.pi, 56), np.linspace(0.0, 1.5 * math.pi, 120))
+        ax1.plot_surface(Xn, Yn, Zn, facecolors=plt.cm.afmhot(norm_Ts(np.clip(_face_avg(Tsn), tv0, tv1))),
                          rstride=1, cstride=1, shade=True, antialiased=False, zorder=2)
 
         # Three watertight interior cutaway quadrant slices
         for Xc, Yc, Zc, Tc in ((X_xy, Y_xy, Z_xy, T_cut_xy),
                                (X_xz, Y_xz, Z_xz, T_cut_xz),
                                (X_yz, Y_yz, Z_yz, T_cut_yz)):
-            ax1.plot_surface(Xc, Yc, Zc, facecolors=plt.cm.magma(norm_T(np.clip(Tc, T_lo, T_hi))),
+            ax1.plot_surface(Xc, Yc, Zc, facecolors=plt.cm.magma(norm_T(np.clip(_face_avg(Tc), T_lo, T_hi))),
                              rstride=1, cstride=1, shade=False, antialiased=False, zorder=4)
 
         # Cyan tau_Ross = 1 curves & core boundary arcs along the three cut planes
@@ -1160,7 +1224,7 @@ def render_cutaway_global_frame(
         ax1.plot([0.0, 0.0], [0.0, -float(rb_yz[0])], [0.0, 0.0], color="#FFFFFF", lw=0.7, alpha=0.45, zorder=9)
         ax1.plot([0.0, 0.0], [0.0, 0.0], [0.0, float(rb_xz[-1])], color="#FFFFFF", lw=0.7, alpha=0.45, zorder=9)
         if 0.02 < r_core < lim:
-            ang_c = np.linspace(0.0, 0.5 * math.pi, 24)
+            ang_c = np.linspace(0.0, 0.5 * math.pi, 32)
             core_kw = dict(color="#FFFFFF", ls="--", lw=0.9, alpha=0.7, zorder=7)
             ax1.plot(r_core * np.cos(ang_c), -r_core * np.sin(ang_c), np.zeros_like(ang_c), **core_kw)
             ax1.plot(r_core * np.cos(ang_c), np.zeros_like(ang_c), r_core * np.sin(ang_c), **core_kw)
@@ -1190,9 +1254,9 @@ def render_cutaway_global_frame(
         # --- Right: Full 3D Corrugated tau_Ross = 1 Photosphere ---
         ax2 = fig.add_axes([0.555, 0.145, 0.39, 0.67], projection="3d", facecolor=th["bg"])
         ax2.set_facecolor(th["bg"])
-        Xf, Yf, Zf, Tsf = _sphere_patch(np.linspace(-0.5 * math.pi, 0.5 * math.pi, 49),
-                                        np.linspace(-math.pi, math.pi, 73))
-        ax2.plot_surface(Xf, Yf, Zf, facecolors=plt.cm.afmhot(norm_Ts(np.clip(Tsf, tv0, tv1))),
+        Xf, Yf, Zf, Tsf = _sphere_patch(np.linspace(-0.5 * math.pi, 0.5 * math.pi, 108),
+                                        np.linspace(-math.pi, math.pi, 180))
+        ax2.plot_surface(Xf, Yf, Zf, facecolors=plt.cm.afmhot(norm_Ts(np.clip(_face_avg(Tsf), tv0, tv1))),
                          rstride=1, cstride=1, shade=True, antialiased=False)
         # Equatorial reference ring at r = R1
         eq = np.linspace(0.0, 2.0 * math.pi, 120)
@@ -1208,9 +1272,6 @@ def render_cutaway_global_frame(
             pane.set_edgecolor(th["grid_c"])
         for axis in ("x", "y", "z"):
             ax2.tick_params(axis=axis, colors=th["sub_fg"], labelsize=10.2)
-        w_ang = np.cos(lat)[:, None] * np.ones((1, len(lon)), dtype=np.float64)
-        r_mean, _ = _weighted_stats(r_tau1, w_ang)
-        ptp_r = float(np.max(r_tau1) - np.min(r_tau1))
         ax2.set_title(r"Corrugated $\tau_\mathrm{Ross} = 1$ Photosphere"
                       + f"\n($\\langle R\\rangle = {r_mean:.2f}\\,R_1$, peak-to-valley {ptp_r:.2f} $R_1$; dashed: $R_1$)",
                       fontsize=11.5, fontweight="bold", color=th["fg"], pad=4)

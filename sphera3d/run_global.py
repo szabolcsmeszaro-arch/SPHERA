@@ -394,7 +394,7 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
         writer.submit(os.path.join(png_dir, f"frame_{frame:05d}.png"), t_now, c_r1, to_numpy(rt.image_z()),
                       to_numpy(T[:, jmid, :]), to_numpy(vx[:, jmid, :]), to_numpy(vz[:, jmid, :]), to_numpy(vr),
                       hist_now, cfg.teff, title, cfg.frame_width, cfg.frame_height, t_unit_s, t_unit,
-                      subtitle=frame_subtitle)
+                      subtitle=frame_subtitle, show_arrows=cfg.show_velocity_arrows)
         if cfg.relax_frame_stride > 0 and frame % cfg.relax_frame_stride == 0 and tracker.t:
             d = tracker.page_data()
             for p in range(1, tracker.n_pages + 1):

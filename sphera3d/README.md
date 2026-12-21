@@ -459,6 +459,7 @@ All parameters live on `sphera3d.RunConfig` (`sphera3d/config.py`). Defaults bel
 | `relax_frame_stride`, `extra_movies_stride` | `1`, `1` | Draw relaxation pages / extra movies every $N$-th frame (`0` = off) |
 | `frame_width`, `frame_height` | `1600`, `900` | Frame pixel dimensions (must be even for H.264) |
 | `video_fps`, `video_crf`, `video_streaming` | `12`, `20`, `True` | MP4 frame rate, H.264 quality CRF, and live streaming toggle |
+| `show_velocity_arrows` | `True` | Draw velocity quiver arrows on the temperature slice of `frame_*.png` (`False` = hide) |
 | `frame_workers` | `2` | Background Matplotlib worker processes (`0` = inline) |
 | `use_gpu` | `True` | Use CuPy/CUDA GPU backend when available |
 | `run_name` | `"sun_64"` | Run folder name under `out_root` and filename stem for outputs |

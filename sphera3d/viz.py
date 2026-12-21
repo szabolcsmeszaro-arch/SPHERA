@@ -212,7 +212,7 @@ def _render_frame(path: str, t: float, x_mm: np.ndarray, y_mm: np.ndarray, z_mm:
                  T_xz: np.ndarray, vx_xz: np.ndarray, vz_xz: np.ndarray, vz_surface: np.ndarray, z_surface_mm: float,
                  hist: Dict[str, List[float]], teff_nominal: float, title: str,
                  width_px: int = 1600, height_px: int = 900, t_unit_s: float = 60.0, t_unit: str = "min",
-                 subtitle: str = "", tau_xz: Optional[np.ndarray] = None) -> None:
+                 subtitle: str = "", tau_xz: Optional[np.ndarray] = None, show_arrows: bool = True) -> None:
     """One frame of exactly width_px x height_px pixels: emergent intensity and v_z near the surface (left), the
     vertical T slice with velocities (centre, full height), Teff(t) and velocities(t) (right)."""
     th = _DARK_THEME
@@ -257,10 +257,11 @@ def _render_frame(path: str, t: float, x_mm: np.ndarray, y_mm: np.ndarray, z_mm:
     T_hi = max(float(np.percentile(T_pos, 99.8)), T_lo * 1.2)
     im = ax.pcolormesh(x_mm, z_mm, T_pos, cmap="magma", norm=LogNorm(vmin=T_lo, vmax=T_hi),
                        shading="gouraud", rasterized=True)
-    step_x = max(1, len(x_mm) // 16)
-    step_z = max(1, len(z_mm) // 16)
-    ax.quiver(x_mm[::step_x], z_mm[::step_z], vx_xz[::step_z, ::step_x] / 1e5, vz_xz[::step_z, ::step_x] / 1e5,
-              color="limegreen", scale=60, width=0.003)
+    if show_arrows:
+        step_x = max(1, len(x_mm) // 16)
+        step_z = max(1, len(z_mm) // 16)
+        ax.quiver(x_mm[::step_x], z_mm[::step_z], vx_xz[::step_z, ::step_x] / 1e5, vz_xz[::step_z, ::step_x] / 1e5,
+                  color="limegreen", scale=60, width=0.003)
     ax.axhline(z_surface_mm, color="w", lw=0.65, ls="--", alpha=0.45)
     has_tau = False
     if tau_xz is not None:
@@ -272,12 +273,12 @@ def _render_frame(path: str, t: float, x_mm: np.ndarray, y_mm: np.ndarray, z_mm:
             has_tau = True
     ax.set_xlim(float(x_mm[0]), float(x_mm[-1]))
     ax.set_ylim(float(z_mm[0]), float(z_mm[-1]))
+    t_head = r"Temperature (log) and velocity, $y = 0$" if show_arrows else r"Temperature (log), $y = 0$"
     if has_tau:
-        ax.set_title(r"Temperature (log) and velocity, $y = 0$" + "\n"
-                     + r"(cyan line: $\tau_\mathrm{Ross} = 1$; dashed: $v_z$ map height)", fontsize=11.5, pad=7)
+        ax.set_title(t_head + "\n" + r"(cyan line: $\tau_\mathrm{Ross} = 1$; dashed: $v_z$ map height)",
+                     fontsize=11.5, pad=7)
     else:
-        ax.set_title(r"Temperature (log) and velocity, $y = 0$" + "\n"
-                     + r"(dashed: surface layer of the $v_z$ map)", fontsize=11.5, pad=7)
+        ax.set_title(t_head + "\n" + r"(dashed: surface layer of the $v_z$ map)", fontsize=11.5, pad=7)
     ax.set_xlabel("$x$ [Mm]")
     ax.set_ylabel(r"height $z$ [Mm]  ($0 = \tau_\mathrm{Ross}=1$ of 1D model)")
     cb = _colorbar(fig, im, ax, "$T$ [K]  (log scale)", spine_c=th["spine_c"], fg=th["fg"])
@@ -328,7 +329,8 @@ def _render_frame(path: str, t: float, x_mm: np.ndarray, y_mm: np.ndarray, z_mm:
 def _render_frame_global(path: str, t: float, c_r1: np.ndarray, I_z: np.ndarray, T_xz: np.ndarray,
                         vx_xz: np.ndarray, vz_xz: np.ndarray, vr_xz: np.ndarray, hist: Dict[str, List[float]],
                         teff_nominal: float, title: str, width_px: int = 1600, height_px: int = 900,
-                        t_unit_s: float = 86400.0, t_unit: str = "d", subtitle: str = "") -> None:
+                        t_unit_s: float = 86400.0, t_unit: str = "d", subtitle: str = "",
+                        show_arrows: bool = True) -> None:
     """Frame of the star-in-a-box model, same arrangement as the box-in-star frame: left the star seen along z
     (emergent intensity) and the radial velocity in the slice y = 0; centre (full height) T and velocity in that
     slice; right Teff(t), and L/L_1D and R/R1 versus time. The centre column is as wide as the square map is
@@ -355,14 +357,16 @@ def _render_frame_global(path: str, t: float, c_r1: np.ndarray, I_z: np.ndarray,
     ax = a_T
     T_pos = np.maximum(np.asarray(T_xz, dtype=np.float64), 1.0)
     im = ax.imshow(np.log10(T_pos).T, origin="lower", extent=ext, cmap="magma", interpolation="bicubic")
-    st = max(1, len(c_r1) // 20)
-    spd_xz = np.hypot(vx_xz, vz_xz)
-    if np.any(np.isfinite(spd_xz)) and float(np.nanmax(spd_xz)) > 1e-6:
-        ax.quiver(c_r1[::st], c_r1[::st], vx_xz[::st, ::st].T / 1e5, vz_xz[::st, ::st].T / 1e5,
-                  color=(1.0, 1.0, 1.0, 0.85),
-                  scale=40 * max(float(np.nanpercentile(spd_xz, 95)) / 1e5, 1.0), width=0.003)
+    if show_arrows:
+        st = max(1, len(c_r1) // 20)
+        spd_xz = np.hypot(vx_xz, vz_xz)
+        if np.any(np.isfinite(spd_xz)) and float(np.nanmax(spd_xz)) > 1e-6:
+            ax.quiver(c_r1[::st], c_r1[::st], vx_xz[::st, ::st].T / 1e5, vz_xz[::st, ::st].T / 1e5,
+                      color=(1.0, 1.0, 1.0, 0.85),
+                      scale=40 * max(float(np.nanpercentile(spd_xz, 95)) / 1e5, 1.0), width=0.003)
     circ(ax)
-    ax.set_title("Temperature and velocity, slice $y = 0$\n(dashed: $R_1$ of the 1D model)", fontsize=11.5, pad=7)
+    tg_head = "Temperature and velocity, slice $y = 0$" if show_arrows else "Temperature, slice $y = 0$"
+    ax.set_title(tg_head + "\n(dashed: $R_1$ of the 1D model)", fontsize=11.5, pad=7)
     ax.set_xlabel("$x$ [$R_1$]"); ax.set_ylabel("$z$ [$R_1$]")
     _colorbar(top, im, ax, r"$\log_{10}\,T$ [K]", spine_c=th["spine_c"], fg=th["fg"])
 
