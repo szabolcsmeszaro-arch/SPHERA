@@ -57,6 +57,7 @@ class RadiativeUpdate:
         self.rho0 = None             # density of the interior at the start of the step (lambda's density)
         self._edge = None            # (T_floor, T_ceil, log10 rho grid, e(T_floor), e(T_ceil)) of the EOS table
         self.zero = None             # radiative source passed to the hydro step (zeros in the split update)
+        self._e_s = None             # CPU (Numba): buffer for e after the hydro step
 
     def hydro_source(self, Q, lam, T, rho, e, dt: float, T_floor: float, T_ceil: float):
         """Before the hydro step: the radiative source the hydro step applies itself (former update), or zeros
@@ -105,13 +106,21 @@ class RadiativeUpdate:
         # table-edge safety on the temperature after the hydro step (the state the radiation is applied to), not the
         # start-of-step T: the flow may have carried the cell to the edge within the step
         rho_s = h.rho[s]
-        e_s = (h.E[s] - 0.5 * (h.mx[s] ** 2 + h.my[s] ** 2 + h.mz[s] ** 2) / rho_s) / rho_s
+        if self.numba:                  # one multi-core pass instead of NumPy temporaries on one core
+            from .cpu_numba import k_specific_energy
+            n0 = s.start * h.nx * h.ny
+            n1 = s.stop * h.nx * h.ny
+            if self._e_s is None or self._e_s.size != n1 - n0:
+                self._e_s = np.empty(n1 - n0)
+            k_specific_energy(h.rho.reshape(-1)[n0:n1], h.mx.reshape(-1)[n0:n1], h.my.reshape(-1)[n0:n1],
+                              h.mz.reshape(-1)[n0:n1], h.E.reshape(-1)[n0:n1], self._e_s)
+            e_s = self._e_s.reshape(rho_s.shape)
+        else:
+            e_s = (h.E[s] - 0.5 * (h.mx[s] ** 2 + h.my[s] ** 2 + h.mz[s] ** 2) / rho_s) / rho_s
         T, _, _ = h.eos.lookup(xp, rho_s, e_s)
         del rho_s, e_s
         if self.numba:
             from .cpu_numba import _flat, k_rad_after_step
-            n0 = s.start * h.nx * h.ny
-            n1 = s.stop * h.nx * h.ny
             _, _, lr, efl, ece = self._edge_tables(T_floor, T_ceil)[:5]
             k_rad_after_step(h.rho.reshape(-1)[n0:n1], h.mx.reshape(-1)[n0:n1], h.my.reshape(-1)[n0:n1],
                              h.mz.reshape(-1)[n0:n1], h.E.reshape(-1)[n0:n1], self.e0, self.rho0, Q.reshape(-1),

@@ -841,6 +841,19 @@ if _HAVE_NUMBA:
                 Q[i] = q
 
     @pjit
+    def k_specific_energy(rho, mx, my, mz, E, out):
+        """Specific internal energy e = (E - (mx^2 + my^2 + mz^2) / (2 rho)) / rho of the cells (flat); the
+        expression of rad_update.apply_after_step (NumPy array code there, one core: 6% of a 96^3 step at 16
+        threads)."""
+        n = out.size
+        nrow = (n + 511) // 512
+        for r in prange(nrow):
+            i0 = r * 512
+            i1 = min(i0 + 512, n)
+            for i in range(i0, i1):
+                out[i] = (E[i] - 0.5 * (mx[i] * mx[i] + my[i] * my[i] + mz[i] * mz[i]) / rho[i]) / rho[i]
+
+    @pjit
     def k_rad_after_step(rho, mx, my, mz, E, e0, rho0, Q, lam, T, dt, T_floor, T_ceil, lr, efl, ece):
         """Energy-consistent radiative energy after the hydro step (rad_update.py), interior cells (flat):
         H = rho (e - e0) / dt (e0, rho0: at the start of the step), Q <- Q_eff = (Q - dt lam* H) / (1 + dt lam*),
