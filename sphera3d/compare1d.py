@@ -134,7 +134,12 @@ def plot_structure_comparison(path: str, cfg, ref, avg: dict, eos, teff_3d: floa
     pe3, ne3, pn3 = _eos_profiles(eos, T3, P3)
     g3 = np.asarray(avg["g"], dtype=np.float64)
     r3, R3 = np.asarray(avg["r_abs"], dtype=np.float64), float(avg["R_tau1"])
-    rhox3 = (P3 + np.asarray(avg["P_turb"])) / g3          # hydrostatic column mass of the average
+    # hydrostatic column mass of the average, int d(P + P_turb) / g(r) (the 3D hydrodynamics has no radiation
+    # pressure); until 2026-12-21 (P + P_turb) / g(r) with the local g, ~15-30% too small in extended stars, where g
+    # falls outwards
+    from .export1d import column_mass
+    rhox3 = column_mass(10.0 ** lt3, P3 + np.asarray(avg["P_turb"], dtype=np.float64), g3,
+                        np.asarray(avg["kap"], dtype=np.float64))
 
     rc = {
         "font.size": 10.5,

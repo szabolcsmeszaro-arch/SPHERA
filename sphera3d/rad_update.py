@@ -32,7 +32,11 @@ dt lambda >> 1 and the model blew up after ~700 steps.
 Safety: no net cooling below the coolest tabulated temperature (T_floor), no net heating above the hottest (T_ceil),
 and a cell is not carried past them within the step: cooling stops at e(T_floor, rho*), heating at e(T_ceil, rho*)
 (until 2026-12-21 only the sign was limited, from the temperature before dt Q_eff was added, so one step could
-overshoot - below T_floor the temperature floor then refilled the cell).
+overshoot - below T_floor the temperature floor then refilled the cell). A cell already at or below e(T_floor) is
+not cooled at all, one at or above e(T_ceil) not heated: the temperature test alone missed cells just at the floor,
+whose table temperature is a hair above T_floor (e(T_floor) is interpolated in e, the lookup in log e), so they were
+cooled and refilled by the floor, which counted that energy as floor energy (until 2026-12-21; the state was the
+same, only the floor diagnostic was larger).
 
 The rate lambda is computed with the start-of-step density rho^n (lambda ~ 1 / (rho c_v)); the gas it acts on has
 the density rho* after the hydro step, so the update uses lambda* = lambda rho^n / rho*. (With lambda itself, a
@@ -138,7 +142,9 @@ class RadiativeUpdate:
         e_s = rhoe / rho
         e_fl = xp.interp(lrho, lr_d, efl_d)
         e_ce = xp.interp(lrho, lr_d, ece_d)
-        Qe = xp.where((Qe < 0.0) & (e_s > e_fl), xp.maximum(Qe, rho * (e_fl - e_s) / dt), Qe)
-        Qe = xp.where((Qe > 0.0) & (e_s < e_ce), xp.minimum(Qe, rho * (e_ce - e_s) / dt), Qe)
+        # no cooling at or below e(T_floor), no heating at or above e(T_ceil) (as k_rad_after_step: the lookup's T at
+        # e(T_floor) is a hair above T_floor, so the T test alone left a gap; until 2026-12-21)
+        Qe = xp.where(Qe < 0.0, xp.maximum(Qe, xp.minimum(rho * (e_fl - e_s) / dt, 0.0)), Qe)
+        Qe = xp.where(Qe > 0.0, xp.minimum(Qe, xp.maximum(rho * (e_ce - e_s) / dt, 0.0)), Qe)
         h.E[s] = h.E[s] + dt * Qe
         return Qe

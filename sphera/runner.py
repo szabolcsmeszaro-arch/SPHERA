@@ -96,8 +96,9 @@ SPHERA_HOME = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # rest compiled kernels and library workspaces). "Available" = free on the device + already held by SPHERA's pool
 # (reused tables and cached blocks from the previous model of a grid, which this model uses again).
 GPU_FREE_WARN_GB = 9.0
-# On a card smaller than GPU_FREE_WARN_GB the start-up note names other programs only when they hold more than this
-# (the desktop alone took 0.6 GB of the 12.8 GB test card).
+# When less than GPU_FREE_WARN_GB is available, the log blames other programs (WARNING) only when they hold more than
+# this, the desktop included (it alone took 0.6 GB of the 12.8 GB test card); otherwise the card itself is too small
+# and the log prints a NOTE.
 GPU_OTHER_WARN_GB = 1.5
 
 
@@ -151,27 +152,31 @@ def describe_environment(use_gpu: bool = True) -> List[str]:
             avail_gb = free_gb + held_gb
             held_txt = f" (+{held_gb:.1f} GB already held by SPHERA from the previous model)" if held_gb >= 0.05 else ""
             lines.append(f"[Setup] GPU memory: {free_gb:.1f} GB free of {total_gb:.1f} GB{held_txt}")
-            # Memory held by others beyond the desktop's usual share (0.6 GB on the 12 GB test card)
-            other_gb = total_gb - avail_gb
-            if total_gb < GPU_FREE_WARN_GB:
-                # A smaller card: not a fault of the setup, so other programs are named only if they hold memory too
-                busy_txt = (
-                    f" Other programs hold {other_gb:.1f} GB (check nvidia-smi); closing them leaves more for SPHERA."
-                    if other_gb > GPU_OTHER_WARN_GB else ""
+            if avail_gb < GPU_FREE_WARN_GB:
+                # Memory held by other programs, the desktop included (0.6 GB of the 12.8 GB test card)
+                other_gb = total_gb - avail_gb
+                need_txt = (
+                    f"the largest SPHERA models used up to about {GPU_FREE_WARN_GB:.0f} GB "
+                    f"(solar model, R=20,000, 18 molecules)"
                 )
-                lines.append(
-                    f"[Setup] NOTE: this GPU has {total_gb:.1f} GB in total ({avail_gb:.1f} GB available); the largest "
-                    f"SPHERA models used up to about {GPU_FREE_WARN_GB:.0f} GB (solar model, R=20,000, 18 molecules), "
-                    f"so they may not fit: the run can then be many times slower (Windows) or stop with a CUDA "
-                    f"out-of-memory error. Fewer molecules or a lower resolution need less; use_gpu=False always works."
-                    + busy_txt
+                fit_txt = (
+                    "If a model does not fit, the run can be many times slower (Windows) or stop with a CUDA "
+                    "out-of-memory error; fewer molecules or a lower resolution need less, and use_gpu=False always works."
                 )
-            elif avail_gb < GPU_FREE_WARN_GB:
-                lines.append(
-                    f"[Setup] WARNING: only {avail_gb:.1f} GB of GPU memory is available; a SPHERA model needs up to about "
-                    f"{GPU_FREE_WARN_GB:.0f} GB. Other programs hold {other_gb:.1f} GB (check nvidia-smi). If the model "
-                    f"does not fit, the run can be many times slower or fail: close them or set use_gpu=False."
-                )
+                if other_gb > GPU_OTHER_WARN_GB:
+                    # Something the user can act on: other programs hold more than the desktop's usual share
+                    card_txt = f" (this card has {total_gb:.1f} GB in total)" if total_gb < GPU_FREE_WARN_GB else ""
+                    lines.append(
+                        f"[Setup] WARNING: only {avail_gb:.1f} GB of GPU memory is available; {need_txt}. Other "
+                        f"programs, the desktop included, hold {other_gb:.1f} GB{card_txt}: check nvidia-smi and "
+                        f"close what is not needed. {fit_txt}"
+                    )
+                else:
+                    # The card itself is smaller than the largest models: nothing to close, so only a note
+                    lines.append(
+                        f"[Setup] NOTE: this GPU has {total_gb:.1f} GB in total ({avail_gb:.1f} GB available); "
+                        f"{need_txt}, so they may not fit. {fit_txt}"
+                    )
     else:
         lines.append(f"[Setup] Compute: CPU (GPU not available: {get_gpu_info()})")
     if not has_numba:

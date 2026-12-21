@@ -205,7 +205,9 @@ if _HAVE_NUMBA:
     @ijit
     def _adiabat_rho(Pw, r0, adl, ade, tlP, x0, dxi, y0, dyi, e_off, nxe, nye):
         """(rho, e) on the inflow adiabat with P(rho, e_ad(rho)) = Pw (Hydro3D._adiabat_rho, same operations)."""
-        lr = math.log10(r0)
+        a_lo = adl[0]
+        a_hi = adl[adl.size - 1]
+        lr = min(max(math.log10(r0), a_lo), a_hi)      # within the adiabat's range (Hydro3D._adiabat_rho)
         lPw = math.log(Pw)
         h = 1.0e-3
         for _ in range(6):
@@ -216,7 +218,7 @@ if _HAVE_NUMBA:
             d = (math.log(P1) - math.log(P0)) / h
             if not d > 0.1:
                 d = 2.3
-            lr += min(max(-(math.log(P0) - lPw) / d, -0.3), 0.3)
+            lr = min(max(lr + min(max(-(math.log(P0) - lPw) / d, -0.3), 0.3), a_lo), a_hi)
         return 10.0 ** lr, _interp1(lr, adl, ade)
 
     @pjit
@@ -379,8 +381,8 @@ if _HAVE_NUMBA:
         SR = max(uL + cL, uR + cR)
         dL = rL * (SL - uL)
         dR = rR * (SR - uR)
-        den = dL - dR
-        Ss = (pR - pL + uL * dL - uR * dR) / (den if abs(den) > 1e-300 else 1e-300)
+        den = (dL - dR) if abs(dL - dR) > 1e-300 else 1e-300
+        Ss = (pR - pL + uL * dL - uR * dR) / den
         FL0, FL1, FL2, FL3, FL4 = rL * uL, rL * uL * uL + pL, rL * uL * aL, rL * uL * bL, (EL + pL) * uL
         FR0, FR1, FR2, FR3, FR4 = rR * uR, rR * uR * uR + pR, rR * uR * aR, rR * uR * bR, (ER + pR) * uR
         if SL >= 0.0:
@@ -395,7 +397,7 @@ if _HAVE_NUMBA:
             rK, uK, aK, bK, pK, EK, SK, dK = rR, uR, aR, bR, pR, ER, SR, dR
         f = dK / (SK - Ss)
         ps = 0.5 * (pL + pR + dL * (Ss - uL) + dR * (Ss - uR))
-        pa = 0.5 * (pL + pR)
+        pa = (dL * pR - dR * pL) / den      # impedance-weighted mean: phi scales only the velocity jump
         Ma = max(abs(uL) / cL, abs(uR) / cR)
         phi = math.sin(min(1.0, Ma / MA_LIMIT) * (0.5 * 3.141592653589793))
         plm = pa + phi * (ps - pa)
@@ -877,10 +879,13 @@ if _HAVE_NUMBA:
                 es = re / rho[i]
                 e_fl = _interp1(lrh, lr, efl)
                 e_ce = _interp1(lrh, lr, ece)
-                if q < 0.0 and es > e_fl:
-                    q = max(q, rho[i] * (e_fl - es) / dt)
-                elif q > 0.0 and es < e_ce:
-                    q = min(q, rho[i] * (e_ce - es) / dt)
+                # no cooling at or below e(T_floor), no heating at or above e(T_ceil): the lookup's T at e(T_floor)
+                # is a hair above T_floor (e_at_temperature interpolates in e, lookup in log e), so a cell in that
+                # gap passed both tests and was cooled, then refilled by the floor (until 2026-12-21)
+                if q < 0.0:
+                    q = max(q, min(rho[i] * (e_fl - es) / dt, 0.0))
+                elif q > 0.0:
+                    q = min(q, max(rho[i] * (e_ce - es) / dt, 0.0))
                 Q[i] = q
                 E[i] = E[i] + dt * q
 
@@ -1046,7 +1051,7 @@ if _HAVE_NUMBA:
         Equal to the GPU kernel's exp / expm1 pair to rounding."""
         lr = math.log(max(c1, 1.0e-300) / max(c0, 1.0e-300))    # chi exponential in space (gpu_rt 'interval')
         if abs(lr) < 1.0e-4:
-            dt = 0.5 * (c1 + c0) * (h / mu) * (1.0 - lr * lr / 24.0)
+            dt = 0.5 * (c1 + c0) * (h / mu) * (1.0 - lr * lr / 12.0)
         else:
             dt = (c1 - c0) * (h / mu) / lr
         if dt > 0.5:
@@ -1187,6 +1192,56 @@ if _HAVE_NUMBA:
                     acc += ((1.0 - ufx) * ((1.0 - ufy) * fluxb[b, x0, y0] + ufy * fluxb[b, x0, y1])
                             + ufx * ((1.0 - ufy) * fluxb[b, x1, y0] + ufy * fluxb[b, x1, y1]))
                 flux[ix, j] += wf * (4.0 * 3.141592653589793 * acc)
+
+    @pjit
+    def k_rt_oblique_intensity(chi, S, ttop, ox, oy, fx, fy, mus, hz, out):
+        """Bolometric emergent intensity for n_mu inclined rays (sum_b max(I_b, 0)): matches gpu_rt
+        'rt_oblique_intensity' and viz_extra._oblique_intensity_dev."""
+        nb, nz, nx, ny = chi.shape
+        nmu = mus.shape[0]
+        for row in prange(nmu * nx):
+            mi = row // nx
+            ix = row % nx
+            m = mus[mi]
+            acc = np.zeros(ny)
+            q = np.empty(ny)
+            cc = np.empty(ny)
+            sc = np.empty(ny)
+            for b in range(nb):
+                ox0, oy0, fx0, fy0 = ox[mi, 0], oy[mi, 0], fx[mi, 0], fy[mi, 0]
+                ox1, oy1, fx1, fy1 = ox[mi, 1], oy[mi, 1], fx[mi, 1], fy[mi, 1]
+                h0 = hz[0]
+                for j in range(ny):
+                    cp_ = _shs(chi, b, 0, ix, j, ox0, oy0, fx0, fy0, nx, ny)
+                    sp_ = _shs(S, b, 0, ix, j, ox0, oy0, fx0, fy0, nx, ny)
+                    c1 = _shs(chi, b, 1, ix, j, ox1, oy1, fx1, fy1, nx, ny)
+                    s1 = _shs(S, b, 1, ix, j, ox1, oy1, fx1, fy1, nx, ny)
+                    e, phi, dtau = _interval(cp_, c1, h0, m)
+                    qq = max(-(s1 - sp_) / max(dtau, 1.0), -sp_)
+                    q[j] = qq * e - (s1 - sp_) * phi
+                    cc[j] = c1
+                    sc[j] = s1
+                for k in range(2, nz):
+                    oxk, oyk, fxk, fyk = ox[mi, k], oy[mi, k], fx[mi, k], fy[mi, k]
+                    hk = hz[k - 1]
+                    for j in range(ny):
+                        cp_ = cc[j]
+                        sp_ = sc[j]
+                        ck = _shs(chi, b, k, ix, j, oxk, oyk, fxk, fyk, nx, ny)
+                        sk = _shs(S, b, k, ix, j, oxk, oyk, fxk, fyk, nx, ny)
+                        e, phi, dtau = _interval(cp_, ck, hk, m)
+                        q[j] = q[j] * e - (sk - sp_) * phi
+                        cc[j] = ck
+                        sc[j] = sk
+                kt = nz - 1
+                oxt, oyt, fxt, fyt = ox[mi, kt], oy[mi, kt], fx[mi, kt], fy[mi, kt]
+                for j in range(ny):
+                    tt = _shs3(ttop, b, ix, j, oxt, oyt, fxt, fyt, nx, ny)
+                    ib = sc[j] + q[j] * math.exp(-tt / m)
+                    if ib > 0.0:
+                        acc[j] += ib
+            for j in range(ny):
+                out[mi, ix, j] = acc[j]
 
     # ---------------------------------------------------------------- spherical rays (rt_spherical.py)
     @pjit
@@ -1593,6 +1648,38 @@ def _shift_parts(sx, sy, nx, ny):
     ox, oy = np.floor(sx), np.floor(sy)
     return (np.ascontiguousarray(ox.astype(np.int64) % nx), np.ascontiguousarray(oy.astype(np.int64) % ny),
             np.ascontiguousarray(sx - ox, dtype=np.float64), np.ascontiguousarray(sy - oy, dtype=np.float64))
+
+
+def oblique_intensities(chi, S, tau_top, z: np.ndarray, dx: float, dy: float,
+                        mus: np.ndarray, phi: float = 0.35) -> np.ndarray:
+    """Bolometric emergent intensity (n_mu, nx, ny) for inclined rays on the CPU cores (Numba)."""
+    chi_c = np.ascontiguousarray(chi, dtype=np.float64)
+    S_c = np.ascontiguousarray(S, dtype=np.float64)
+    tt_c = np.ascontiguousarray(tau_top, dtype=np.float64)
+    _, nz, nx, ny = chi_c.shape
+    mus_a = np.ascontiguousarray(mus, dtype=np.float64)
+    nmu = len(mus_a)
+    if nmu == 0:
+        return np.empty((0, nx, ny), dtype=np.float64)
+
+    zz = np.asarray(z, dtype=np.float64)
+    zc = zz - float(zz[0])
+    hz = np.ascontiguousarray(np.diff(zz), dtype=np.float64)
+    ox = np.empty((nmu, nz), dtype=np.int64)
+    oy = np.empty((nmu, nz), dtype=np.int64)
+    fx = np.empty((nmu, nz), dtype=np.float64)
+    fy = np.empty((nmu, nz), dtype=np.float64)
+    cphi, sphi = math.cos(phi), math.sin(phi)
+    for mi, m in enumerate(mus_a):
+        mf = float(m)
+        tan_t = math.sqrt(max(1.0 - mf * mf, 0.0)) / mf
+        sx = zc * tan_t * cphi / dx
+        sy = zc * tan_t * sphi / dy
+        ox[mi], oy[mi], fx[mi], fy[mi] = _shift_parts(sx, sy, nx, ny)
+
+    out = np.empty((nmu, nx, ny), dtype=np.float64)
+    k_rt_oblique_intensity(chi_c, S_c, tt_c, ox, oy, fx, fy, mus_a, hz, out)
+    return out
 
 
 class CpuRT:

@@ -30,7 +30,7 @@ def _log_mean(xp, c0, c1):
     overestimates dtau by ~ln(c1/c0)^2 / 12 where the opacity changes steeply between cells)."""
     lr = xp.log(xp.maximum(c1, 1e-300) / xp.maximum(c0, 1e-300))
     small = xp.abs(lr) < 1.0e-4
-    return xp.where(small, 0.5 * (c0 + c1) * (1.0 - lr * lr / 24.0), (c1 - c0) / xp.where(small, 1.0, lr))
+    return xp.where(small, 0.5 * (c0 + c1) * (1.0 - lr * lr / 12.0), (c1 - c0) / xp.where(small, 1.0, lr))
 
 
 class RadiativeTransfer3D:

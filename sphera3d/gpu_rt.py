@@ -34,7 +34,7 @@ __device__ __forceinline__ void interval(double c0, double c1, double h, double 
     // chi exponential in space between the two points (as rt_global.py and the 1D code): the trapezoid overestimates
     // dtau by ~ln(c1/c0)^2 / 12 where the opacity changes steeply from cell to cell
     double lr = log(fmax(c1, 1.0e-300) / fmax(c0, 1.0e-300));
-    double dt = (fabs(lr) < 1.0e-4) ? 0.5 * (c1 + c0) * (h / mu) * (1.0 - lr * lr / 24.0)
+    double dt = (fabs(lr) < 1.0e-4) ? 0.5 * (c1 + c0) * (h / mu) * (1.0 - lr * lr / 12.0)
                                     : (c1 - c0) * (h / mu) / lr;
     *dtau = dt;
     *e = exp(-dt);
@@ -377,6 +377,52 @@ extern "C" __global__ void rts_flux(const double* fo, const double* fi,
     }
     flux[tid] += acc;
 }
+
+// Bolometric emergent intensity along nmu inclined rays (viz_extra limb_darkening):
+// one thread per (m_idx, b, ix, iy), sweeping upward k = 0 .. nz - 1 in registers (zero 3D/4D temporaries).
+extern "C" __global__ void rt_oblique_intensity(const double* chi, const double* S, const double* ttop,
+                                                const int* gox, const int* goy,
+                                                const double* gfx, const double* gfy,
+                                                const double* mus, const double* hz,
+                                                double* I_mb,
+                                                int nmu, int nb, int nz, int nx, int ny)
+{
+    long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long pl = (long long)nx * ny;
+    long long ntot = (long long)nmu * nb * pl;
+    if (tid >= ntot) return;
+    int iy = tid % ny;
+    int ix = (tid / ny) % nx;
+    int b = (tid / pl) % nb;
+    int mi = tid / (pl * nb);
+    const double* chib = chi + (long long)b * nz * pl;
+    const double* Sb = S + (long long)b * nz * pl;
+    const int* ox = gox + (long long)mi * nz;
+    const int* oy = goy + (long long)mi * nz;
+    const double* fxk = gfx + (long long)mi * nz;
+    const double* fyk = gfy + (long long)mi * nz;
+    double m = mus[mi];
+
+    double c_prev = shear_sample(chib, ix, iy, ox[0], oy[0], fxk[0], fyk[0], nx, ny);
+    double s_prev = shear_sample(Sb, ix, iy, ox[0], oy[0], fxk[0], fyk[0], nx, ny);
+    double c_cur = shear_sample(chib + pl, ix, iy, ox[1], oy[1], fxk[1], fyk[1], nx, ny);
+    double s_cur = shear_sample(Sb + pl, ix, iy, ox[1], oy[1], fxk[1], fyk[1], nx, ny);
+    double e, phi, dtau;
+    interval(c_prev, c_cur, hz[0], m, &e, &phi, &dtau);
+    double q = fmax(-(s_cur - s_prev) / fmax(dtau, 1.0), -s_prev);
+    q = q * e - (s_cur - s_prev) * phi;
+    for (int k = 2; k < nz; ++k) {
+        c_prev = c_cur; s_prev = s_cur;
+        c_cur = shear_sample(chib + (long long)k * pl, ix, iy, ox[k], oy[k], fxk[k], fyk[k], nx, ny);
+        s_cur = shear_sample(Sb + (long long)k * pl, ix, iy, ox[k], oy[k], fxk[k], fyk[k], nx, ny);
+        interval(c_prev, c_cur, hz[k - 1], m, &e, &phi, &dtau);
+        q = q * e - (s_cur - s_prev) * phi;
+    }
+    double tt = shear_sample(ttop + (long long)b * pl, ix, iy, ox[nz - 1], oy[nz - 1],
+                             fxk[nz - 1], fyk[nz - 1], nx, ny);
+    double I_b = s_cur + q * exp(-tt / m);
+    I_mb[tid] = (I_b > 0.0) ? I_b : 0.0;
+}
 """
 
 _MODULE = None
@@ -529,3 +575,46 @@ class FusedRT:
                 flux_s = cp.ascontiguousarray(4.0 * math.pi * cp.sum(fb, axis=1))      # (fam, x, y)
                 _launch(self.k_flux, pl, (flux_s, uox, uoy, ufx, ufy, w, flux, i32(n), i32(nz), i32(nx), i32(ny)))
         return Q, flux, (jms if want_jms else None)
+
+
+def oblique_intensities(chi, S, tau_top, z: np.ndarray, dx: float, dy: float,
+                        mus: np.ndarray, phi: float = 0.35) -> np.ndarray:
+    """Bolometric emergent intensity (n_mu, nx, ny) for inclined rays on the GPU in one fused kernel launch."""
+    import cupy as cp
+
+    chi_c = cp.ascontiguousarray(chi, dtype=cp.float64)
+    S_c = cp.ascontiguousarray(S, dtype=cp.float64)
+    tt_c = cp.ascontiguousarray(tau_top, dtype=cp.float64)
+    nb, nz, nx, ny = chi_c.shape
+    mus_a = np.asarray(mus, dtype=np.float64)
+    nmu = len(mus_a)
+    if nmu == 0:
+        return np.empty((0, nx, ny), dtype=np.float64)
+
+    zz = np.asarray(z, dtype=np.float64)
+    zc = zz - float(zz[0])
+    hz_d = cp.asarray(np.diff(zz), dtype=cp.float64)
+    gox = np.empty((nmu, nz), dtype=np.int32)
+    goy = np.empty((nmu, nz), dtype=np.int32)
+    gfx = np.empty((nmu, nz), dtype=np.float64)
+    gfy = np.empty((nmu, nz), dtype=np.float64)
+    cphi, sphi = math.cos(phi), math.sin(phi)
+    for mi, m in enumerate(mus_a):
+        mf = float(m)
+        tan_t = math.sqrt(max(1.0 - mf * mf, 0.0)) / mf
+        sx = zc * tan_t * cphi / dx
+        sy = zc * tan_t * sphi / dy
+        ox_f, oy_f = np.floor(sx), np.floor(sy)
+        gox[mi] = (ox_f.astype(np.int64) % nx).astype(np.int32)
+        goy[mi] = (oy_f.astype(np.int64) % ny).astype(np.int32)
+        gfx[mi] = sx - ox_f
+        gfy[mi] = sy - oy_f
+
+    I_mb = cp.empty((nmu, nb, nx, ny), dtype=cp.float64)
+    k = _module().get_function("rt_oblique_intensity")
+    i32 = np.int32
+    _launch(k, nmu * nb * nx * ny,
+            (chi_c, S_c, tt_c, cp.asarray(gox), cp.asarray(goy), cp.asarray(gfx), cp.asarray(gfy),
+             cp.asarray(mus_a, dtype=cp.float64), hz_d, I_mb,
+             i32(nmu), i32(nb), i32(nz), i32(nx), i32(ny)))
+    return cp.asnumpy(cp.sum(I_mb, axis=1))

@@ -43,8 +43,9 @@ def _atlas9_title(model: AtmosphereModel) -> str:
     unless [O/M] is shown; with the longest solar label (SOL=AGSS09) the card is then exactly 80 columns."""
     ab = model.abund
     title = f"TITLE SPHERA [M/H]={ab.m_h:+.2f} [A/M]={ab.alpha_m:+.2f} [C/M]={ab.c_m:+.2f}"
-    if abs(ab.o_m - ab.alpha_m) > 0.005:   # shown only when it does not follow [A/M] (it would print the same value)
-        title += f" [O/M]={ab.o_m:+.2f}"
+    o_txt = f"{ab.o_m:+.2f}"
+    if o_txt != f"{ab.alpha_m:+.2f}":   # shown only when it would print a value different from [A/M]
+        title += f" [O/M]={o_txt}"
     fields = [
         "CONV" if model.converged else "NOCONV",
         _solar_tag(ab),

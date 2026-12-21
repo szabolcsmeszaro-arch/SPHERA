@@ -35,7 +35,13 @@ SPHERA-3D supports two model geometries selected automatically by stellar extens
 
 SPHERA-3D uses the same Python environment as 1D SPHERA (see the root `README.md`):
 
-* **Required:** `numpy`, `scipy`, `matplotlib`, `imageio`, `imageio-ffmpeg`, `Pillow` (plus `h5py` for ExoMolOP `.h5` cross-section tables).
+* **Required:** `numpy`, `scipy`, `matplotlib`, `Pillow` (plus `h5py` for ExoMolOP `.h5` cross-section tables).
+* **Video creation (MP4 animations & live streaming):** requires `imageio` and `imageio-ffmpeg`:
+
+  ```bash
+  pip install imageio imageio-ffmpeg
+  ```
+
 * **GPU acceleration (recommended):** `cupy` (matching your CUDA toolkit; falls back cleanly to CPU if absent or `use_gpu=False`).
 * **CPU acceleration:** `numba` (multi-threaded compiled kernels for both hydrodynamics and radiative transfer; falls back to vectorized NumPy if absent or if `SPHERA3D_NUMBA=0`).
 
@@ -72,7 +78,7 @@ if __name__ == "__main__":
 
 ### Fresh Runs vs. Restarts
 
-* **Fresh run:** Starting a run with an existing `run_name` clears previous `png/frame_*.png`, `png_relax/relax*_*.png`, `png_extra/*.png`, `video_parts/*.part*.mp4*`, and `snapshots/snap_*.npz` in that run folder, and starts a fresh `run.log`.
+* **Fresh run:** Starting a run with an existing `run_name` clears previous `png/frame_*.png`, `png_relax1..3/relax*_*.png`, `png_tomography/tomo_*.png`, `png_cutaway3d/cube_*.png`, `png_hovmoller/hov_*.png`, `png_T_tau_phase/phase_*.png`, `video_parts/*.part*.mp4*`, and `snapshots/snap_*.npz` in that run folder, and starts a fresh `run.log`.
 * **Restart / continuation:** Pass a saved snapshot to `run_3d(cfg, restart_from=...)`:
 
 ```python
@@ -93,12 +99,16 @@ Every run writes into `<out_root>/<run_name>/` (default `sphera3d/runs/<run_name
 | `<run_name>.mp4` | Main H.264 animation (16:9 Observatory Dark theme) |
 | `png/frame_NNNNN.png` | Individual main-movie frames |
 | `<run_name>_relax1.mp4` … `_relax3.mp4` | Relaxation diagnostic movies (3 pages for box-in-a-star; 2 pages for star-in-a-box) |
-| `png_relax/relaxP_NNNNN.png` | Individual relaxation diagnostic pages |
+| `png_relaxP/relaxP_NNNNN.png` | Individual relaxation diagnostic pages (`png_relax1/`, `png_relax2/`, `png_relax3/`) |
 | `<run_name>_tomography.mp4` | Optical-depth tomography movie ($T$ & $v_z$ on 4 $\log_{10}\tau_\mathrm{Ross}$ planes for box; full-sphere Mollweide $T$ & $v_r$ maps for global) |
 | `<run_name>_cutaway3d.mp4` | 3D cutaway (box or spherical octant cutaway) + 3D $\tau_\mathrm{Ross} = 1$ optical-surface relief movie |
 | `<run_name>_hovmoller.mp4` | Time–height / time–radius (Hovmöller) wave, convective flux/luminosity, and radial-oscillation movie |
 | `<run_name>_T_tau_phase.mp4` | 2D $T$–$\log_{10}\tau_\mathrm{Ross}$ phase-space density movie with upflow/downflow (outflow/inflow) split |
-| `png_extra/{tomo,cube,hov,phase}_NNNNN.png` | Individual extra diagnostic movie frames |
+| `<run_name>_limb_darkening.mp4` | Oblique granulation views ($\mu = 1.0, 0.7, 0.4, 0.2$), center-to-limb darkening & contrast (box-in-a-star) |
+| `<run_name>_shocks_vorticity.mp4` | Mach number ($\mathrm{Ma}=1$ sonic contour), shock compression $-\nabla\cdot\mathbf{v}$, surface vorticity $\omega_z$, and $P_\mathrm{turb}/P_\mathrm{gas}$ (box-in-a-star) |
+| `<run_name>_power_spectrum.mp4` | Granulation & kinetic-energy power spectra ($k^{-5/3}$), scale-vs-depth spectrogram, filling factor & $v_z$ PDF (box-in-a-star) |
+| `<run_name>_radiative_engine.mp4` | Radiative cooling/heating $Q_\mathrm{rad}/\rho$, specific entropy plumes $s$, and electron-density ionization front $\log_{10} n_e$ (box-in-a-star) |
+| `png_<type>/*.png` | Per-type PNG directories (`png_tomography/`, `png_cutaway3d/`, `png_hovmoller/`, `png_T_tau_phase/`, `png_limb_darkening/`, `png_shocks_vorticity/`, `png_power_spectrum/`, `png_radiative_engine/`) |
 | `video_parts/*.partNNN.mp4` | Live fragmented MP4 streams written during the run and losslessly joined at the end |
 | `<run_name>_3d_average.mod` | Time- and space-averaged $\langle\mathrm{3D}\rangle$ model in MARCS format |
 | `<run_name>_3d_average.atm` | Time- and space-averaged $\langle\mathrm{3D}\rangle$ model in ATLAS9 format |
@@ -214,8 +224,8 @@ where $E = \rho(e + \tfrac{1}{2}|\mathbf{v}|^2)$.
 | `"weno5"` | 5th-order WENO-Z (exact non-uniform stretched-grid weights in $z$) | Low-Mach HLLC-LM | 3rd-order SSP-RK3 | Lower numerical diffusion; sharper granules & downflow lanes (box-in-a-star only) |
 
 * **Hydrostatic well-balancing:** In $z$, pressure is reconstructed as its deviation from discrete hydrostatic equilibrium, $P_{k+1} - P_k = -\tfrac{1}{2}(\rho_k g_k \Delta z_k + \rho_{k+1} g_{k+1} \Delta z_{k+1})$, paired with face-flux gravitational work. A hydrostatic atmosphere remains at rest to machine precision ($\sim 10^{-15}\,c_s$).
-* **Low-Mach HLLC-LM (`"weno5"`):** Uses the plain HLLC mass flux $S^*\rho^*_K$ (preserving pressure-velocity coupling that damps odd-even checkerboards at $u \to 0$) while scaling only the acoustic velocity-jump part of the star pressure toward the arithmetic mean:
-  $$p^*_\mathrm{LM} = \tfrac{1}{2}(p_L + p_R) + \phi\!\left(p^*_\mathrm{HLLC} - \tfrac{1}{2}(p_L + p_R)\right), \qquad \phi = \sin\!\left(\min\!\left(1,\,\frac{\mathrm{Ma}}{0.1}\right)\frac{\pi}{2}\right).$$
+* **Low-Mach HLLC-LM (`"weno5"`):** Uses the plain HLLC mass flux $S^*\rho^*_K$ (preserving pressure-velocity coupling that damps odd-even checkerboards at $u \to 0$) while scaling only the acoustic velocity-jump part of the star pressure, around the impedance-weighted mean $p_z = (z_L p_R + z_R p_L)/(z_L + z_R)$, $z_K = |\rho_K (S_K - u_K)|$:
+  $$p^*_\mathrm{LM} = p_z + \phi\left(p^*_\mathrm{HLLC} - p_z\right) = p_z + \phi\,\frac{z_L z_R (u_L - u_R)}{z_L + z_R}, \qquad \phi = \sin\!\left(\min\!\left(1,\,\frac{\mathrm{Ma}}{0.1}\right)\frac{\pi}{2}\right).$$
   This eliminates excessive low-Mach acoustic dissipation in deep subsonic convection while reverting smoothly to full HLLC for $\mathrm{Ma} \ge 0.1$ and shocks.
 * **Face positivity:** Reconstructed face densities and pressures are floored at `FACE_FLOOR = 0.1` times the cell value (with WENO5 falling back to first-order hydrostatic states if any face state is invalid).
 
@@ -329,7 +339,7 @@ A time series is considered **steady** when both (a) the difference between the 
 
 When enabled, `t_end` and `run_time_factor` are ignored: the run advances until **all** criteria reach `value / allowed <= 1` simultaneously (capped at `relax_max_time_factor = 10.0` $\times$ the automatic run length). The final relaxed window is then used for $T_\mathrm{eff}$, `summary.json`, 1D MARCS/ATLAS9 exports, and the 1D vs. $\langle\mathrm{3D}\rangle$ plot.
 
-### Relaxation Pages (`png_relax/`)
+### Relaxation Pages (`png_relax1/`, `png_relax2/`, `png_relax3/`)
 
 Drawn every `relax_frame_stride` frames (`0` disables) and assembled into `<run_name>_relax1..3.mp4`:
 * **Page 1:** Time series of $T_\mathrm{eff}$, $v_\mathrm{rms}$ / surface $v_{z,\mathrm{rms}}$, mean surface $v_z$ (radial mode), box mass drift over the window, cumulative turnovers $N(t)$, and turnover time $t_\mathrm{turn}$.
@@ -457,6 +467,7 @@ All parameters live on `sphera3d.RunConfig` (`sphera3d/config.py`). Defaults bel
 | `relax_entropy_tol`, `relax_vrms_tol` | `0.008`, `0.05` | Entropy (fraction of $s_\mathrm{deep}-s_\mathrm{min}$) & velocity tolerances |
 | `relax_pmode_tol`, `relax_mass_tol`, `relax_radius_tol` | `0.03`, `0.001`, `0.01` | Radial-mode, mass-drift, and global $R_*$ tolerances |
 | `relax_frame_stride`, `extra_movies_stride` | `1`, `1` | Draw relaxation pages / extra movies every $N$-th frame (`0` = off) |
+| `plots` | `None` (all) | Which plots to draw: a dict `{name: bool}` (names left out stay on) or a list of the names to draw. Names: `frames`, `relax1`, `relax2`, `relax3` (relaxation pages; box in a star: time series, flux/structure/entropy, criteria; star in a box: time series, criteria), `tomography`, `cutaway3d`, `hovmoller`, `T_tau_phase`, `structure_1d_vs_3d`. A plot that is off gets neither PNGs nor a video; the relaxation report, snapshots and 1D files are always made |
 | `frame_width`, `frame_height` | `1600`, `900` | Frame pixel dimensions (must be even for H.264) |
 | `video_fps`, `video_crf`, `video_streaming` | `12`, `20`, `True` | MP4 frame rate, H.264 quality CRF, and live streaming toggle |
 | `show_velocity_arrows` | `True` | Draw velocity quiver arrows on the temperature slice of `frame_*.png` (`False` = hide) |

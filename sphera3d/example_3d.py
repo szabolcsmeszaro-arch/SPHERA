@@ -95,7 +95,7 @@ def main() -> None:
     # log tau_Ross = -8 of the 1D model (continued above its top), so the 3D model covers log tau -6.9
     # (the run prints H_p and the resulting box; Arcturus: ~2600 Mm wide). Very extended stars (H_p not small
     # compared with the radius, e.g. logg < ~0.5) get a box limited to 0.5 R wide and 0.25 R deep, with a warning.
-    nx, ny, nz = 128, 128, 128        # Number of cells in x, y, z. nz > 64: the extra vertical cells first refine the
+    nx, ny, nz = 64, 64, 64        # Number of cells in x, y, z. nz > 64: the extra vertical cells first refine the
                                    # layers above the surface at the same surface cell (time step; ~1.5x cost at
                                    # nz 96: the Sun's cells at +5 H_p 0.52 -> 0.16 H_p, uniform 0.094 H_p at nz 128),
                                    # then the whole grid
@@ -165,7 +165,7 @@ def main() -> None:
     use_gpu = True                 # Set False for CPU-only mode (also falls back to the CPU if no CUDA GPU)
 
     # Relaxation (relax.py). Every run ends with a relaxation report (also in summary.json) and draws relaxation
-    # pages (png_relax/relax1..3_NNNNN.png, their videos <run_name>_relax1..3.mp4) with the frames.
+    # pages (png_relax1..3/relax1..3_NNNNN.png, their videos <run_name>_relax1..3.mp4) with the frames.
     # run_until_relaxed = True: run until all criteria are met over the last relax_window_turnovers convective
     # turnovers (box depth / v_z,rms), at most relax_max_time_factor x the automatic run length; t_end and
     # run_time_factor are then not used. More tolerances: relax_teff_error, relax_structure_tol, relax_entropy_tol,
@@ -180,16 +180,36 @@ def main() -> None:
     run_name = "Arcturus"            # Output folder name: <output_dir>/<run_name>/
 
     # PNG frames and video
-    n_frames = 600                 # Number of PNG frames (= video frames), evenly spaced in time from t = 0 to the
+    n_frames = 1200                 # Number of PNG frames (= video frames), evenly spaced in time from t = 0 to the
                                    # end of the run, both included (the video lasts n_frames / video_fps seconds)
-    frame_width = 1920             # Width of the PNG frames and of the video [px] (even number)
-    frame_height = 1080             # Height of the PNG frames and of the video [px] (even number)
+    frame_width = 2560             # Width of the PNG frames and of the video [px] (even number)
+    frame_height = 1440             # Height of the PNG frames and of the video [px] (even number)
     video_fps = 30                 # Video frames per second
     video_crf = 20                 # H.264 quality (CRF): 0 = lossless, 18 ~ visually lossless, 23 = default, 51 = worst
-    frame_workers = 2              # Background processes drawing the PNG frames (0 = draw in the main process)
+    frame_workers = 4              # Background processes drawing the PNG frames (0 = draw in the main process)
     video_streaming = True         # Encode the videos while the run goes on (growing parts in video_parts/, joined
                                    # at the end); False = encode them from the PNG frames at the end of the run
     show_velocity_arrows = False    # Draw velocity arrows on the temperature slice of frame_*.png (False = hide)
+    extra_movies_stride = 1        # Extra movies (tomography ... T_tau_phase below) with every n-th frame (0 = none)
+    # Which plots to draw (False = skip it and its video; the relaxation report, the snapshots and the 1D files are
+    # made in any case). The frame schedule (n_frames) and the strides above set when the drawn ones are drawn.
+    plots = {
+        "frames": True,              # png/frame_*.png + <run_name>.mp4: surface intensity, T slice, Teff history
+        "relax1": False,              # png_relax1/relax1_*.png + _relax1.mp4: relaxation page 1, time series
+        "relax2": False,              # png_relax2/relax2_*.png + _relax2.mp4: page 2, flux, structure, entropy (star in
+                                     # a box: the relaxation criteria)
+        "relax3": True,              # png_relax3/relax3_*.png + _relax3.mp4: page 3, the relaxation criteria (box in a
+                                     # star only)
+        "tomography": True,          # png_tomography/tomo_*.png + _tomography.mp4: T and v on surfaces of constant tau_Ross
+        "cutaway3d": True,           # png_cutaway3d/cube_*.png + _cutaway3d.mp4: 3D cutaway and tau_Ross = 1 relief
+        "hovmoller": True,           # png_hovmoller/hov_*.png + _hovmoller.mp4: time-height evolution of flux and velocity
+        "T_tau_phase": True,         # png_T_tau_phase/phase_*.png + _T_tau_phase.mp4: T - log tau_Ross phase density
+        "limb_darkening": True,      # png_limb_darkening/clv_*.png + _limb_darkening.mp4: oblique views & CLV (box only)
+        "shocks_vorticity": True,    # png_shocks_vorticity/shk_*.png + _shocks_vorticity.mp4: Mach, shocks, vorticity (box)
+        "power_spectrum": True,      # png_power_spectrum/pwr_*.png + _power_spectrum.mp4: granulation scales & spectra (box)
+        "radiative_engine": True,    # png_radiative_engine/rad_*.png + _radiative_engine.mp4: Q_rad, entropy & n_e (box)
+        "structure_1d_vs_3d": True,  # <run_name>_structure_1d_vs_3d.png (end of run): 1D model vs <3D> average
+    }
 
     cfg = RunConfig(
         teff=teff,
@@ -259,6 +279,8 @@ def main() -> None:
         frame_workers=frame_workers,
         video_streaming=video_streaming,
         show_velocity_arrows=show_velocity_arrows,
+        extra_movies_stride=extra_movies_stride,
+        plots=plots,
     )
 
     print(f"[SPHERA-3D] Running Teff={teff:.0f} K, logg={logg:+.2f}, [M/H]={m_h:+.2f} on {nx}x{ny}x{nz} cells ...")

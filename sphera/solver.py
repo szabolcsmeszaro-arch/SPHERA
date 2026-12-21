@@ -1398,10 +1398,18 @@ def solve_model_atmosphere(
                 # The next iteration is the first with strict HSE. Its residual must not be judged against this
                 # shortcut iteration (no step rejection / backtracking with the shortcut Jacobian), and it may only
                 # converge on its own Newton step (second convergence check), not on this iteration's step size.
+                # The layer damping starts afresh (no sign-flip test against the shortcut step), and the best-state
+                # ranking too, so the first strict iteration with a finite score replaces the shortcut best state
+                # (scores under the two HSE solutions are not comparable). The shortcut snapshot stays only as a
+                # fallback for a stage that ends with no finite strict iteration; it is then re-integrated strictly.
                 strict_switch = False
                 J_scaled_prev = None
                 prev_score = 1.0e30
                 last_undamped_dT = float("inf")
+                dT_prev_raw = None
+                best_score = 1.0e30
+                best_passed_tol = False
+                best_converged = False
 
         if not stage_converged:
             print(

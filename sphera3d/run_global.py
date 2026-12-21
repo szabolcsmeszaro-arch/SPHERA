@@ -30,7 +30,8 @@ from .initial_global import (build_global_profile, estimate_interior, mlt_envelo
 from .opacity_bins import build_binned_opacities
 from .rt_global import GlobalRT
 from .scaling import resolve_global, table_ranges
-from .viz import EXTRA_VIDEOS, FrameWriter, finish_video, input_summary, render_frame_global, video_streams
+from .viz import (EXTRA_VIDEOS, GLOBAL_EXTRA_KEYS, FrameWriter, extra_video_dirs, finish_video, input_summary,
+                  relax_video_dirs, render_frame_global, video_streams)
 
 SIGMA_SB = 5.670374419e-5
 L_SUN = 3.828e33
@@ -42,10 +43,16 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
                out: str, png_dir: str, snap_dir: str, restart_from: Optional[str], t_wall0: float,
                frame_index0: int, relax_dir: Optional[str] = None) -> dict:
     cfg, gi = resolve_global(cfg_user, ref)
-    relax_dir = relax_dir or os.path.join(out, "png_relax")
-    extra_dir = os.path.join(out, "png_extra")
-    os.makedirs(relax_dir, exist_ok=True)
-    os.makedirs(extra_dir, exist_ok=True)
+    relax_dirs = relax_video_dirs(out, n_pages=2)
+    extra_dirs = extra_video_dirs(out)
+    if cfg.relax_frame_stride > 0:
+        for p, rdir in relax_dirs.items():
+            if cfg.plot_on(f"relax{p}"):
+                os.makedirs(rdir, exist_ok=True)
+    if cfg.extra_movies_stride > 0:
+        for key in GLOBAL_EXTRA_KEYS:
+            if cfg.plot_on(key):
+                os.makedirs(extra_dirs[key], exist_ok=True)
     R1, GM, N, dx, half = gi["R1_cm"], gi["GM"], gi["N"], gi["dx_cm"], gi["half_cm"]
     t_dyn = gi["t_dyn_s"]
     r0 = float(cfg.core_radius) * R1
@@ -74,11 +81,13 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
     r_opa = table_ranges(cfg, np.concatenate([ref.T, T_i]), np.concatenate([ref.P_gas, P_i, [P_floor]]),
                          np.concatenate([ref.rho, rho_i, [rho_floor]]))
     lo, hi, st = r_opa["opacity_logT"]
-    # the Planck table reaches the central temperature + 0.35 dex: the EOS table built below gets +0.3 dex on the
-    # interior's hottest T (core fluctuations), and the Planck table, sized before that, ended below it (until
-    # 2026-12-21)
+    # the Planck table reaches the central temperature + 0.6 dex: the EOS table built below, whose top sets T_ceil,
+    # gets +0.3 dex on the MLT interior's hottest T plus table_ranges' +0.15 dex, and the MLT interior is not known
+    # yet (this estimate is adiabatic): 0.15 dex to spare for it. If it is still exceeded, the opacities are
+    # rebuilt below with a longer Planck table. (Before 2026-12-21 the Planck table ended below T_ceil, +0.35 dex,
+    # and the Planck functions of the hottest cells were constant.)
     pl_lo, pl_hi = r_opa["planck_logT"]
-    r_opa["planck_logT"] = (pl_lo, max(float(pl_hi), round(math.log10(float(np.max(T_i))) + 0.35, 3)))
+    r_opa["planck_logT"] = (pl_lo, max(float(pl_hi), round(math.log10(float(np.max(T_i))) + 0.6, 3)))
     opa_T_cap = max(float(cfg.opacity_logT[1]), 5.0)
     if hi > opa_T_cap + 1e-9:
         r_opa["opacity_logT"] = (lo, round(lo + math.floor((opa_T_cap - lo) / st + 1e-9) * st, 10), st)
@@ -104,6 +113,14 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
     # +0.3 dex on the central T (margin for the convective fluctuations of the core)
     ranges = table_ranges(cfg, np.concatenate([ref.T, T_i, [float(np.max(T_i)) * 10.0 ** 0.3]]),
                           np.concatenate([ref.P_gas, P_i, [P_floor]]), np.concatenate([ref.rho, rho_i, [rho_floor]]))
+    eos_hi = float(ranges["eos"]["logT_range"][1])
+    if eos_hi > float(r_opa["planck_logT"][1]) + 1e-9:          # the MLT interior is hotter than estimated
+        r_opa["planck_logT"] = (r_opa["planck_logT"][0], round(eos_hi + 0.05, 3))
+        print(f"[3D] The interior is hotter than the adiabatic estimate: the opacities are rebuilt with the Planck "
+              f"table to log T = {r_opa['planck_logT'][1]:.2f} (the top of the EOS table)")
+        opa, ref = build_binned_opacities(cfg, abund, eos_solver, xp, on_gpu, cfg.cache_dir, ref=ref, spec=spec,
+                                          states=ref_states, opacity_logT=r_opa["opacity_logT"],
+                                          opacity_logP=r_opa["opacity_logP"], planck_logT=r_opa["planck_logT"])
     for k in ("opacity_logT", "opacity_logP", "planck_logT"):
         ranges[k] = r_opa[k]
     eos_tab = build_eos_table(abund, cache_dir=cfg.cache_dir, **ranges["eos"])
@@ -244,7 +261,8 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
     frame = frame_index0
     t_print = time.time()
     writer = FrameWriter(cfg.frame_workers, render=render_frame_global,
-                         videos=video_streams(cfg, out, relax_pages=2, extra=cfg.extra_movies_stride > 0))
+                         videos=video_streams(cfg, out, relax_pages=2, extra=cfg.extra_movies_stride > 0,
+                                              extra_keys=GLOBAL_EXTRA_KEYS))
     if writer.background:
         print(f"[3D] Drawing PNG frames in {writer.workers} background process(es)")
     title = f"SPHERA-3D star-in-a-box {cfg.run_name}"
@@ -258,7 +276,7 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
         render_tomography_global_frame,
     )
     extra_ext = (GlobalExtraExtractor(xp, opa, ref, N, dx, R1, GM, r0)
-                 if cfg.extra_movies_stride > 0 else None)
+                 if cfg.extra_movies_stride > 0 and any(cfg.plot_on(key) for key in GLOBAL_EXTRA_KEYS) else None)
     # relaxation diagnostics (relax.py): samples of the history, criteria, pages, report; run_until_relaxed stops
     from .relax import RelaxTracker, global_sample, render_relax_page
     relax_mode = bool(cfg.run_until_relaxed)
@@ -275,6 +293,15 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
           f"{cfg.relax_skip_turnovers:g}" + ("; the run stops when all criteria are met" if relax_mode else
                                              "; report at the end"))
 
+    def heat_capacity(rho, e, T):
+        """c_v = 1 / (dT/de) of the EOS table's interpolant (analytic slope, as run.py), at most 1e3 (e + e_off) / T
+        (the bound of the former forward difference, for flat stretches of the table). Until 2026-12-21 a forward
+        difference over 1e-3 (e + e_off), which was 0 at the hot end of the table (c_v far too large, the radiative
+        relaxation off for the overheated cells) and, in radiation(), had no guard for e + e_off <= 0 (c_v <= 0,
+        an inverted Newton bracket)."""
+        eo = xp.maximum(e + eos_dev.e_off, 1.0)
+        return 1.0 / xp.maximum(eos_dev.dTde(xp, rho, e), 1.0e-3 * T / eo)
+
     def implicit_radiation(prims, Q0, coup, rcT, e_min, dt):
         """Radiative energy change over dt, implicit in each cell's own temperature with the full (non-linear)
         Planck functions: solve rho (e - e0) / dt = Q0 - sum_b k_b (B_b(T(e)) - B_b(T0)) (safeguarded Newton)
@@ -287,8 +314,8 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
         rho, e0 = prims[0], prims[4]
         e_lo = e0 - 0.9 * xp.maximum(e0 - e_min, 0.0)
         e_hi = e0 + 0.3 * rcT / rho
-        e = xp.clip(e0 + dt * Q0 / rho / (1.0 + dt * xp.sum(k_b * (opa_dev.planck(xp, prims[6] * 1.001) - S0), axis=0)
-                                            / (0.001 * prims[6] * rho * cv)), e_lo, e_hi)
+        e = xp.clip(e0 + dt * Q0 / rho / (1.0 + dt * xp.sum(k_b * opa_dev.dBdT(xp, prims[6], S0), axis=0)
+                                            / (rho * cv)), e_lo, e_hi)
         # f(e) = e - e0 - dt (Q0 - sum_b k_b (B_b(T(e)) - S0_b)) / rho increases monotonically with e: safeguarded
         # Newton on the bracket [e_lo, e_hi] (bisection whenever a step leaves the bracket), with the heat capacity
         # at the current temperature - a frozen c_v overshoots across the hydrogen ionisation (tenuous gas heated from
@@ -297,16 +324,11 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
         for _ in range(10):
             T, _, _ = eos_dev.lookup(xp, rho, e)
             B = opa_dev.planck(xp, T)
-            dBdT = (opa_dev.planck(xp, T * 1.001) - B) / (0.001 * T)
+            dBdT = opa_dev.dBdT(xp, T, B)        # slope of the table's interpolant (as run.py)
             f = e - e0 - dt * (Q0 - xp.sum(k_b * (B - S0), axis=0)) / rho
             lo = xp.where(f < 0.0, e, lo)
             hi = xp.where(f > 0.0, e, hi)
-            # step of the numerical c_v: 1e-3 of e + e_off (> 0: the table's offset energy scale); it was
-            # 1e-3 (|e| + e_off), larger than e + e_off itself where e ~ -e_off (cool molecular gas), which jumped
-            # across the H2 dissociation zone and corrupted c_v and the Newton step (until 2026-12-21)
-            de = 1.0e-3 * xp.maximum(e + eos_dev.e_off, 1.0)
-            T2, _, _ = eos_dev.lookup(xp, rho, e + de)
-            cv_l = de / xp.maximum(T2 - T, 1e-6 * T)
+            cv_l = heat_capacity(rho, e, T)
             dfde = 1.0 + dt * xp.sum(k_b * dBdT, axis=0) / (rho * cv_l)
             en = e - f / dfde
             e = xp.where((en >= lo) & (en <= hi), en, 0.5 * (lo + hi))   # inclusive: a converged step stays
@@ -320,9 +342,7 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
         Q, L_out, _, tmin = rt.solve(chi, S)
         dtau_c = chi * dx
         esc = xp.where(dtau_c > 1e-6, -xp.expm1(-dtau_c) / xp.maximum(dtau_c, 1e-300), 1.0)
-        de = 1.0e-3 * (prims[4] + eos_dev.e_off)
-        T2, _, _ = eos_dev.lookup(xp, rho, prims[4] + de)
-        cv = de / xp.maximum(T2 - T, 1e-6)
+        cv = heat_capacity(rho, prims[4], T)
         # coupling coefficients k_b of the implicit radiative update, Q_b(T) ~ Q_b - k_b (B_b(T) - B_b(T0)): the part
         # of a cell's own emission that leaves the cell, 4 pi chi esc (escape probability of the cell); for cells deep
         # inside opaque gas (optical depth to the box boundary tau_min >~ 0.3) instead the diffusion to the 6
@@ -386,38 +406,48 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
     def submit_frame(prims, chi, S, t_now):
         nonlocal frame
         rho, vx, vy, vz, T = prims[0], prims[1], prims[2], prims[3], prims[6]
-        cc = smp["centres"][NGG:NGG + N]
-        X, Z = cc[:, None], cc[None, :]
-        rr = xp.maximum(xp.sqrt(X * X + cc[jmid] ** 2 + Z * Z), 1e-30)
-        vr = (vx[:, jmid, :] * X + vy[:, jmid, :] * cc[jmid] + vz[:, jmid, :] * Z) / rr
         hist_now = {k: np.array(v, dtype=np.float64) for k, v in hist.items()}
-        writer.submit(os.path.join(png_dir, f"frame_{frame:05d}.png"), t_now, c_r1, to_numpy(rt.image_z()),
-                      to_numpy(T[:, jmid, :]), to_numpy(vx[:, jmid, :]), to_numpy(vz[:, jmid, :]), to_numpy(vr),
-                      hist_now, cfg.teff, title, cfg.frame_width, cfg.frame_height, t_unit_s, t_unit,
-                      subtitle=frame_subtitle, show_arrows=cfg.show_velocity_arrows)
-        if cfg.relax_frame_stride > 0 and frame % cfg.relax_frame_stride == 0 and tracker.t:
+        if cfg.plot_on("frames"):                                     # cfg.plots: which plots are drawn
+            cc = smp["centres"][NGG:NGG + N]
+            X, Z = cc[:, None], cc[None, :]
+            rr = xp.maximum(xp.sqrt(X * X + cc[jmid] ** 2 + Z * Z), 1e-30)
+            vr = (vx[:, jmid, :] * X + vy[:, jmid, :] * cc[jmid] + vz[:, jmid, :] * Z) / rr
+            writer.submit(os.path.join(png_dir, f"frame_{frame:05d}.png"), t_now, c_r1, to_numpy(rt.image_z()),
+                          to_numpy(T[:, jmid, :]), to_numpy(vx[:, jmid, :]), to_numpy(vz[:, jmid, :]), to_numpy(vr),
+                          hist_now, cfg.teff, title, cfg.frame_width, cfg.frame_height, t_unit_s, t_unit,
+                          subtitle=frame_subtitle, show_arrows=cfg.show_velocity_arrows)
+        relax_pages = [p for p in range(1, tracker.n_pages + 1) if cfg.plot_on(f"relax{p}")]
+        if relax_pages and cfg.relax_frame_stride > 0 and frame % cfg.relax_frame_stride == 0 and tracker.t:
             d = tracker.page_data()
-            for p in range(1, tracker.n_pages + 1):
-                writer.submit_with(render_relax_page, os.path.join(relax_dir, f"relax{p}_{frame:05d}.png"), p, d, t_now,
-                                   title, cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, subtitle=frame_subtitle)
+            for p in relax_pages:
+                writer.submit_with(render_relax_page, os.path.join(relax_dirs[p], f"relax{p}_{frame:05d}.png"),
+                                   p, d, t_now, title, cfg.frame_width, cfg.frame_height, t_unit_s, t_unit,
+                                   subtitle=frame_subtitle)
         if extra_ext is not None and frame % cfg.extra_movies_stride == 0:
             extra = extra_ext.extract(prims, chi, S)
             teff_now = (float(hist_now["teff"][-1]) if (len(hist_now["teff"]) and math.isfinite(hist_now["teff"][-1]))
                         else (float(hist_now["teff_c"][-1]) if len(hist_now["teff_c"]) else float("nan")))
-            writer.submit_with(render_tomography_global_frame, os.path.join(extra_dir, f"tomo_{frame:05d}.png"),
-                               t_now, extra["tomo"], extra_ext.lat, extra_ext.lon, teff_now, cfg.teff, title,
-                               cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle)
-            writer.submit_with(render_cutaway_global_frame, os.path.join(extra_dir, f"cube_{frame:05d}.png"),
-                               t_now, extra["cube"], teff_now, cfg.teff, title,
-                               cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle)
-            hov = tracker.hovmoller_data()
+            if cfg.plot_on("tomography"):
+                writer.submit_with(render_tomography_global_frame,
+                                   os.path.join(extra_dirs["tomography"], f"tomo_{frame:05d}.png"),
+                                   t_now, extra["tomo"], extra_ext.lat, extra_ext.lon, teff_now, cfg.teff, title,
+                                   cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle)
+            if cfg.plot_on("cutaway3d"):
+                writer.submit_with(render_cutaway_global_frame,
+                                   os.path.join(extra_dirs["cutaway3d"], f"cube_{frame:05d}.png"),
+                                   t_now, extra["cube"], teff_now, cfg.teff, title,
+                                   cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle)
+            hov = tracker.hovmoller_data() if cfg.plot_on("hovmoller") else None
             if hov is not None:
-                writer.submit_with(render_hovmoller_global_frame, os.path.join(extra_dir, f"hov_{frame:05d}.png"),
+                writer.submit_with(render_hovmoller_global_frame,
+                                   os.path.join(extra_dirs["hovmoller"], f"hov_{frame:05d}.png"),
                                    t_now, r_sh_R1, hov, L_in, r0 / R1, teff_now, cfg.teff, title,
                                    cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle)
-            writer.submit_with(render_phase_frame, os.path.join(extra_dir, f"phase_{frame:05d}.png"),
-                               t_now, extra["phase"], teff_now, cfg.teff, title,
-                               cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle, True)
+            if cfg.plot_on("T_tau_phase"):
+                writer.submit_with(render_phase_frame,
+                                   os.path.join(extra_dirs["T_tau_phase"], f"phase_{frame:05d}.png"),
+                                   t_now, extra["phase"], teff_now, cfg.teff, title,
+                                   cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle, True)
         frame += 1
 
     def record(prims, L_out_v, tau_c, extra_scalars):
@@ -602,17 +632,23 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
         if time.time() - t_wait > 1.0:
             print(f"[3D] Waited {time.time() - t_wait:.1f} s for the last frames to be drawn")
         streamed = writer.videos.close() if writer.videos is not None else {}   # join the streamed parts
-        mp4 = finish_video(streamed, "frame", png_dir, os.path.join(out, f"{cfg.run_name}.mp4"), cfg.video_fps,
-                           cfg.video_crf, "frame_*.png")
+        mp4 = (finish_video(streamed, "frame", png_dir, os.path.join(out, f"{cfg.run_name}.mp4"), cfg.video_fps,
+                            cfg.video_crf, "frame_*.png") if cfg.plot_on("frames") else "")
         relax_mp4 = []                               # one video per relaxation page
-        for pg in range(1, tracker.n_pages + 1):
-            v = finish_video(streamed, f"relax{pg}", relax_dir, os.path.join(out, f"{cfg.run_name}_relax{pg}.mp4"),
+        relax_used_dirs = []
+        for pg in range(1, tracker.n_pages + 1 if cfg.relax_frame_stride > 0 else 1):
+            if not cfg.plot_on(f"relax{pg}"):
+                continue
+            v = finish_video(streamed, f"relax{pg}", relax_dirs[pg], os.path.join(out, f"{cfg.run_name}_relax{pg}.mp4"),
                              cfg.video_fps, cfg.video_crf, f"relax{pg}_*.png")
             if v:
                 relax_mp4.append(v)
+                relax_used_dirs.append(relax_dirs[pg])
         extra_mp4 = {}                               # additional time-evolving 3D diagnostic videos (viz_extra.py)
         for key, stem, pre in EXTRA_VIDEOS:
-            v = finish_video(streamed, pre, extra_dir, os.path.join(out, f"{cfg.run_name}_{stem}.mp4"),
+            if key not in GLOBAL_EXTRA_KEYS or not (cfg.plot_on(key) and extra_ext is not None):
+                continue
+            v = finish_video(streamed, pre, extra_dirs[key], os.path.join(out, f"{cfg.run_name}_{stem}.mp4"),
                              cfg.video_fps, cfg.video_crf, f"{pre}_*.png")
             if v:
                 extra_mp4[key] = v
@@ -623,8 +659,10 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
         except Exception as exc:                     # never lose a finished run over the 1D files
             avg1d = {"error": f"{type(exc).__name__}: {exc}"}
         from .compare1d import structure_plot        # page 1 of the 1D PDF with the shell average drawn over it
-        struct_png = structure_plot(out, cfg, ref, avg1d, eos_solver, teff_mean, teff_std, "star-in-box",
-                                    frame_subtitle)
+        struct_png = (structure_plot(out, cfg, ref, avg1d, eos_solver, teff_mean, teff_std, "star-in-box",
+                                     frame_subtitle) if cfg.plot_on("structure_1d_vs_3d") else "")
+        if isinstance(avg1d, dict):
+            avg1d.pop("_avg", None)                  # the averaged profiles (arrays) are for the plot only
         summary = {
             "run_name": cfg.run_name,
             "model_type": "star-in-box",
@@ -676,11 +714,14 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
               f"{summary['energy_radiated_over_supplied_by_core']:.4f}; mass in "
               f"the box {100 * summary['mass_in_box_change_fraction']:+.3f}% (density floor added "
               f"{100 * mass_floor / mass0:.2g}%)")
-        print(f"[3D] Video: {mp4}\n[3D] Frames: {png_dir}\n[3D] Summary: {os.path.join(out, 'summary.json')}")
+        if mp4 or cfg.plot_on("frames"):
+            print(f"[3D] Video: {mp4}\n[3D] Frames: {png_dir}")
+        print(f"[3D] Summary: {os.path.join(out, 'summary.json')}")
         if relax_mp4:
-            print(f"[3D] Relaxation pages: {relax_dir}\n[3D] Relaxation videos: " + ", ".join(relax_mp4))
+            print(f"[3D] Relaxation pages: {', '.join(relax_used_dirs)}\n[3D] Relaxation videos: " + ", ".join(relax_mp4))
         if extra_mp4:
-            print(f"[3D] Extra diagnostic frames: {extra_dir}\n[3D] Extra videos: " + ", ".join(extra_mp4.values()))
+            used_dirs = ", ".join(extra_dirs[k] for k in extra_mp4)
+            print(f"[3D] Extra diagnostic frames: {used_dirs}\n[3D] Extra videos: " + ", ".join(extra_mp4.values()))
         from .run import _print_1d_files
         _print_1d_files(avg1d)
         if struct_png:

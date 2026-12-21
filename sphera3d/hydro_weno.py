@@ -13,7 +13,8 @@ numerics differ:
 * Riemann solver: low-Mach HLLC. Between the outer waves (S_L < 0 < S_R) the flux is the HLLC star flux of the
   side the contact moves away from, F = S* U*_K + p*_LM D* (K = L for S* >= 0, else R; D* = (0, 1, 0, 0, S*) in
   the face frame), so the mass flux S* rho*_K is plain HLLC; only the star pressure in the momentum and energy
-  fluxes is brought towards the mean, p*_LM = (p_L + p_R)/2 + phi (p*_HLLC - (p_L + p_R)/2), with
+  fluxes is brought towards the impedance-weighted mean p_z = (z_L p_R + z_R p_L) / (z_L + z_R) (z_K =
+  |rho_K (S_K - u_K)|), p*_LM = p_z + phi (p*_HLLC - p_z) (until 2026-12-21 the arithmetic mean (p_L + p_R)/2), with
   phi = sin(min(1, Ma / 0.1) pi / 2), Ma = max(|u_L| / c_L, |u_R| / c_R): the velocity-jump term rho c (u_L - u_R)
   of p*, the excess acoustic dissipation of HLLC at low Mach number, shrinks with phi, while the pressure
   dissipation of the mass flux (~ (p_L - p_R) / 2c, the pressure-velocity coupling that damps odd-even
@@ -135,8 +136,8 @@ def hllc_lm(xp, rL, uL, aL, bL, pL, EL, cL, rR, uR, aR, bR, pR, ER, cR):
     SR = xp.maximum(uL + cL, uR + cR)
     dL = rL * (SL - uL)
     dR = rR * (SR - uR)
-    den = dL - dR
-    Ss = (pR - pL + uL * dL - uR * dR) / xp.where(xp.abs(den) > 1e-300, den, 1e-300)
+    den = xp.where(xp.abs(dL - dR) > 1e-300, dL - dR, 1e-300)
+    Ss = (pR - pL + uL * dL - uR * dR) / den
     FL = (rL * uL, rL * uL * uL + pL, rL * uL * aL, rL * uL * bL, (EL + pL) * uL)
     FR = (rR * uR, rR * uR * uR + pR, rR * uR * aR, rR * uR * bR, (ER + pR) * uR)
     sub = (SL < 0.0) & (SR > 0.0)
@@ -148,7 +149,10 @@ def hllc_lm(xp, rL, uL, aL, bL, pL, EL, cL, rR, uR, aR, bR, pR, ER, cR):
     g = xp.where(sub, SK - Ss, 1.0)
     f = dK / g                                           # rho*_K
     ps = 0.5 * (pL + pR + dL * (Ss - uL) + dR * (Ss - uR))   # HLLC star pressure (= p*_L = p*_R)
-    pa = 0.5 * (pL + pR)
+    # p* = (z_L p_R + z_R p_L) / (z_L + z_R) + z_L z_R (u_L - u_R) / (z_L + z_R), z_K = |rho_K (S_K - u_K)|: only the
+    # velocity-jump term is scaled with phi (until 2026-12-21 the arithmetic mean (p_L + p_R) / 2, which also mixed
+    # (1 - phi) of its difference to the impedance-weighted mean into p* where the two sides' impedances differ)
+    pa = (dL * pR - dR * pL) / den
     Ma = xp.maximum(xp.abs(uL) / cL, xp.abs(uR) / cR)
     phi = xp.sin(xp.minimum(1.0, Ma / MA_LIMIT) * (0.5 * math.pi))
     plm = pa + phi * (ps - pa)

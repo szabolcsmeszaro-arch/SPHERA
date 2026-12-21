@@ -99,7 +99,7 @@ __device__ __forceinline__ void taus(double c0, double c1, double ds, double* dt
 {
     double lr = log(c1 / c0);
     if (fabs(lr) < 1.0e-4) {
-        *dt = 0.5 * (c0 + c1) * ds * (1.0 - lr * lr / 24.0);
+        *dt = 0.5 * (c0 + c1) * ds * (1.0 - lr * lr / 12.0);
         double cm = sqrt(c0 * c1);
         *th = 0.25 * (c0 + cm) * ds;
     } else {
@@ -280,7 +280,7 @@ class GlobalRT:
         cm[:, 1:] = np.sqrt(c[:, 1:] * c[:, :-1])
         lr_s = np.where(small, 1.0, lr)
         dt = np.zeros_like(c)
-        dt[:, 1:] = np.where(small[:, 1:], 0.5 * (c[:, 1:] + c[:, :-1]) * ds * (1.0 - lr[:, 1:] ** 2 / 24.0),
+        dt[:, 1:] = np.where(small[:, 1:], 0.5 * (c[:, 1:] + c[:, :-1]) * ds * (1.0 - lr[:, 1:] ** 2 / 12.0),
                              (c[:, 1:] - c[:, :-1]) * ds / lr_s[:, 1:])
         thf = np.zeros_like(c)          # from centre k-1 to the face (forward)
         thb = np.zeros_like(c)          # from centre k to the face (backward)

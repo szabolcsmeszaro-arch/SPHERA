@@ -376,16 +376,22 @@ def build_binned_opacities(cfg, abund, eos, xp, on_gpu: bool, cache_dir: str, re
     # dip where radiation pressure takes over - before 2026-12-21 that broke the P -> tau_b mapping)
     lPref = np.maximum.accumulate(np.log10(ref.P_gas)) + 1e-12 * np.arange(len(ref.P_gas))
 
+    # end slopes of the extrapolation over the first / last 1e-3 dex of the envelope: where an inversion reaches an
+    # end, its last two values differ by only the 1e-12 tie-breaker, and their slope (~1e11) sent tau_b to 0 or
+    # overflowed 10^log tau_b (until 2026-12-21)
+    j_lo = int(np.argmax(lPref - lPref[0] >= 1e-3)) if lPref[-1] - lPref[0] >= 1e-3 else len(lPref) - 1
+    j_hi = (int(np.nonzero(lPref[-1] - lPref >= 1e-3)[0][-1]) if lPref[-1] - lPref[0] >= 1e-3 else 0)
+
     def log_tau_b_at(lP_q, b):
         lt = np.log10(np.maximum(tau_b[:, b], 1e-300))
         out = np.interp(lP_q, lPref, lt)
         lo = lP_q < lPref[0]
         hi = lP_q > lPref[-1]
-        s_lo = (lt[1] - lt[0]) / (lPref[1] - lPref[0])
-        s_hi = (lt[-1] - lt[-2]) / (lPref[-1] - lPref[-2])
+        s_lo = (lt[j_lo] - lt[0]) / max(lPref[j_lo] - lPref[0], 1e-3)
+        s_hi = (lt[-1] - lt[j_hi]) / max(lPref[-1] - lPref[j_hi], 1e-3)
         out[lo] = lt[0] + s_lo * (lP_q[lo] - lPref[0])
         out[hi] = lt[-1] + s_hi * (lP_q[hi] - lPref[-1])
-        return out
+        return np.clip(out, -99.0, 99.0)
 
     # ---- 3) binned opacity table on (log T, log P)
     lT = np.arange(lT_rng[0], lT_rng[1] + 1e-9, lT_rng[2])

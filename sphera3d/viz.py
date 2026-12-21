@@ -706,26 +706,54 @@ class VideoStreams:
         return final
 
 
-# extra diagnostic movies (viz_extra.py): (summary key, video name, frame-name prefix in png_extra/)
-EXTRA_VIDEOS = (("tomography", "tomography", "tomo"), ("cutaway3d", "cutaway3d", "cube"),
-                ("hovmoller", "hovmoller", "hov"), ("T_tau_phase", "T_tau_phase", "phase"))
+# extra diagnostic movies (viz_extra.py): (summary key, video/dir stem -> png_<stem>/, frame-name prefix)
+EXTRA_VIDEOS = (
+    ("tomography", "tomography", "tomo"),
+    ("cutaway3d", "cutaway3d", "cube"),
+    ("hovmoller", "hovmoller", "hov"),
+    ("T_tau_phase", "T_tau_phase", "phase"),
+    ("limb_darkening", "limb_darkening", "clv"),
+    ("shocks_vorticity", "shocks_vorticity", "shk"),
+    ("power_spectrum", "power_spectrum", "pwr"),
+    ("radiative_engine", "radiative_engine", "rad"),
+)
+GLOBAL_EXTRA_KEYS = ("tomography", "cutaway3d", "hovmoller", "T_tau_phase")
 
 
-def video_streams(cfg, out: str, relax_pages: int, extra: bool = True):
-    """Streaming video encoders (cfg.video_streaming) for the frames, the relaxation pages and the extra movies, or
-    None (off, or ffmpeg not available: the videos are then encoded from the PNG frames at the end)."""
+def extra_video_dirs(out: str) -> Dict[str, str]:
+    """Per-visualization PNG directory for each extra diagnostic movie: {key: <out>/png_<stem>}."""
+    return {key: os.path.join(out, f"png_{stem}") for key, stem, _ in EXTRA_VIDEOS}
+
+
+def relax_video_dirs(out: str, n_pages: int = 3) -> Dict[int, str]:
+    """Per-page PNG directory for each relaxation diagnostic page: {p: <out>/png_relax<p>}."""
+    return {p: os.path.join(out, f"png_relax{p}") for p in range(1, n_pages + 1)}
+
+
+def video_streams(cfg, out: str, relax_pages: int, extra: bool = True,
+                  extra_keys: Optional[Sequence[str]] = None):
+    """Streaming video encoders (cfg.video_streaming) for the frames, the relaxation pages and the extra movies that
+    are drawn (cfg.plots, the strides), or None (off, nothing to encode, or ffmpeg not available: the videos are then
+    encoded from the PNG frames at the end)."""
     if not getattr(cfg, "video_streaming", True):
         return None
-    names = {"frame": os.path.join(out, f"{cfg.run_name}.mp4")}
-    names.update({f"relax{p}": os.path.join(out, f"{cfg.run_name}_relax{p}.mp4") for p in range(1, relax_pages + 1)})
+    on = getattr(cfg, "plot_on", lambda name: True)
+    names = {"frame": os.path.join(out, f"{cfg.run_name}.mp4")} if on("frames") else {}
+    if int(getattr(cfg, "relax_frame_stride", 1)) > 0:
+        names.update({f"relax{p}": os.path.join(out, f"{cfg.run_name}_relax{p}.mp4")
+                      for p in range(1, relax_pages + 1) if on(f"relax{p}")})
     if extra:
-        names.update({pre: os.path.join(out, f"{cfg.run_name}_{stem}.mp4") for _, stem, pre in EXTRA_VIDEOS})
+        allowed = None if extra_keys is None else set(extra_keys)
+        names.update({pre: os.path.join(out, f"{cfg.run_name}_{stem}.mp4") for key, stem, pre in EXTRA_VIDEOS
+                      if on(key) and (allowed is None or key in allowed)})
+    if not names:
+        return None
     try:
         vs = VideoStreams(out, names, cfg.video_fps, cfg.video_crf)
     except Exception as exc:
         print(f"[3D] Streaming video encoding unavailable ({exc!r}); the videos are made at the end of the run")
         return None
-    print(f"[3D] Videos encoded during the run ({len(names)} streams; growing parts in "
+    print(f"[3D] Videos encoded during the run ({len(names)} stream{'' if len(names) == 1 else 's'}; growing parts in "
           f"{os.path.join(out, VIDEO_PART_DIR)}, joined into the final MP4s at the end)")
     return vs
 

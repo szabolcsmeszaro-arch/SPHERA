@@ -43,7 +43,9 @@ def rosseland_bins(opa, T, P):
     T = np.asarray(T, dtype=np.float64)
     P = np.asarray(P, dtype=np.float64)
     k = opa.kappa(np, T, P)
-    dB = opa.planck(np, T * 1.001) - opa.planck(np, T)
+    # weights dB_b/dT of the table's interpolant (at and beyond its ends the end interval's slope); a forward
+    # difference B(1.001 T) - B(T) was 0 above the Planck table, which gave a zero opacity (until 2026-12-21)
+    dB = opa.dBdT(np, T, opa.planck(np, T))
     return np.sum(dB, axis=0) / np.maximum(np.sum(dB / np.maximum(k, 1e-300), axis=0), 1e-300)
 
 
@@ -264,6 +266,24 @@ def _join(lt_out, lt3, q3, lt_ref, q_ref, log=True):
     return fi(a)
 
 
+def column_mass(tau, P_hold, g_r, kap) -> np.ndarray:
+    """Column mass RHOX [g/cm^2] above every level (tau increasing inwards) from hydrostatic equilibrium,
+    dRHOX = dP_hold / g(r), with RHOX = P_hold / g at the first level (the gas above it in hydrostatic equilibrium at
+    constant g). P_hold: the pressure that holds the gas up (P_gas + P_turb, plus P_rad - PRADK where radiation
+    pressure is included); g_r: the local gravity. Where P_hold does not increase inwards (an averaged structure need
+    not be exactly hydrostatic, e.g. a drop of P_turb), the step is int dtau / kappa (kappa: Rosseland opacity per
+    gram) instead, so RHOX is strictly increasing."""
+    tau, P_hold, g_r, kap = (np.asarray(a, dtype=np.float64) for a in (tau, P_hold, g_r, kap))
+    inv_k = 1.0 / np.maximum(kap, 1.0e-300)
+    m0 = P_hold[0] / g_r[0]
+    if not (np.isfinite(m0) and m0 > 0.0):
+        m0 = tau[0] * inv_k[0]
+    dm = np.diff(P_hold) * 2.0 / (g_r[1:] + g_r[:-1])
+    dm_tau = 0.5 * (inv_k[1:] + inv_k[:-1]) * np.diff(tau)
+    dm = np.where(np.isfinite(dm) & (dm > 0.0), dm, dm_tau)
+    return m0 + np.concatenate([[0.0], np.cumsum(dm)])
+
+
 def build_model(avg, ref, refp, cfg, abund, eos_solver, teff: float, logg: float, R1: float, mass_msun: float,
                 r_of_lt, alpha_mlt: Optional[float] = None, fconv_cartesian: bool = False,
                 plane_parallel: bool = False):
@@ -293,29 +313,38 @@ def build_model(avg, ref, refp, cfg, abund, eos_solver, teff: float, logg: float
     rho = np.array([s.rho for s in states])
     g = 10.0 ** logg
     F = SIGMA_SB * teff ** 4
-    P_rad = F / C_LIGHT * (tau + 2.0 / 3.0)                      # grey Eddington
     area = (R1 / r) ** 2
+    # flux dilution: F (R1 / r)^2 in spherical geometry; none with plane-parallel radiative transfer, whose flux is
+    # constant with height (run.py takes the Teff from the top flux undiluted there; until 2026-12-21 the export
+    # diluted F, F_conv and g_rad also for plane-parallel boxes, by up to (R1 / r_top)^2 in extended giants).
+    # Gravity g(r) = g (R1 / r)^2 in either case (the box's own gravity).
+    f_area = np.ones_like(area) if plane_parallel else area
+    # grey Eddington radiation pressure with the flux at r: P_rad = PRADK + int F(r) / c dtau, PRADK =
+    # (2/3) F(r_top) / c (until 2026-12-21 F / c (tau + 2/3) with the flux at R1 everywhere, too large in the
+    # outer layers of extended stars, where g_rad and g(r) already used the diluted flux and gravity)
+    F_r = F * f_area
+    pradk = 2.0 / 3.0 * F_r[0] / C_LIGHT
+    P_rad = pradk + F_r[0] * tau[0] / C_LIGHT + np.concatenate(
+        [[0.0], np.cumsum(0.5 * (F_r[1:] + F_r[:-1]) * np.diff(tau))]) / C_LIGHT
     F_conv = np.clip(np.interp(lt_out, avg["lt"], avg["F_conv"], left=0.0), 0.0, None)
     if fconv_cartesian:          # box in a star: the Cartesian box's F_conv is per unit area at R1 (it does not
-        F_conv = F_conv * area   # dilute with r): the flux at r is F_conv (R1 / r)^2, as F (R1 / r)^2
-    F_conv = np.minimum(F_conv, F * area)
-    g_rad = kap * (F * area - F_conv) / C_LIGHT                 # radiative flux only (was the total F)
-    # column mass from hydrostatic equilibrium with the local gravity g(r) = g (R1 / r)^2: RHOX = P_tot(top) / g(top)
-    # + int dP_tot / g(r), P_tot = P_gas + P_rad + P_turb (both files; before 2026-12-21 (P + P_turb) / g with the
-    # surface g, which underestimates the column mass where g falls outwards (extended giants), and without P_rad
-    # in the ATLAS9 file while the MARCS writer included it)
+        F_conv = F_conv * f_area  # dilute with r): the flux at r is F_conv (R1 / r)^2, as F (R1 / r)^2
+    F_conv = np.minimum(F_conv, F_r)
+    g_rad = kap * (F_r - F_conv) / C_LIGHT                      # radiative flux only (was the total F)
+    # column mass from hydrostatic equilibrium with the local gravity g(r) = g (R1 / r)^2 (column_mass): the weight
+    # of the gas is held by P_gas + P_turb + (P_rad - PRADK) - the radiation pressure at the surface, PRADK, pushes
+    # on nothing above it (ATLAS9 has it as a separate PRADK card; the 1D code's RHOX is int dtau / kappa). Until
+    # 2026-12-21 P_rad itself was used, which added PRADK / g(top) to every RHOX (+14% at log tau = -6 in the Sun,
+    # far more in hotter stars and supergiants), and flat steps where P_tot fell made RHOX non-increasing, which
+    # the MARCS / ATLAS9 validators reject; before that (P + P_turb) / g with the surface g
     g_r = g * area
-    P_tot = P + P_rad + pturb
-    rhox = np.empty_like(P_tot)
-    rhox[0] = P_tot[0] / g_r[0]
-    rhox[1:] = rhox[0] + np.cumsum(np.diff(P_tot) * 2.0 / (g_r[1:] + g_r[:-1]))
-    rhox = np.maximum.accumulate(np.maximum(rhox, 1e-300))
+    rhox = column_mass(tau, P + pturb + (P_rad - pradk), g_r, kap)
     model = AtmosphereModel(
         teff=float(teff), logg=float(logg), mass_msun=float(mass_msun), abund=abund, vmicro_kms=float(cfg.vmicro),
         molecules=list(cfg.molecules), log_tau_ross=lt_out, tau_ross=tau, r=r, R1=float(R1), rhox=rhox, T=T,
         P_gas=P, P_e=np.array([s.P_e for s in states]), n_e=np.array([s.n_e for s in states]), rho=rho,
-        chi_ross=kap, g_rad=g_rad, F_rad_mid=F * area - F_conv, F_conv_mid=F_conv, F_conv_layer=F_conv,
-        v_conv_layer=vconv, v_sound=np.array([s.v_sound for s in states]), pradk=float(2.0 / 3.0 * F / C_LIGHT),
+        chi_ross=kap, g_rad=g_rad, F_rad_mid=F_r - F_conv, F_conv_mid=F_conv, F_conv_layer=F_conv,
+        v_conv_layer=vconv, v_sound=np.array([s.v_sound for s in states]), pradk=float(pradk),
         P_rad=P_rad, n_iterations=0, max_flux_err_pct=0.0, max_div_err_pct=0.0, wl_nm=np.zeros(0),
         H_surf_lam=np.zeros(0), eos_states=states, converged=True,
         alpha_mlt=float(alpha_mlt) if alpha_mlt is not None else ALPHA_MLT, plane_parallel=bool(plane_parallel))

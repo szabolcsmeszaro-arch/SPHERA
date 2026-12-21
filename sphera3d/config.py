@@ -6,6 +6,25 @@ from typing import Any, Optional, Sequence, Tuple
 
 MM = 1.0e8  # 1 Mm in cm
 
+# the plots of a run that RunConfig.plots switches on and off (all on by default):
+#   frames               png/frame_*.png and <run>.mp4 (progress frames: surface intensity, T slice, Teff history)
+#   relax1               png_relax1/relax1_*.png and <run>_relax1.mp4 (relaxation page 1: time series)
+#   relax2               png_relax2/relax2_*.png and <run>_relax2.mp4 (page 2: box in a star: flux, structure,
+#                        entropy; star in a box: the criteria)
+#   relax3               png_relax3/relax3_*.png and <run>_relax3.mp4 (page 3, box in a star only: the criteria)
+#                        (the relaxation report at the end of the run is made in any case)
+#   tomography           png_tomography/tomo_*.png and <run>_tomography.mp4 (T and v on surfaces of constant tau_Ross)
+#   cutaway3d            png_cutaway3d/cube_*.png and <run>_cutaway3d.mp4 (3D cutaway and tau_Ross = 1 relief)
+#   hovmoller            png_hovmoller/hov_*.png and <run>_hovmoller.mp4 (time-height evolution of flux and velocity)
+#   T_tau_phase          png_T_tau_phase/phase_*.png and <run>_T_tau_phase.mp4 (T - log tau_Ross phase density)
+#   limb_darkening       png_limb_darkening/clv_*.png and <run>_limb_darkening.mp4 (oblique views & CLV; box only)
+#   shocks_vorticity     png_shocks_vorticity/shk_*.png and <run>_shocks_vorticity.mp4 (Mach, shocks, vorticity; box)
+#   power_spectrum       png_power_spectrum/pwr_*.png and <run>_power_spectrum.mp4 (granulation power & scales; box)
+#   radiative_engine     png_radiative_engine/rad_*.png and <run>_radiative_engine.mp4 (Q_rad, entropy & n_e; box)
+#   structure_1d_vs_3d   <run>_structure_1d_vs_3d.png (end of run: the 1D model with the <3D> average drawn over it)
+PLOT_NAMES = ("frames", "relax1", "relax2", "relax3", "tomography", "cutaway3d", "hovmoller", "T_tau_phase",
+              "limb_darkening", "shocks_vorticity", "power_spectrum", "radiative_engine", "structure_1d_vs_3d")
+
 DEFAULT_MOLECULES = (
     "H2O", "TiO", "VO", "ZrO", "CO", "OH", "CN", "CH", "NH",
     "SiO", "SiH", "MgH", "CaH", "FeH", "C2", "C3", "HCN", "C2H2",
@@ -197,7 +216,7 @@ class RunConfig:
     # Physical relaxation and damping times are not affected.
     run_time_factor: float = 1.0
     # ---- relaxation (relax.py): a report at the end of every run, and relaxation pages (relax1..3_NNNNN.png in
-    # png_relax/, <= 3 x 2 panels each, with their videos) drawn with the frames. run_until_relaxed = True: the run
+    # png_relax1..3/, <= 3 x 2 panels each, with their videos) drawn with the frames. run_until_relaxed = True: the run
     # goes on until all relaxation criteria are met over the last relax_window_turnovers convective turnovers
     # (after the first relax_skip_turnovers), checked at every relaxation sample, but at most relax_max_time_factor
     # x the automatic run length; t_end and run_time_factor are then ignored (frames and snapshots keep the spacing
@@ -237,6 +256,10 @@ class RunConfig:
     # video_parts/<video>.partNNN.mp4 grows during the run, the parts of all sessions are joined at the end);
     # False: all videos are encoded from the PNG frames at the end of the run, as before 2026-12-21
     video_streaming: bool = True
+    # which plots to draw (PLOT_NAMES above): None = all; a dict {name: bool} (names left out stay on), or a sequence
+    # of the names to draw. The frame schedule (n_frames / png_every) and the strides still set when they are drawn;
+    # the relaxation report, the snapshots and the 1D files are made in any case
+    plots: Optional[Any] = None
     show_velocity_arrows: bool = True  # Draw velocity quiver arrows on the T slice of frame_*.png (False = hide)
     use_gpu: bool = True
     run_name: str = "sun_64"
@@ -245,6 +268,10 @@ class RunConfig:
     # folder of the run folders <out_root>/<run_name>/ (a relative path is taken relative to work_dir)
     out_root: str = field(default_factory=lambda: os.path.join(os.path.dirname(os.path.abspath(__file__)), "runs"))
     cache_dir: str = field(default_factory=lambda: os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache"))
+
+    def plot_on(self, name: str) -> bool:
+        """Whether the plot name (PLOT_NAMES) is drawn."""
+        return bool((self.plots or {}).get(name, True))
 
     def __post_init__(self) -> None:
         from sphera.solar_abundances import resolve_solar_mixture
@@ -292,6 +319,16 @@ class RunConfig:
             raise ValueError("relax_frame_stride must be >= 0 (0 = no relaxation pages)")
         if int(self.frame_workers) < 0:
             raise ValueError("frame_workers must be >= 0")
+        if self.plots is None:
+            self.plots = {k: True for k in PLOT_NAMES}
+        else:
+            given = (dict(self.plots) if hasattr(self.plots, "items")
+                     else {k: True for k in ([self.plots] if isinstance(self.plots, str) else self.plots)})
+            bad = [k for k in given if k not in PLOT_NAMES]
+            if bad:
+                raise ValueError(f"unknown plot name(s) {bad} in plots; the plots are {', '.join(PLOT_NAMES)}")
+            on_default = hasattr(self.plots, "items")          # dict: names left out stay on; sequence: only those
+            self.plots = {k: bool(given.get(k, on_default)) for k in PLOT_NAMES}
         if self.model_type not in ("auto", "box-in-star", "star-in-box"):
             raise ValueError("model_type must be 'auto', 'box-in-star' or 'star-in-box'")
         if int(self.global_n_rays) not in (14, 26):

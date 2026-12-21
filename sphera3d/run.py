@@ -20,7 +20,8 @@ from .initial import _adiabatic_extension, build_initial_stratification, top_ext
 from .opacity_bins import build_binned_opacities, build_reference_model
 from .scaling import choose_model_type, resolve_setup, table_ranges
 from .rt import RadiativeTransfer3D
-from .viz import EXTRA_VIDEOS, VIDEO_PART_DIR, FrameWriter, finish_video, input_summary, video_streams
+from .viz import (EXTRA_VIDEOS, VIDEO_PART_DIR, FrameWriter, extra_video_dirs, finish_video, input_summary,
+                  relax_video_dirs, video_streams)
 
 
 SIGMA_SB = 5.670374419e-5
@@ -41,16 +42,21 @@ class _Tee:
 
 
 def _clear_previous_outputs(png_dir: str, snap_dir: str) -> tuple:
-    """Delete the frames (png/frame_*.png), relaxation pages (png_relax/relax*_*.png), extra movie frames
-    (png_extra/{tomo,cube,hov,phase}_*.png), and snapshots (snapshots/snap_*.npz) of an earlier run of the same name.
+    """Delete the frames (png/frame_*.png), relaxation pages (png_relax<p>/relax<p>_*.png and legacy png_relax/),
+    extra movie frames (png_<type>/{tomo,cube,hov,phase}_*.png and legacy png_extra/), and snapshots
+    (snapshots/snap_*.npz) of an earlier run of the same name.
 
     Only files with these name patterns are removed; anything else in the folders is left alone."""
     n_png = n_snap = 0
     base = os.path.dirname(png_dir)
-    relax_dir = os.path.join(base, "png_relax")
-    extra_dir = os.path.join(base, "png_extra")
-    pats = [os.path.join(png_dir, "frame_*.png"), os.path.join(relax_dir, "relax*_*.png")]
-    pats += [os.path.join(extra_dir, f"{p}_*.png") for p in ("tomo", "cube", "hov", "phase")]
+    relax_dirs = relax_video_dirs(base, n_pages=3)
+    legacy_relax = os.path.join(base, "png_relax")
+    extra_dirs = extra_video_dirs(base)
+    legacy_extra = os.path.join(base, "png_extra")
+    pats = [os.path.join(png_dir, "frame_*.png"), os.path.join(legacy_relax, "relax*_*.png")]
+    pats += [os.path.join(relax_dirs[p], f"relax{p}_*.png") for p in relax_dirs]
+    pats += [os.path.join(extra_dirs[key], f"{pre}_*.png") for key, _, pre in EXTRA_VIDEOS]
+    pats += [os.path.join(legacy_extra, f"{pre}_*.png") for _, _, pre in EXTRA_VIDEOS]
     pats += [os.path.join(base, VIDEO_PART_DIR, "*.part[0-9][0-9][0-9].mp4*")]     # streamed video parts
     for pat in pats:
         for f in glob.glob(pat):
@@ -98,9 +104,9 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
     out = cfg.out_dir
     png_dir = os.path.join(out, "png")
     snap_dir = os.path.join(out, "snapshots")
-    relax_dir = os.path.join(out, "png_relax")           # relaxation pages (relax.py)
-    extra_dir = os.path.join(out, "png_extra")           # extra diagnostic movies (viz_extra.py)
-    for d in (out, png_dir, snap_dir, relax_dir, extra_dir, cfg.cache_dir):
+    relax_dirs = relax_video_dirs(out, n_pages=3)        # one PNG directory per relaxation page (relax.py)
+    extra_dirs = extra_video_dirs(out)                   # one PNG directory per extra diagnostic movie (viz_extra.py)
+    for d in (out, png_dir, snap_dir, cfg.cache_dir):
         os.makedirs(d, exist_ok=True)
     if restart_from:
         restart_from = os.path.abspath(restart_from)
@@ -137,7 +143,15 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
                       "box-in-a-star model -> star-in-a-box (global) model (model_type = 'auto')")
             from .run_global import run_global
             return run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp, on_gpu, backend_desc, out,
-                              png_dir, snap_dir, restart_from, t_wall0, _next_frame_index(png_dir), relax_dir)
+                              png_dir, snap_dir, restart_from, t_wall0, _next_frame_index(png_dir))
+        if cfg.relax_frame_stride > 0:
+            for p, rdir in relax_dirs.items():
+                if cfg.plot_on(f"relax{p}"):
+                    os.makedirs(rdir, exist_ok=True)
+        if cfg.extra_movies_stride > 0:
+            for key, _, _ in EXTRA_VIDEOS:
+                if cfg.plot_on(key):
+                    os.makedirs(extra_dirs[key], exist_ok=True)
         sint = scale["internal"]
         print(f"[3D] Surface scale height H_p = {scale['Hp_cm'] / 1e5:.4g} km ({scale['f_L']:.4g} x the Sun), "
               f"dynamical time H_p/sqrt(P/rho) = {scale['t_u_s']:.4g} s ({scale['f_t']:.4g} x the Sun), "
@@ -313,7 +327,7 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
         frame = _next_frame_index(png_dir)
         t_print = time.time()
         writer = FrameWriter(cfg.frame_workers,           # PNG frames are drawn in background processes
-                             videos=video_streams(cfg, out, relax_pages=3))
+                             videos=video_streams(cfg, out, relax_pages=3, extra=cfg.extra_movies_stride > 0))
         if writer.background:
             print(f"[3D] Drawing PNG frames in {writer.workers} background process(es)")
         frame_subtitle = input_summary(cfg, "box-in-star", s_bottom=s_used,
@@ -377,32 +391,54 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
         E_rad_total = 0.0                                # radiated through the top [erg]
 
         from .viz_extra import (
+            clv_1d_reference,
             extract_extra_frame_data,
             phase_bounds_from_ref,
             render_cutaway_frame,
             render_hovmoller_frame,
+            render_limb_darkening_frame,
             render_phase_frame,
+            render_power_spectrum_frame,
+            render_radiative_engine_frame,
+            render_shocks_vorticity_frame,
             render_tomography_frame,
         )
+        extra_enabled = {key for key, _, _ in EXTRA_VIDEOS if cfg.plot_on(key)} if cfg.extra_movies_stride > 0 else set()
         lt_grid_ph, T_bins_ph, ref_lt_ph, ref_T_ph = phase_bounds_from_ref(ref)
+        ref_clv = clv_1d_reference(ref) if "limb_darkening" in extra_enabled else None
         corr_lnP_host = np.asarray(to_numpy(sampler.corr[0]), dtype=np.float64)
         corr_lnk_host = np.asarray(to_numpy(sampler.corr[1]), dtype=np.float64)
         dzc_host = np.diff(z)[:, None]
 
-        def submit_frame(prims, chi, S, t_now):
+        def submit_frame(prims, chi, S, Q, t_now):
             nonlocal frame
             rho_, vx_, vz_ = prims[0], prims[1], prims[3]
-            I_top = to_numpy(rt.vertical_intensity(chi, S, chi[:, -1] * prims[5][-1] / (rho_[-1] * g_top)))
+            want_frame = cfg.plot_on("frames")                         # cfg.plots: which plots are drawn
+            relax_pages = [p for p in range(1, tracker.n_pages + 1) if cfg.plot_on(f"relax{p}")]
+            want_relax = (bool(relax_pages) and cfg.relax_frame_stride > 0
+                          and frame % cfg.relax_frame_stride == 0 and bool(tracker.t))
+            want_extra = (bool(extra_enabled) and frame % cfg.extra_movies_stride == 0)
+            if not (want_frame or want_relax or want_extra):
+                frame += 1
+                return
+            tau_top_f = (chi[:, -1] * prims[5][-1] / (rho_[-1] * g_top)) if (want_frame or want_extra) else None
+            need_I = want_frame or bool(extra_enabled & {"cutaway3d", "limb_darkening", "power_spectrum"})
+            I_top = to_numpy(rt.vertical_intensity(chi, S, tau_top_f)) if need_I else None
             hist_now = {k: np.array(v, dtype=np.float64) for k, v in hist.items()}   # copy for the worker
             # copies: frames are pickled for the drawing processes later, and on the CPU the primitive arrays
             # are reused by the next step
             cpy = lambda a: np.array(to_numpy(a), dtype=np.float64)   # noqa: E731
-            T_xz = cpy(prims[6][:, :, 0])
-            want_extra = cfg.extra_movies_stride > 0 and frame % cfg.extra_movies_stride == 0
+            T_xz = cpy(prims[6][:, :, 0]) if want_frame else None
             if want_extra:
-                extra = extract_extra_frame_data(xp, sampler, prims, chi, S, I_top,
-                                                 lt_grid_ph, T_bins_ph, ref_lt_ph, ref_T_ph)
+                extra = extract_extra_frame_data(
+                    xp, sampler, prims, chi, S, I_top,
+                    lt_grid_ph, T_bins_ph, ref_lt_ph, ref_T_ph,
+                    enabled=extra_enabled, Q_rad=Q, eos_tab=eos_tab, tau_top=tau_top_f,
+                    z=z, dx=dx, dy=dy, ref_clv=ref_clv, k_surf=k_surf, need_tau_xz=want_frame,
+                )
                 tau_xz = extra["tau_xz"]
+            elif not want_frame:
+                extra = tau_xz = None
             else:
                 extra = None
                 rho_xz = cpy(rho_[:, :, 0])
@@ -424,32 +460,60 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
             run_title = f"SPHERA-3D {cfg.run_name}"
             teff_now = float(hist_now["teff"][-1]) if len(hist_now["teff"]) else float("nan")
             x_m, y_m, z_m = x / MM, y / MM, z / MM
-            writer.submit(os.path.join(png_dir, f"frame_{frame:05d}.png"), t_now, x_m, y_m, z_m, I_top,
-                          T_xz, cpy(vx_[:, :, 0]), cpy(vz_[:, :, 0]),
-                          cpy(vz_[k_surf]), z[k_surf] / MM, hist_now, cfg.teff, run_title,
-                          cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, subtitle=frame_subtitle,
-                          tau_xz=tau_xz, show_arrows=cfg.show_velocity_arrows)
-            if cfg.relax_frame_stride > 0 and frame % cfg.relax_frame_stride == 0 and tracker.t:
+            if want_frame:
+                writer.submit(os.path.join(png_dir, f"frame_{frame:05d}.png"), t_now, x_m, y_m, z_m, I_top,
+                              T_xz, cpy(vx_[:, :, 0]), cpy(vz_[:, :, 0]),
+                              cpy(vz_[k_surf]), z[k_surf] / MM, hist_now, cfg.teff, run_title,
+                              cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, subtitle=frame_subtitle,
+                              tau_xz=tau_xz, show_arrows=cfg.show_velocity_arrows)
+            if want_relax:
                 d = tracker.page_data()
-                for p in range(1, tracker.n_pages + 1):
-                    writer.submit_with(render_relax_page, os.path.join(relax_dir, f"relax{p}_{frame:05d}.png"), p, d,
-                                       t_now, run_title, cfg.frame_width, cfg.frame_height,
+                for p in relax_pages:
+                    writer.submit_with(render_relax_page, os.path.join(relax_dirs[p], f"relax{p}_{frame:05d}.png"),
+                                       p, d, t_now, run_title, cfg.frame_width, cfg.frame_height,
                                        t_unit_s, t_unit, subtitle=frame_subtitle)
             if extra is not None:
-                writer.submit_with(render_tomography_frame, os.path.join(extra_dir, f"tomo_{frame:05d}.png"),
-                                   t_now, x_m, y_m, extra["tomo"], teff_now, cfg.teff, run_title,
-                                   cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle)
-                writer.submit_with(render_cutaway_frame, os.path.join(extra_dir, f"cube_{frame:05d}.png"),
-                                   t_now, x_m, y_m, z_m, extra["cube"], teff_now, cfg.teff, run_title,
-                                   cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle)
-                hov = tracker.hovmoller_data()
+                if cfg.plot_on("tomography"):
+                    writer.submit_with(render_tomography_frame,
+                                       os.path.join(extra_dirs["tomography"], f"tomo_{frame:05d}.png"),
+                                       t_now, x_m, y_m, extra["tomo"], teff_now, cfg.teff, run_title,
+                                       cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle)
+                if cfg.plot_on("cutaway3d"):
+                    writer.submit_with(render_cutaway_frame,
+                                       os.path.join(extra_dirs["cutaway3d"], f"cube_{frame:05d}.png"),
+                                       t_now, x_m, y_m, z_m, extra["cube"], teff_now, cfg.teff, run_title,
+                                       cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle)
+                hov = tracker.hovmoller_data() if cfg.plot_on("hovmoller") else None
                 if hov is not None:
-                    writer.submit_with(render_hovmoller_frame, os.path.join(extra_dir, f"hov_{frame:05d}.png"),
+                    writer.submit_with(render_hovmoller_frame,
+                                       os.path.join(extra_dirs["hovmoller"], f"hov_{frame:05d}.png"),
                                        t_now, z_m, hov, teff_now, cfg.teff, run_title,
                                        cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle)
-                writer.submit_with(render_phase_frame, os.path.join(extra_dir, f"phase_{frame:05d}.png"),
-                                   t_now, extra["phase"], teff_now, cfg.teff, run_title,
-                                   cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle)
+                if cfg.plot_on("T_tau_phase") and "phase" in extra:
+                    writer.submit_with(render_phase_frame,
+                                       os.path.join(extra_dirs["T_tau_phase"], f"phase_{frame:05d}.png"),
+                                       t_now, extra["phase"], teff_now, cfg.teff, run_title,
+                                       cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle)
+                if cfg.plot_on("limb_darkening") and "limb_darkening" in extra:
+                    writer.submit_with(render_limb_darkening_frame,
+                                       os.path.join(extra_dirs["limb_darkening"], f"clv_{frame:05d}.png"),
+                                       t_now, x_m, y_m, extra["limb_darkening"], teff_now, cfg.teff, run_title,
+                                       cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle)
+                if cfg.plot_on("shocks_vorticity") and "shocks_vorticity" in extra:
+                    writer.submit_with(render_shocks_vorticity_frame,
+                                       os.path.join(extra_dirs["shocks_vorticity"], f"shk_{frame:05d}.png"),
+                                       t_now, x_m, y_m, z_m, extra["shocks_vorticity"], teff_now, cfg.teff, run_title,
+                                       cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle)
+                if cfg.plot_on("power_spectrum") and "power_spectrum" in extra:
+                    writer.submit_with(render_power_spectrum_frame,
+                                       os.path.join(extra_dirs["power_spectrum"], f"pwr_{frame:05d}.png"),
+                                       t_now, z_m, extra["power_spectrum"], teff_now, cfg.teff, run_title,
+                                       cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle)
+                if cfg.plot_on("radiative_engine") and "radiative_engine" in extra:
+                    writer.submit_with(render_radiative_engine_frame,
+                                       os.path.join(extra_dirs["radiative_engine"], f"rad_{frame:05d}.png"),
+                                       t_now, x_m, y_m, z_m, extra["radiative_engine"], teff_now, cfg.teff, run_title,
+                                       cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle)
             frame += 1
 
         def radiation(prims):
@@ -546,7 +610,7 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
             hist["vz_rms_surf"].append(vz_rms_s); hist["mass"].append(mass / mass0)
 
             if t >= next_png - t_tol and next_png < cfg.t_end - t_tol:
-                submit_frame(prims, chi, S, t)
+                submit_frame(prims, chi, S, Q, t)
                 k_png += 1
                 next_png = k_png * cfg.png_every
             # release this step's large arrays now: otherwise they stay referenced until the next step's are
@@ -612,7 +676,7 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
             raise FloatingPointError(f"non-finite state at the end of the run (step {step})")
         if (cfg.n_frames is not None and next_png >= cfg.t_end - t_tol) or relax_stop:   # last frame, at the end
             prims = [a[hydro.interior] for a in hydro.primitives()]
-            _, F_end, _, chi_end, S_end = radiation(prims)
+            Q_end, F_end, _, chi_end, S_end = radiation(prims)
             hist["t"].append(t)
             hist["teff"].append((max(float(xp.mean(F_end)), 0.0) * r_top_over_R1 ** 2 / SIGMA_SB) ** 0.25)
             dm_e = prims[0] * dz_d
@@ -620,7 +684,7 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
                                                 / xp.sum(dm_e))))
             hist["vz_rms_surf"].append(math.sqrt(float(xp.mean(prims[3][k_surf] ** 2))))
             hist["mass"].append(float(xp.sum(dm_e)) / mass0)
-            submit_frame(prims, chi_end, S_end, t)
+            submit_frame(prims, chi_end, S_end, Q_end, t)
         E_floor_total += float(floor_added) * dx * dy
         floor_frac = E_floor_total / E_rad_total if E_rad_total > 0.0 else 0.0
         if floor_frac > 1.0e-4:
@@ -667,15 +731,21 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
             print(f"[3D] Streamed videos finished in {time.time() - t_vid:.1f} s")
         fv = lambda pre, d, name, pat: finish_video(streamed, pre, d, os.path.join(out, name),  # noqa: E731
                                                    cfg.video_fps, cfg.video_crf, pat)
-        mp4 = fv("frame", png_dir, f"{cfg.run_name}.mp4", "frame_*.png")
+        mp4 = fv("frame", png_dir, f"{cfg.run_name}.mp4", "frame_*.png") if cfg.plot_on("frames") else ""
         relax_mp4 = []                               # one video per relaxation page
-        for p in range(1, tracker.n_pages + 1):
-            v = fv(f"relax{p}", relax_dir, f"{cfg.run_name}_relax{p}.mp4", f"relax{p}_*.png")
+        relax_used_dirs = []
+        for p in range(1, tracker.n_pages + 1 if cfg.relax_frame_stride > 0 else 1):
+            if not cfg.plot_on(f"relax{p}"):
+                continue
+            v = fv(f"relax{p}", relax_dirs[p], f"{cfg.run_name}_relax{p}.mp4", f"relax{p}_*.png")
             if v:
                 relax_mp4.append(v)
+                relax_used_dirs.append(relax_dirs[p])
         extra_mp4 = {}                               # additional time-evolving 3D diagnostic videos (viz_extra.py)
         for key, stem, pre in EXTRA_VIDEOS:
-            v = fv(pre, extra_dir, f"{cfg.run_name}_{stem}.mp4", f"{pre}_*.png")
+            if not (cfg.plot_on(key) and cfg.extra_movies_stride > 0):
+                continue
+            v = fv(pre, extra_dirs[key], f"{cfg.run_name}_{stem}.mp4", f"{pre}_*.png")
             if v:
                 extra_mp4[key] = v
         try:                                         # MARCS / ATLAS9 files of the <3D> average
@@ -684,8 +754,10 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
         except Exception as exc:                     # never lose a finished run over the 1D files
             avg1d = {"error": f"{type(exc).__name__}: {exc}"}
         from .compare1d import structure_plot        # page 1 of the 1D PDF with the 3D average drawn over it
-        struct_png = structure_plot(out, cfg, ref, avg1d, eos_solver, teff_mean, teff_std, "box-in-star",
-                                    frame_subtitle)
+        struct_png = (structure_plot(out, cfg, ref, avg1d, eos_solver, teff_mean, teff_std, "box-in-star",
+                                     frame_subtitle) if cfg.plot_on("structure_1d_vs_3d") else "")
+        if isinstance(avg1d, dict):
+            avg1d.pop("_avg", None)                  # the averaged profiles (arrays) are for the plot only
         summary = {
             "run_name": cfg.run_name,
             "teff_3d_K": round(teff_mean, 2),
@@ -726,11 +798,14 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
               f"{100 * cfg.teff_average_fraction:.0f}% of {t / t_unit_s:.4g} {t_unit}; 1D nominal {cfg.teff:.0f} K)")
         s_label = "set by s_bottom" if cfg.s_bottom is not None else "MLT continuation of the 1D model"
         print(f"[3D] Bottom entropy {s_used:.5e} erg/g/K ({s_label}; 1D model + MLT: {init['s_1d']:.5e})")
-        print(f"[3D] Video: {mp4}\n[3D] Frames: {png_dir}\n[3D] Summary: {os.path.join(out, 'summary.json')}")
+        if mp4 or cfg.plot_on("frames"):
+            print(f"[3D] Video: {mp4}\n[3D] Frames: {png_dir}")
+        print(f"[3D] Summary: {os.path.join(out, 'summary.json')}")
         if relax_mp4:
-            print(f"[3D] Relaxation pages: {relax_dir}\n[3D] Relaxation videos: " + ", ".join(relax_mp4))
+            print(f"[3D] Relaxation pages: {', '.join(relax_used_dirs)}\n[3D] Relaxation videos: " + ", ".join(relax_mp4))
         if extra_mp4:
-            print(f"[3D] Extra diagnostic frames: {extra_dir}\n[3D] Extra videos: " + ", ".join(extra_mp4.values()))
+            used_dirs = ", ".join(extra_dirs[k] for k in extra_mp4)
+            print(f"[3D] Extra diagnostic frames: {used_dirs}\n[3D] Extra videos: " + ", ".join(extra_mp4.values()))
         _print_1d_files(avg1d)
         if struct_png:
             print(f"[3D] 1D vs 3D structure plot: {struct_png}")

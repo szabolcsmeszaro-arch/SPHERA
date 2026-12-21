@@ -299,10 +299,13 @@ class Hydro3D:
 
     def _adiabat_rho(self, P_want, r0):
         """(rho, e) on the inflow adiabat with P(rho, e_ad(rho)) = P_want: Newton's method in log10 rho from r0
-        (derivative by a forward difference; steps limited to 0.3 dex). Same operations as the GPU / Numba
-        kernels (adiabat_rho)."""
+        (derivative by a forward difference; steps limited to 0.3 dex), log10 rho kept within the adiabat's
+        tabulated range (beyond it e is clamped, so the state would not be on the adiabat; until 2026-12-21 a
+        P_want outside the table moved it 0.3 dex per iteration). Same operations as the GPU / Numba kernels
+        (adiabat_rho)."""
         xp = self.xp
-        lr = xp.log10(r0) + 0.0 * P_want
+        a_lo, a_hi = float(self.ad_lr[0]), float(self.ad_lr[-1])
+        lr = xp.clip(xp.log10(r0) + 0.0 * P_want, a_lo, a_hi)
         lPw = xp.log(P_want)
         h = self.ADIABAT_DLR
         for _ in range(self.ADIABAT_NEWTON_ITER):
@@ -312,7 +315,7 @@ class Hydro3D:
             P1 = self.eos.lookup(xp, 10.0 ** (lr + h), e1)[1]
             d = (xp.log(P1) - xp.log(P0)) / h
             d = xp.where(d > 0.1, d, 2.3)
-            lr = lr + xp.clip(-(xp.log(P0) - lPw) / d, -0.3, 0.3)
+            lr = xp.clip(lr + xp.clip(-(xp.log(P0) - lPw) / d, -0.3, 0.3), a_lo, a_hi)
         return 10.0 ** lr, xp.interp(lr, self.ad_lr, self.ad_e)
 
     # ------------------------------------------------------------------ time step
@@ -592,7 +595,14 @@ class Hydro3D:
                 fit_b = self._lnP_fit(self._bottom_lnP(P, rho, vz), z)
             zr = zt[kb] - z[0]
             Pk = np.exp(np.polyval(fit_b, zr))
-            dlnP = np.minimum(np.polyval(np.polyder(fit_b), zr), -1e-12)
+            # d ln P / dz at least half as steep as at the old bottom cell (H_p grows with depth, so it flattens
+            # downwards, but slowly): a noisy fit whose slope flipped over a large shift gave rho -> 0 with the
+            # former bound -1e-12 / cm (H_p = 1e12 cm); if even the bottom slope is not negative, the bottom
+            # layer's mean scale height
+            s0 = float(np.polyval(np.polyder(fit_b), 0.0))
+            if not s0 < 0.0:
+                s0 = -float(xp.mean(rho[0])) * float(self.g_np[NG]) / float(xp.mean(P[0]))
+            dlnP = np.minimum(np.polyval(np.polyder(fit_b), zr), 0.5 * s0)
             rk = xp.asarray(-Pk * dlnP / self.g_np[NG + kb])
             ek = self._e_of_P(rk, xp.asarray(Pk))
             lr_n[kb] = xp.log(rk)[:, None, None] + 0.0 * lr_n[kb]

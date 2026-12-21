@@ -64,8 +64,8 @@ __device__ void hllc_lm(double rL, double uL, double aL, double bL, double pL, d
     double SR = fmax(uL + cL, uR + cR);
     double dL = rL * (SL - uL);
     double dR = rR * (SR - uR);
-    double den = dL - dR;
-    double Ss = (pR - pL + uL * dL - uR * dR) / ((fabs(den) > 1e-300) ? den : 1e-300);
+    double den = (fabs(dL - dR) > 1e-300) ? dL - dR : 1e-300;
+    double Ss = (pR - pL + uL * dL - uR * dR) / den;
     double FL[5] = {rL * uL, rL * uL * uL + pL, rL * uL * aL, rL * uL * bL, (EL + pL) * uL};
     double FR[5] = {rR * uR, rR * uR * uR + pR, rR * uR * aR, rR * uR * bR, (ER + pR) * uR};
     if (SL >= 0.0) { for (int n = 0; n < 5; ++n) out[n] = FL[n]; return; }
@@ -77,7 +77,7 @@ __device__ void hllc_lm(double rL, double uL, double aL, double bL, double pL, d
     double pK = left ? pL : pR, EK = left ? EL : ER, SK = left ? SL : SR, dK = left ? dL : dR;
     double f = dK / (SK - Ss);
     double ps = 0.5 * (pL + pR + dL * (Ss - uL) + dR * (Ss - uR));
-    double pa = 0.5 * (pL + pR);
+    double pa = (dL * pR - dR * pL) / den;      // impedance-weighted mean: phi scales only the velocity jump
     double Ma = fmax(fabs(uL) / cL, fabs(uR) / cR);
     double phi = sin(fmin(1.0, Ma / MA_LIMIT) * (0.5 * 3.141592653589793));
     double plm = pa + phi * (ps - pa);

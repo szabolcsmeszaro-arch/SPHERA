@@ -73,14 +73,14 @@ __device__ double interp1(double x, const double* xs, const double* fs, int n)
 __device__ double adiabat_rho(double Pw, double r0, const double* adl, const double* ade, int nad, double* e_out,
                               EOS_ARGS)
 {
-    double lr = log10(r0), lPw = log(Pw), h = 1.0e-3;
+    double lr = fmin(fmax(log10(r0), adl[0]), adl[nad - 1]), lPw = log(Pw), h = 1.0e-3;   // within the adiabat
     for (int it = 0; it < 6; ++it) {
         double e0 = interp1(lr, adl, ade, nad), e1 = interp1(lr + h, adl, ade, nad), P0, P1;
         eos_pg(pow(10.0, lr), e0, EOS_PASS, &P0, 0);
         eos_pg(pow(10.0, lr + h), e1, EOS_PASS, &P1, 0);
         double d = (log(P1) - log(P0)) / h;
         if (!(d > 0.1)) d = 2.3;
-        lr += fmin(fmax(-(log(P0) - lPw) / d, -0.3), 0.3);
+        lr = fmin(fmax(lr + fmin(fmax(-(log(P0) - lPw) / d, -0.3), 0.3), adl[0]), adl[nad - 1]);
     }
     *e_out = interp1(lr, adl, ade, nad);
     return pow(10.0, lr);
