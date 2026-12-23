@@ -21,9 +21,21 @@ MM = 1.0e8  # 1 Mm in cm
 #   shocks_vorticity     png_shocks_vorticity/shk_*.png and <run>_shocks_vorticity.mp4 (Mach, shocks, vorticity; box)
 #   power_spectrum       png_power_spectrum/pwr_*.png and <run>_power_spectrum.mp4 (granulation power & scales; box)
 #   radiative_engine     png_radiative_engine/rad_*.png and <run>_radiative_engine.mp4 (Q_rad, entropy & n_e; box)
+#   convection_budget    png_convection_budget/conv_*.png and <run>_convection_budget.mp4 (enthalpy/kin flux & buoyancy; box)
+#   spectral_line        png_spectral_line/spec_*.png and <run>_spectral_line.mp4 (3D synthetic line, bisector & Doppler; box)
+#   plume_3d             png_plume_3d/plume_*.png and <run>_plume_3d.mp4 (3D volumetric plumes, vortices & shocks; box)
+#   waves_stability      png_waves_stability/waves_*.png and <run>_waves_stability.mp4 (waves, rev. gran. & N^2; box)
+#   granule_census       png_granule_census/gran_*.png and <run>_granule_census.mp4 (granule segmentation & div_h; box)
+#   multi_wavelength     png_multi_wavelength/mwl_*.png and <run>_multi_wavelength.mp4 (UV, RGB, H-band & CO; box)
+#   mlt_thermo           png_mlt_thermo/mlt_*.png and <run>_mlt_thermo.mp4 (Gamma_1, nabla vs nabla_ad & v split; box)
+#   temperature_slice    png_temperature_slice/tslice_*.png and <run>_temperature_slice.mp4 (the T slice of the progress
+#                        frames alone, in true proportions on black, without any text or line; box)
 #   structure_1d_vs_3d   <run>_structure_1d_vs_3d.png (end of run: the 1D model with the <3D> average drawn over it)
 PLOT_NAMES = ("frames", "relax1", "relax2", "relax3", "tomography", "cutaway3d", "hovmoller", "T_tau_phase",
-              "limb_darkening", "shocks_vorticity", "power_spectrum", "radiative_engine", "structure_1d_vs_3d")
+              "limb_darkening", "shocks_vorticity", "power_spectrum", "radiative_engine",
+              "convection_budget", "spectral_line", "plume_3d", "waves_stability",
+              "granule_census", "multi_wavelength", "mlt_thermo",
+              "temperature_slice", "structure_1d_vs_3d")
 
 DEFAULT_MOLECULES = (
     "H2O", "TiO", "VO", "ZrO", "CO", "OH", "CN", "CH", "NH",
@@ -147,6 +159,13 @@ class RunConfig:
     n_mu: int = 2                   # Gauss-Legendre inclinations per hemisphere (spherical: at the surface, z = 0)
     n_phi: int = 4                  # azimuths per inclination (spherical: must be even)
     n_tangent: int = 8              # spherical only: tangent rays (turning points spread evenly in height through the box)
+    # opacity and source function on the rays (ray_tables.py; box in a star, its images and limb darkening, star in a box): "lookup" = T, P and rho are interpolated
+    # to the ray and the opacity tables looked up there, with up to rt_substeps steps between two levels where chi or S
+    # change steeply; "linear" = the cells' chi and S interpolated linearly between the columns, one step per level interval
+    # (the only scheme until 2026-12-22, to reproduce older runs: ~2.5-4x cheaper radiative transfer, but too faint for a
+    # given structure - Teff ~50 K too low in a 64^3 Sun, ~275 K in a 64^3 Arcturus)
+    rt_ray_sampling: str = "lookup"
+    rt_substeps: int = 4
     rt_geometry_auto: bool = False  # set by __post_init__: True when rt_geometry = "auto" chose the geometry
 
     # ---- hydrodynamics
@@ -168,6 +187,12 @@ class RunConfig:
     # its value at log tau 2, the Sun by 0.19e9); a number = that adiabat (initial interior + bottom heating layer).
     # Either way the resulting Teff is a prediction of the 3D model; the run prints both values for comparison.
     s_bottom: Optional[float] = None
+    # Teff matching (box in a star; teff_match.py): True = the bottom entropy (starting from s_bottom or its default) is
+    # corrected in steps until the mean 3D Teff is within match_teff_tol [K] of the input teff: whenever Teff is steady
+    # and off by more, the entropy of the inflow and of the convective gas is changed and the relaxation test starts
+    # again. Needs run_until_relaxed. False = the entropy stays fixed and Teff is a prediction
+    match_teff: bool = False
+    match_teff_tol: float = 10.0
     # mixing-length alpha of the 1D reference model (opacity binning, starting atmosphere): "magic2015" (default:
     # the 3D-calibrated alpha of Magic et al. 2015, Stagger grid, s_bot calibration - the Sun 1.975, Arcturus 1.85;
     # clamped to the grid's range, Teff 4000-7000 K, log g 1.5-5), "magic2015_ds" (their entropy-jump calibration)
@@ -226,6 +251,13 @@ class RunConfig:
     relax_window_turnovers: float = 2.0     # length of the test window [convective turnovers D / v]
     relax_skip_turnovers: float = 1.0       # turnovers before the window (start-up transient)
     relax_max_time_factor: float = 10.0     # run_until_relaxed: stop anyway after this x the automatic run length
+    # averaging phase after that (run_until_relaxed; relax.py): when all criteria are met the run goes on for average_turnovers
+    # convective turnovers without re-centring, and only these are averaged (Teff, <3D> model, 1D files). At their end the
+    # criteria must hold over them within average_margin x their limits; if not, the run goes on and the averaging window
+    # (always the last average_turnovers) moves along until they do, for at most average_max_extra more turnovers
+    average_turnovers: float = 2.0          # 0 = none: stop when relaxed and average the test window (until 2026-12-23)
+    average_margin: float = 1.5
+    average_max_extra: float = 2.0          # 0 = always stop after average_turnovers (with a warning if not relaxed)
     relax_samples: int = 400                # relaxation samples per (automatic) run length
     relax_teff_tol: float = 0.002           # Teff steady: half-difference below this x Teff (drift across the window
                                             # below 2 x this), or below relax_trend_sigma x its statistical error
@@ -241,7 +273,8 @@ class RunConfig:
     relax_pmode_tol: float = 0.03           # box: rms of the mean surface v_z (in the louder half of the window)
                                             # <= this x surface v_z,rms (0.2 before 2026-12-21: never limiting; settled
                                             # Sun runs 0.005-0.024, first turnover after the start 0.03-0.05)
-    relax_mass_tol: float = 0.001           # mass change over the window
+    relax_mass_tol: float = 0.001           # box mass steady: trend across the window <= this, halves <= half of it (or
+                                            # 2 sigma; until 2026-12-23: last minus first sample of the window)
     relax_radius_tol: float = 0.01          # star in a box: R* steady within this fraction
     relax_frame_stride: int = 1             # relaxation pages with every n-th frame (0 = none)
     # extra diagnostic movies (box in a star; viz_extra.py): optical-depth tomography, 3D cutaway + tau=1 relief,
@@ -262,6 +295,11 @@ class RunConfig:
     plots: Optional[Any] = None
     show_velocity_arrows: bool = True  # Draw velocity quiver arrows on the T slice of frame_*.png (False = hide)
     use_gpu: bool = True
+    # True: continue the run in <out_root>/<run_name>/ from its last snapshot if that belongs to these parameters
+    # (restart.py: star, composition, opacities, box, grid, boundaries, radiative transfer and hydro scheme must agree;
+    # run length, relaxation test, frames, plots and videos may differ). No snapshot yet: a fresh run. A snapshot of
+    # other parameters: error, nothing deleted. False: always a fresh run, which deletes the old frames and snapshots
+    continue_run: bool = False
     run_name: str = "sun_64"
     # SPHERA folder (input data: gfall08oct17.dat, exomol_data/, physics_data/)
     work_dir: str = field(default_factory=lambda: os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -313,6 +351,10 @@ class RunConfig:
                 raise ValueError(f"{k} must be > 0")
         if float(self.relax_skip_turnovers) < 0.0:
             raise ValueError("relax_skip_turnovers must be >= 0")
+        if float(self.average_turnovers) < 0.0 or float(self.average_max_extra) < 0.0:
+            raise ValueError("average_turnovers and average_max_extra must be >= 0 (0 = off)")
+        if not float(self.average_margin) >= 1.0:
+            raise ValueError("average_margin must be >= 1 (1 = the relaxation limits themselves)")
         if int(self.relax_samples) < 20:
             raise ValueError("relax_samples must be >= 20")
         if int(self.relax_frame_stride) < 0:
@@ -342,6 +384,10 @@ class RunConfig:
             raise ValueError("core_radius is in units of R1 and must be between 0.02 and 0.6")
         if self.hydro_scheme not in ("muscl", "weno5"):
             raise ValueError("hydro_scheme must be 'muscl' (MUSCL-Hancock + HLLC) or 'weno5' (WENO5-Z + HLLC-LM + SSP-RK3)")
+        if self.rt_ray_sampling not in ("lookup", "linear"):
+            raise ValueError("rt_ray_sampling must be 'lookup' or 'linear'")
+        if int(self.rt_substeps) < 1:
+            raise ValueError("rt_substeps must be >= 1 (1 = no sub-steps)")
         if self.rt_geometry not in ("auto", "plane-parallel", "spherical"):
             raise ValueError("rt_geometry must be 'auto', 'plane-parallel' or 'spherical'")
         if self.rt_geometry == "auto":
@@ -354,6 +400,11 @@ class RunConfig:
         if self.s_bottom is not None and not (1.0e8 < float(self.s_bottom) < 1.0e11):
             raise ValueError("s_bottom is a specific entropy in erg/g/K (e.g. 1.87e9 for the Sun); None = 1D model "
                              "continued with mixing-length theory")
+        if not float(self.match_teff_tol) > 0.0:
+            raise ValueError("match_teff_tol must be > 0 [K]")
+        if self.match_teff and not self.run_until_relaxed and self.model_type != "star-in-box":
+            raise ValueError("match_teff = True needs run_until_relaxed = True (the entropy is corrected whenever the "
+                             "model has settled, so the run length cannot be fixed in advance)")
         if not self.recenter_tol > 0.0:
             raise ValueError("recenter_tol must be > 0 [surface pressure scale heights]")
         if self.recenter_every is not None and not float(self.recenter_every) > 0.0:

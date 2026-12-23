@@ -6,8 +6,15 @@
 4. 2D T - log10(tau_Ross) phase-space column density with upflow/downflow (outflow/inflow) split
 5. Center-to-limb darkening & oblique granulation views (box-in-a-star)
 6. Shocks, Mach number, intergranular vorticity & turbulent pressure (box-in-a-star)
-7. Granulation power spectra, convective scale vs. depth & upflow/downflow statistics (box-in-a-star)
+7. Granulation power spectra, convective scale vs. depth, filling factor & brightness-velocity joint PDF (box-in-a-star)
 8. Radiative cooling/heating engine, specific entropy plumes & electron-density ionization front (box-in-a-star)
+9. Convective energy transport, buoyancy work & vertical flux budget (box-in-a-star)
+10. Synthetic 3D LTE spectral line profiles, C-shape bisector & line-core Dopplergram (box-in-a-star)
+11. 3D volumetric subsurface convection plumes, vortex tubes & supersonic shock pockets (box-in-a-star)
+12. Acoustic pressure waves, reverse granulation & asteroseismic stability cavities (box-in-a-star)
+13. Granule morphology segmentation, equivalent-diameter census & horizontal divergence (box-in-a-star)
+14. Multi-wavelength UV (350 nm), CIE 1931 true-color RGB, H-band (1.64 um) & CO band (4.65 um) surface maps + formation heights (box-in-a-star)
+15. 3D MLT thermodynamics: adiabatic index Gamma_1, superadiabatic gradient nabla vs nabla_ad & velocity split (box-in-a-star)
 """
 
 import math
@@ -22,9 +29,12 @@ from matplotlib.colors import LogNorm, PowerNorm, SymLogNorm, TwoSlopeNorm  # no
 from matplotlib.ticker import NullFormatter  # noqa: E402
 import matplotlib.pyplot as plt  # noqa: E402
 
+from .mono_opacity import BANDS_NM, N_G  # noqa: E402
+
 from .viz import (  # noqa: E402
     MM,
     _DARK_THEME,
+    _bicubic_map,
     _canvas,
     _log_T_ticks,
     _rc_theme,
@@ -365,19 +375,386 @@ def phase_bounds_from_ref(ref, global_mode: bool = False) -> Tuple[np.ndarray, n
     return lt_grid, T_bins, ref_lt, ref_T
 
 
+def extra_axis_limits(Hp_cm: float, t_u_s: float, logg: float) -> Dict[str, object]:
+    """Fixed per-run x/y-axis limits for time-evolving extra-movie panels so axes stay constant across every frame
+    while automatically adapting to dwarfs vs. giants."""
+    c_T_kms = max(float(Hp_cm) / max(float(t_u_s), 1e-30) / 1.0e5, 1.0)
+    giant = min(max((4.4 - float(logg)) / 2.8, 0.0), 1.0)
+    vz_lim = max(2.0 * math.ceil(((1.8 + 1.3 * giant) * c_T_kms) / 2.0), 6.0)
+    ma_lim = 0.5 * math.ceil((3.0 + 2.0 * giant) / 0.5)
+    pt_lim = 10.0 * math.ceil((50.0 + 50.0 * giant) / 10.0)
+    spec_v_lim = max(12.0, vz_lim)
+    bis_lo = round(-(1.5 + 1.0 * giant), 1)
+    bis_hi = round(1.0 + 0.5 * giant, 1)
+    flux_lo = round(-(0.6 + 0.2 * giant), 2)
+    flux_hi = round(1.8 + 0.2 * giant, 2)
+    # Characteristic acoustic cutoff frequency nu_ac ~ sqrt(5/3) / (4 pi t_u) [Hz]
+    nu_ref_hz = 0.103 / max(float(t_u_s), 1e-6)
+    if nu_ref_hz >= 5.0e-4:
+        nu_unit, nu_scale = "mHz", 1.0e3
+    else:
+        nu_unit, nu_scale = r"\mu\mathrm{Hz}", 1.0e6
+    nu_lim = max(2.0 * math.ceil((2.2 * nu_ref_hz * nu_scale) / 2.0), 4.0)
+    gran_d_lim = float(20.0 * float(Hp_cm) / MM)
+    mwl_c_lim = float(45.0 + 10.0 * giant)
+    cs_lim = float(2.0 * math.ceil(max(18.0, 3.0 * c_T_kms) / 2.0))
+    pwr_i_lo = float(round(0.55 - 0.20 * giant, 2))
+    pwr_i_hi = float(round(1.45 + 0.20 * giant, 2))
+    return {
+        "vz_lim": float(vz_lim),
+        "ma_lim": float(ma_lim),
+        "pt_lim": float(pt_lim),
+        "spec_v_lim": float(spec_v_lim),
+        "bis_lo": float(bis_lo),
+        "bis_hi": float(bis_hi),
+        "flux_lo": float(flux_lo),
+        "flux_hi": float(flux_hi),
+        "nu_unit": nu_unit,
+        "nu_scale": float(nu_scale),
+        "nu_lim": float(nu_lim),
+        "Hp_cm": float(Hp_cm),
+        "gran_d_lim": gran_d_lim,
+        "mwl_c_lim": mwl_c_lim,
+        "cs_lim": cs_lim,
+        "pwr_i_lo": pwr_i_lo,
+        "pwr_i_hi": pwr_i_hi,
+    }
+
+
+MWL_LAMS_NM: Tuple[float, ...] = tuple(b[0] for b in BANDS_NM)      # nominal wavelengths (mono_opacity.py)
+_CIE_VIS_SLICE = slice(1, 8)                                       # the 7 visible bands, 380..650 nm
+
+
+def _cie_cmf(lam_nm) -> np.ndarray:
+    """CIE 1931 2-deg colour matching functions (3, n): the multi-lobe fit of Wyman, Sloan & Shirley (2013)."""
+    lam = np.asarray(lam_nm, dtype=np.float64)
+
+    def g(mu, s1, s2):
+        return np.exp(-0.5 * ((lam - mu) / np.where(lam < mu, s1, s2)) ** 2)
+
+    return np.array([1.056 * g(599.8, 37.9, 31.0) + 0.362 * g(442.0, 16.0, 26.7) - 0.065 * g(501.1, 20.4, 26.2),
+                     0.821 * g(568.8, 46.9, 40.5) + 0.286 * g(530.9, 16.3, 31.1),
+                     1.217 * g(437.0, 11.8, 36.0) + 0.681 * g(459.0, 26.0, 13.8)])
+
+
+def _cie_band_weights() -> np.ndarray:
+    """(7, 3) integrals of the colour matching functions over the visible bands [nm]; the first and the last band
+    also take the faint ends of the visible range (360-365 and 675-780 nm)."""
+    edges = [360.0] + [b[2] for b in BANDS_NM[1:7]] + [780.0]
+    out = []
+    for lo, hi in zip(edges[:-1], edges[1:]):
+        lam = np.arange(lo, hi, 0.5) + 0.25
+        out.append(0.5 * _cie_cmf(lam).sum(axis=1))
+    return np.array(out)
+
+
+_CIE_W7 = _cie_band_weights()
+_XYZ_TO_SRGB = np.array([
+    [ 3.2406, -1.5372, -0.4986],
+    [-0.9689,  1.8758,  0.0415],
+    [ 0.0557, -0.2040,  1.0570],
+], dtype=np.float64)
+
+
+def _mono_intensities_dev(xp, T, chi0, H_top, dz: np.ndarray, lams_nm: Sequence[float], nsub: int = 4):
+    """Vertical emergent intensities (nlam, nx, ny) of B_lambda at lams_nm, all with the extinction chi0 [cm^-1]
+    (nz, nx, ny), and horizontal-mean contribution functions (nlam, nz), with adaptive vertical sub-stepping (up to nsub steps where |d ln chi| or |d ln T| is large).
+    Dispatches to GPU CUDA, Numba CPU, or vectorized NumPy fallback."""
+    from .backend import to_numpy
+    from .gpu_ops import is_cupy
+
+    H_P, C_L, K_B = 6.62607015e-27, 2.99792458e10, 1.380649e-16
+    lams = np.asarray(lams_nm, dtype=np.float64)
+    lam_cm = lams * 1.0e-7
+    hnu_k = (H_P * C_L / lam_cm) / K_B
+    b_pref = 2.0 * H_P * C_L * C_L / (lam_cm ** 5)
+    op_fac = np.ones(len(lams), dtype=np.float64)
+    dz_a = np.ascontiguousarray(dz, dtype=np.float64)
+    ns = max(int(nsub), 1)
+
+    if is_cupy(xp):
+        from .gpu_rt import mono_intensities as gpu_mono
+        return gpu_mono(T, chi0, H_top, dz_a, hnu_k, b_pref, op_fac, nsub=ns)
+
+    T_h = np.ascontiguousarray(to_numpy(T), dtype=np.float64)
+    c0_h = np.ascontiguousarray(to_numpy(chi0), dtype=np.float64)
+    Ht_h = np.ascontiguousarray(to_numpy(H_top), dtype=np.float64)
+
+    from .cpu_numba import available as numba_ok, mono_intensities as cpu_mono
+    if numba_ok():
+        return cpu_mono(T_h, c0_h, Ht_h, dz_a, hnu_k, b_pref, op_fac, nsub=ns)
+
+    # Vectorized NumPy fallback with nsub vertical sub-steps in (ln T, ln chi)
+    nz_s, nx_, ny_ = T_h.shape
+    nlam = len(lams)
+    I_out = np.empty((nlam, nx_, ny_), dtype=np.float64)
+    cf_mean = np.zeros((nlam, nz_s), dtype=np.float64)
+    lnT = np.log(np.maximum(T_h, 500.0))
+    lnc0 = np.log(np.maximum(c0_h, 1e-300))
+    dt_cell = np.empty((nz_s - 1, nx_, ny_), dtype=np.float64)
+    for il in range(nlam):
+        hnk = float(hnu_k[il])
+        bp = float(b_pref[il])
+        of = float(op_fac[il])
+        ln_of = math.log(max(of, 1e-300))
+        q = np.zeros((nx_, ny_), dtype=np.float64)
+        for k in range(nz_s - 1):
+            lT0, lT1 = lnT[k], lnT[k + 1]
+            lc0, lc1 = lnc0[k] + ln_of, lnc0[k + 1] + ln_of
+            hsub = float(dz_a[k]) / float(ns)
+            B_prev = bp / np.expm1(np.clip(hnk * np.exp(-lT0), 1e-4, 200.0))
+            c_prev = np.exp(lc0)
+            dt_tot = np.zeros((nx_, ny_), dtype=np.float64)
+            for s in range(1, ns + 1):
+                f = float(s) / float(ns)
+                T_s = np.exp(lT0 + f * (lT1 - lT0))
+                c_s = np.exp(lc0 + f * (lc1 - lc0))
+                B_s = bp / np.expm1(np.clip(hnk / T_s, 1e-4, 200.0))
+                lr = (lc1 - lc0) / float(ns)
+                sm = np.abs(lr) < 1e-4
+                c_lm = np.where(sm, 0.5 * (c_prev + c_s) * (1.0 - lr * lr / 12.0),
+                                (c_s - c_prev) / np.where(sm, 1.0, lr))
+                dt_s = c_lm * hsub
+                dt_tot += dt_s
+                ex = np.exp(-dt_s)
+                phi = np.where(dt_s > 1e-6, -np.expm1(-dt_s) / np.maximum(dt_s, 1e-300), 1.0 - 0.5 * dt_s)
+                q = q * ex - (B_s - B_prev) * phi
+                B_prev, c_prev = B_s, c_s
+            dt_cell[k] = dt_tot
+        c_top = np.maximum(c0_h[-1] * of, 1e-300)
+        tt = c_top * Ht_h
+        B_top = bp / np.expm1(np.clip(hnk / np.maximum(T_h[-1], 500.0), 1e-4, 200.0))
+        I_out[il] = np.maximum(q * np.exp(-tt) + B_top, 0.0)
+        tau = np.empty((nz_s, nx_, ny_), dtype=np.float64)
+        tau[-1] = tt
+        tau[:-1] = tt[None] + np.cumsum(dt_cell[::-1], axis=0)[::-1]
+        B_all = bp / np.expm1(np.clip(hnk / np.maximum(T_h, 500.0), 1e-4, 200.0))
+        cf_mean[il] = np.mean(B_all * (c0_h * of) * np.exp(-np.minimum(tau, 80.0)), axis=(1, 2))
+    return I_out, cf_mean
+
+
+def _band_intensities(xp, mono, T, P, rho, H_top, dz: np.ndarray, nsub: int = 4):
+    """Vertical intensities (n_band, nx, ny) and mean contribution functions (n_band, nz) of the bands of
+    mono_opacity.BANDS_NM: the mean over the N_G opacity groups of each band."""
+    I_b = cf_b = None
+    for i, lam in enumerate(MWL_LAMS_NM):
+        for ig in range(N_G):
+            chi = mono.kappa(xp, i, ig, T, P) * rho
+            I1, cf1 = _mono_intensities_dev(xp, T, chi, H_top, dz, (lam,), nsub=nsub)
+            if I_b is None:
+                I_b = np.zeros((len(MWL_LAMS_NM),) + I1.shape[1:])
+                cf_b = np.zeros((len(MWL_LAMS_NM), cf1.shape[1]))
+            I_b[i] += I1[0] / N_G
+            cf_b[i] += cf1[0] / N_G
+    return I_b, cf_b
+
+
+def _cie_srgb_from_spectrum(I_vis: np.ndarray) -> np.ndarray:
+    """sRGB image (nx, ny, 3) of the 7 visible band intensities (7, nx, ny): CIE 1931 XYZ, the standard matrix (white
+    = D65) and the standard sRGB transfer curve. Every pixel has the hue and saturation of the star there. Brightness:
+    the average surface is shown close to full brightness; what is brighter approaches the maximum smoothly, so the
+    granules keep their structure, with less contrast than the intensity has. (Until 2026-12-23 it was scaled to the
+    brightest granules: the average surface then had half their light, and dim orange looks brown.)"""
+    XYZ = np.tensordot(I_vis, _CIE_W7, axes=([0], [0]))              # (nx, ny, 3)
+    rgb_lin = np.maximum(np.tensordot(XYZ, _XYZ_TO_SRGB.T, axes=([-1], [0])), 0.0)
+    m = np.maximum(np.max(rgb_lin, axis=-1, keepdims=True), 1e-300)
+    x = 1.2 * m / max(float(np.max(np.mean(rgb_lin, axis=(0, 1)))), 1e-300)         # brightness / average surface
+    u = np.clip(rgb_lin / m * x / (1.0 + x ** 4) ** 0.25, 0.0, 1.0)                 # f(average) = 0.90, f < 1
+    srgb = np.where(u <= 0.0031308, 12.92 * u, 1.055 * np.maximum(u, 1e-12) ** (1.0 / 2.4) - 0.055)
+    return np.clip(srgb, 0.0, 1.0).astype(np.float32)
+
+
+def _synth_diagnostic_lines_dev(xp, B, cc, eb, vw, vz, dz: np.ndarray, v_grid: np.ndarray,
+                                s_weak: float = 3.5, s_strong: float = 35.0):
+    """Synthesize weak + strong LTE vertical diagnostic lines and continuum on GPU, Numba CPU, or NumPy."""
+    from .backend import to_numpy
+    from .gpu_ops import is_cupy
+
+    if is_cupy(xp):
+        from .gpu_rt import synth_diagnostic_lines as gpu_synth
+        return gpu_synth(B, cc, eb, vw, vz, dz, v_grid, s_weak=s_weak, s_strong=s_strong)
+
+    B_h = np.ascontiguousarray(to_numpy(B), dtype=np.float64)
+    cc_h = np.ascontiguousarray(to_numpy(cc), dtype=np.float64)
+    eb_h = np.ascontiguousarray(to_numpy(eb), dtype=np.float64)
+    vw_h = np.ascontiguousarray(to_numpy(vw), dtype=np.float64)
+    vz_h = np.ascontiguousarray(to_numpy(vz), dtype=np.float64)
+    dz_h = np.ascontiguousarray(dz, dtype=np.float64)
+    vg_h = np.ascontiguousarray(v_grid, dtype=np.float64)
+
+    from .cpu_numba import available as numba_ok, synth_diagnostic_lines as cpu_synth
+    if numba_ok():
+        return cpu_synth(B_h, cc_h, eb_h, vw_h, vz_h, dz_h, vg_h, s_weak=s_weak, s_strong=s_strong)
+
+    # Pure-NumPy fallback
+    nz_s, nx_, ny_ = B_h.shape
+    nv = len(vg_h)
+    dz3 = dz_h[:, None, None]
+    dB_arr = np.diff(B_h, axis=0)
+    dt_c = 0.5 * (cc_h[:-1] + cc_h[1:]) * dz3
+    ec = np.exp(-dt_c)
+    phic = np.where(dt_c > 1e-6, -np.expm1(-dt_c) / np.maximum(dt_c, 1e-300), 1.0 - 0.5 * dt_c)
+    qc = np.zeros((nx_, ny_), dtype=np.float64)
+    for k in range(1, nz_s):
+        qc = qc * ec[k - 1] - dB_arr[k - 1] * phic[k - 1]
+    I_c = np.maximum(qc + B_h[-1], 0.0)
+
+    I_weak = np.empty((nv, nx_, ny_), dtype=np.float64)
+    I_strong = np.empty((nv, nx_, ny_), dtype=np.float64)
+    for iv, vv in enumerate(vg_h):
+        u = (float(vv) + vz_h) / vw_h
+        prof = np.exp(-np.minimum(u * u, 40.0))
+        cw = cc_h + s_weak * eb_h * prof
+        cs = cc_h + s_strong * eb_h * prof
+        dtw = 0.5 * (cw[:-1] + cw[1:]) * dz3
+        dts = 0.5 * (cs[:-1] + cs[1:]) * dz3
+        ew = np.exp(-dtw)
+        es = np.exp(-dts)
+        phiw = np.where(dtw > 1e-6, -np.expm1(-dtw) / np.maximum(dtw, 1e-300), 1.0 - 0.5 * dtw)
+        phis = np.where(dts > 1e-6, -np.expm1(-dts) / np.maximum(dts, 1e-300), 1.0 - 0.5 * dts)
+        qw = np.zeros((nx_, ny_), dtype=np.float64)
+        qs = np.zeros((nx_, ny_), dtype=np.float64)
+        for k in range(1, nz_s):
+            qw = qw * ew[k - 1] - dB_arr[k - 1] * phiw[k - 1]
+            qs = qs * es[k - 1] - dB_arr[k - 1] * phis[k - 1]
+        I_weak[iv] = np.maximum(qw + B_h[-1], 0.0)
+        I_strong[iv] = np.maximum(qs + B_h[-1], 0.0)
+    return I_weak, I_strong, I_c
+
+
+def _compute_bisector(v_arr: np.ndarray, prof_norm: np.ndarray, n_pts: int = 30) -> Tuple[np.ndarray, np.ndarray]:
+    """Compute spectral line bisector (v_bis, flux_levels) from core + 0.03 up to 0.94."""
+    i_min = int(np.argmin(prof_norm))
+    f_min = float(prof_norm[i_min])
+    f_hi = min(0.95, float(min(prof_norm[0], prof_norm[-1])) - 0.02)
+    if f_hi <= f_min + 0.05 or i_min <= 0 or i_min >= len(v_arr) - 1:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+    levels = np.linspace(f_min + 0.03, f_hi, n_pts)
+    v_l, f_l = v_arr[:i_min + 1][::-1], prof_norm[:i_min + 1][::-1]
+    v_r, f_r = v_arr[i_min:], prof_norm[i_min:]
+    return 0.5 * (np.interp(levels, f_l, v_l) + np.interp(levels, f_r, v_r)), levels
+
+
+def _raycast_volume_fast(vol_a: np.ndarray, vol_b: np.ndarray, mode: str, z0_frac: float,
+                         W: int = 480, H: int = 400, n_steps: int = 128,
+                         elev_deg: float = 24.0, azim_deg: float = -52.0):
+    """Fast front-to-back 3D volume ray-caster (uses compiled Numba @njit with trilinear sampling and early ray
+    termination when available; falls back to an optimized active-ray float32 NumPy loop)."""
+    el, az = math.radians(elev_deg), math.radians(azim_deg)
+    cam_pos = np.array([math.cos(el) * math.cos(az), math.cos(el) * math.sin(az), math.sin(el)], dtype=np.float64)
+    fwd = -cam_pos
+    right = np.cross(fwd, np.array([0.0, 0.0, 1.0]))
+    right /= np.linalg.norm(right)
+    up = np.cross(right, fwd)
+    up /= np.linalg.norm(up)
+
+    aspect = np.array([1.0, 1.0, 0.72], dtype=np.float64)
+    half = 0.5 * aspect
+    u_lin = np.linspace(-0.88, 0.88, W)
+    v_lin = np.linspace(-0.74, 0.74, H)
+    bg = (14.0 / 255.0, 17.0 / 255.0, 23.0 / 255.0)
+    mode_int = 0 if mode == "plumes" else 1
+
+    from .cpu_numba import available as numba_ok, raycast_volume as nb_raycast
+    if numba_ok():
+        rgb = nb_raycast(vol_a, vol_b, mode_int, float(z0_frac), W, H, n_steps, right, up, fwd, aspect,
+                         float(u_lin[0]), float(u_lin[1] - u_lin[0]), float(v_lin[0]), float(v_lin[1] - v_lin[0]), bg)
+    else:
+        UU, VV = np.meshgrid(u_lin, v_lin)
+        ro = UU[..., None] * right + VV[..., None] * up - 1.5 * fwd
+        inv_d = np.where(np.abs(fwd) > 1e-12, 1.0 / np.where(np.abs(fwd) > 1e-12, fwd, 1.0), 1e12)
+        t1, t2 = (-half - ro) * inv_d, (half - ro) * inv_d
+        tmin = np.max(np.minimum(t1, t2), axis=-1)
+        tmax = np.min(np.maximum(t1, t2), axis=-1)
+        hit_y, hit_x = np.where(tmax > tmin)
+        ro_h = ro[hit_y, hit_x].astype(np.float32)
+        t0_h = tmin[hit_y, hit_x].astype(np.float32)
+        dt_h = ((tmax[hit_y, hit_x] - tmin[hit_y, hit_x]) / n_steps).astype(np.float32)
+        fwd_f = fwd.astype(np.float32)
+        half_f = half.astype(np.float32)
+        inv_a = (1.0 / aspect).astype(np.float32)
+        nz_u, nx_u, ny_u = vol_a.shape
+        r_h = np.zeros(len(hit_y), dtype=np.float32)
+        g_h = np.zeros(len(hit_y), dtype=np.float32)
+        b_h = np.zeros(len(hit_y), dtype=np.float32)
+        tr_h = np.ones(len(hit_y), dtype=np.float32)
+        act = np.arange(len(hit_y), dtype=np.int64)
+        for s in range(n_steps):
+            if act.size == 0:
+                break
+            ts = t0_h[act] + (s + 0.5) * dt_h[act]
+            fx = (ro_h[act, 0] + ts * fwd_f[0] + half_f[0]) * inv_a[0]
+            fy = (ro_h[act, 1] + ts * fwd_f[1] + half_f[1]) * inv_a[1]
+            fz = (ro_h[act, 2] + ts * fwd_f[2] + half_f[2]) * inv_a[2]
+            ix = np.clip((fx * (nx_u - 1) + 0.5).astype(np.int32), 0, nx_u - 1)
+            iy = np.clip((fy * (ny_u - 1) + 0.5).astype(np.int32), 0, ny_u - 1)
+            iz = np.clip((fz * (nz_u - 1) + 0.5).astype(np.int32), 0, nz_u - 1)
+            va, vb = vol_a[iz, ix, iy], vol_b[iz, ix, iy]
+            if mode_int == 0:
+                cold = np.clip((-va - 0.85) / 2.2, 0.0, 1.0) * np.clip((-vb - 0.3) / 4.0, 0.0, 1.0)
+                hot = (np.clip((va - 0.65) / 1.8, 0.0, 1.0) * np.clip((vb - 0.5) / 4.5, 0.0, 1.0)
+                       * (fz < z0_frac + 0.05))
+                surf = np.exp(-((fz - z0_frac) / 0.012) ** 2) * 0.08
+                a_c, a_h = (cold ** 1.35) * 0.24, (hot ** 1.5) * 0.09
+                alpha = np.clip(a_c + a_h + surf, 0.0, 0.95)
+                inv_den = 1.0 / np.maximum(a_c + a_h + surf, 1e-6)
+                cr = (a_c * (0.10 + 0.35 * cold) + a_h * 1.00 + surf * 0.90) * inv_den
+                cg = (a_c * (0.68 + 0.30 * cold) + a_h * 0.52 + surf * 0.75) * inv_den
+                cb = (a_c * 1.00 + a_h * 0.14 + surf * 0.50) * inv_den
+            else:
+                vort = np.clip((va - 1.6) / 3.2, 0.0, 1.0)
+                shk = np.clip((vb - 1.10) / 1.4, 0.0, 1.0)
+                a_v, a_s = (vort ** 1.45) * 0.19, (shk ** 1.35) * 0.28
+                alpha = np.clip(a_v + a_s, 0.0, 0.95)
+                inv_den = 1.0 / np.maximum(a_v + a_s, 1e-6)
+                cr = (a_v * (0.65 + 0.35 * vort) + a_s * 1.00) * inv_den
+                cg = (a_v * (0.25 + 0.55 * vort) + a_s * (0.22 + 0.55 * shk)) * inv_den
+                cb = (a_v * (0.98 - 0.30 * vort) + a_s * 0.18) * inv_den
+            w = tr_h[act] * alpha
+            r_h[act] += w * cr
+            g_h[act] += w * cg
+            b_h[act] += w * cb
+            tr_h[act] *= (1.0 - alpha)
+            if (s & 7) == 7:
+                act = act[tr_h[act] > 0.015]
+        rgb = np.empty((H, W, 3), dtype=np.float32)
+        rgb[..., 0], rgb[..., 1], rgb[..., 2] = bg[0], bg[1], bg[2]
+        rgb[hit_y, hit_x, 0] = np.clip(r_h + tr_h * bg[0], 0.0, 1.0)
+        rgb[hit_y, hit_x, 1] = np.clip(g_h + tr_h * bg[1], 0.0, 1.0)
+        rgb[hit_y, hit_x, 2] = np.clip(b_h + tr_h * bg[2], 0.0, 1.0)
+
+    def proj(pts3):
+        pts3 = np.asarray(pts3, dtype=np.float64)
+        px = (pts3 @ right - u_lin[0]) / (u_lin[-1] - u_lin[0]) * (W - 1)
+        py = (pts3 @ up - v_lin[0]) / (v_lin[-1] - v_lin[0]) * (H - 1)
+        return px, py
+
+    return rgb, proj, half
+
+
 CLV_MUS_CURVE: Tuple[float, ...] = (1.0, 0.85, 0.70, 0.55, 0.40, 0.30, 0.20, 0.12)
 CLV_MUS_IMG: Tuple[float, ...] = (1.0, 0.70, 0.40, 0.20)
 
 
-def clv_1d_reference(ref, mus: Sequence[float] = CLV_MUS_CURVE) -> np.ndarray:
-    """Bolometric 1D center-to-limb darkening curve I(mu) / I(1) from the 1D reference model."""
-    o = np.argsort(np.asarray(ref.log_tau_ross, dtype=np.float64))
-    tau_r = 10.0 ** np.asarray(ref.log_tau_ross, dtype=np.float64)[o]
-    B_r = 5.670374419e-5 / math.pi * np.asarray(ref.T, dtype=np.float64)[o] ** 4
-    dt = np.diff(tau_r)
-    t_mid = 0.5 * (tau_r[:-1] + tau_r[1:])
-    b_mid = 0.5 * (B_r[:-1] + B_r[1:])
-    out = np.array([float(np.sum(b_mid * np.exp(-t_mid / m) * (dt / m))) for m in mus], dtype=np.float64)
+def clv_1d_reference(ref, opa, mus: Sequence[float] = CLV_MUS_CURVE, substeps: int = 0) -> np.ndarray:
+    """Bolometric center-to-limb darkening I(mu) / I(1) of the 1D reference model, with the opacity bins, source
+    functions and ray solution of the 3D curve (one plane-parallel column), so that the two differ only by the
+    structure. (Until 2026-12-22 the grey integral of sigma T^4 / pi over tau_Ross, which mixed grey against binned
+    opacities into the comparison.) opa: the run's BinnedOpacity (host arrays); substeps: rt_substeps of a run with
+    rt_ray_sampling = "lookup" (ray_tables.py), 0 for "linear"."""
+    o = np.argsort(np.asarray(ref.z, dtype=np.float64))
+    z, T, P, rho = (np.asarray(a, dtype=np.float64)[o] for a in (ref.z, ref.T, ref.P_gas, ref.rho))
+    chi = np.asarray(opa.kappa(np, T, P)) * rho                    # (n_bin, nz) [1/cm]
+    S = np.asarray(opa.planck(np, T))
+    g_top = 10.0 ** float(ref.logg) * (float(ref.R1) / (float(ref.R1) + z[-1])) ** 2
+    tau_top = chi[:, -1] * P[-1] / (rho[-1] * g_top)
+    chi, S, tau_top = chi[:, :, None, None], S[:, :, None, None], tau_top[:, None, None]
+    ray = None
+    if substeps > 0:
+        from .ray_tables import RayTables
+        ray = RayTables(np, opa, substeps).set_state(*(a[:, None, None] for a in (T, P, rho)), chi, tau_top)
+    out = np.array([float(_oblique_intensity_numpy(np, chi, S, tau_top, z, 1.0, 1.0, float(m), ray=ray)[0, 0])
+                    for m in mus], dtype=np.float64)
     return out / max(out[0], 1e-300)
 
 
@@ -400,11 +777,14 @@ def _shift_plane_dev(xp, arr, sx: float, sy: float):
 
 
 def _oblique_intensities_dev(xp, chi, S, tau_top, z: np.ndarray, dx: float, dy: float,
-                             mus: np.ndarray, phi: float = 0.35) -> np.ndarray:
-    """Bolometric emergent intensities (n_mu, nx, ny) along inclined rays (mus, phi).
+                             mus: np.ndarray, phi: float = 0.35, ray=None) -> np.ndarray:
+    """Bolometric emergent intensities (n_mu, nx, ny) along inclined rays (mus, phi), each pixel at the point where its
+    ray crosses z = 0, so the granules of all mu line up (until 2026-12-22 where it crossed the bottom of the box).
 
     Uses the fused CUDA kernel (``gpu_rt.oblique_intensities``) on GPU, the multi-core Numba kernel
-    (``cpu_numba.oblique_intensities``) on CPU when available, and falls back to the NumPy layer-by-layer loop."""
+    (``cpu_numba.oblique_intensities``) on CPU when available, and falls back to the NumPy layer-by-layer loop.
+    ray: ray_tables.RayTables with the state of the gas (rt_ray_sampling = "lookup": T, P, rho interpolated to the ray,
+    tables looked up there, sub-steps); None = chi and S interpolated in the logarithm, one step per level interval."""
     from .gpu_ops import is_cupy
 
     mus_a = np.asarray(mus, dtype=np.float64)
@@ -414,31 +794,54 @@ def _oblique_intensities_dev(xp, chi, S, tau_top, z: np.ndarray, dx: float, dy: 
     if len(z) >= 2:
         if is_cupy(xp):
             from .gpu_rt import oblique_intensities as gpu_oblique
-            return gpu_oblique(chi, S, tau_top, z, dx, dy, mus_a, phi=phi)
+            return gpu_oblique(chi, S, tau_top, z, dx, dy, mus_a, phi=phi, ray=ray)
         from .cpu_numba import available as numba_ok, oblique_intensities as cpu_oblique
         if numba_ok():
-            return cpu_oblique(chi, S, tau_top, z, dx, dy, mus_a, phi=phi)
+            return cpu_oblique(chi, S, tau_top, z, dx, dy, mus_a, phi=phi, ray=ray)
 
-    return np.stack([_oblique_intensity_numpy(xp, chi, S, tau_top, z, dx, dy, float(m), phi=phi)
+    return np.stack([_oblique_intensity_numpy(xp, chi, S, tau_top, z, dx, dy, float(m), phi=phi, ray=ray)
                      for m in mus_a], axis=0)
 
 
+def _shift_log_dev(xp, arr, sx: float, sy: float):
+    """_shift_plane_dev in the logarithm, for the chi and S of inclined rays: the opacities of neighbouring columns
+    differ by orders of magnitude, and mixed linearly a 2% share of a hot column makes a cool one many times more
+    opaque: <I> jumped down by 2% from mu = 1 to 0.999 and by 13% to 0.85 in a 32^2 Sun (until 2026-12-22)."""
+    return xp.exp(_shift_plane_dev(xp, xp.log(xp.maximum(arr, 1e-300)), sx, sy))
+
+
 def _oblique_intensity_numpy(xp, chi, S, tau_top, z: np.ndarray, dx: float, dy: float,
-                             mu: float, phi: float = 0.35) -> np.ndarray:
+                             mu: float, phi: float = 0.35, ray=None) -> np.ndarray:
     """Fallback bolometric emergent intensity along one inclined ray (mu, phi), streamed layer-by-layer on xp."""
     from .backend import to_numpy
     from .rt import _log_mean
 
     nz = len(z)
     tan_t = math.sqrt(max(1.0 - mu * mu, 0.0)) / mu
-    dx_s = (z - float(z[0])) * tan_t * math.cos(phi) / dx
-    dy_s = (z - float(z[0])) * tan_t * math.sin(phi) / dy
+    zc = z - min(max(0.0, float(z[0])), float(z[-1]))        # pixel = where the ray crosses z = 0 (the surface)
+    dx_s = zc * tan_t * math.cos(phi) / dx
+    dy_s = zc * tan_t * math.sin(phi) / dy
     dz_step = np.diff(z) / mu
 
-    c0 = _shift_plane_dev(xp, chi[:, 0], float(dx_s[0]), float(dy_s[0]))
-    s0 = _shift_plane_dev(xp, S[:, 0], float(dx_s[0]), float(dy_s[0]))
-    c1 = _shift_plane_dev(xp, chi[:, 1], float(dx_s[1]), float(dy_s[1]))
-    s1 = _shift_plane_dev(xp, S[:, 1], float(dx_s[1]), float(dy_s[1]))
+    if ray is not None:                                    # tables looked up on the ray, sub-steps (ray_tables.py)
+        def pt(k):
+            return ray.point(*(_shift_plane_dev(xp, a[k], float(dx_s[k]), float(dy_s[k])) for a in (ray.LT, ray.LP, ray.LR)))
+        A = pt(0)
+        q = None
+        for k in range(1, nz):
+            B = pt(k)
+            E, up, _, tau = ray.compose(A, B, 0.0, float(dz_step[k - 1]))
+            if q is None:
+                q = xp.maximum(-(B[5] - A[5]) / xp.maximum(tau, 1.0), -A[5])
+            q = q * E - up
+            A = B
+        tt = xp.exp(A[3]) * _shift_plane_dev(xp, ray.H, float(dx_s[-1]), float(dy_s[-1])) / mu
+        return np.asarray(to_numpy(xp.sum(xp.maximum(A[5] + q * xp.exp(-tt), 0.0), axis=0)), dtype=np.float64)
+
+    c0 = _shift_log_dev(xp, chi[:, 0], float(dx_s[0]), float(dy_s[0]))
+    s0 = _shift_log_dev(xp, S[:, 0], float(dx_s[0]), float(dy_s[0]))
+    c1 = _shift_log_dev(xp, chi[:, 1], float(dx_s[1]), float(dy_s[1]))
+    s1 = _shift_log_dev(xp, S[:, 1], float(dx_s[1]), float(dy_s[1]))
     dt0 = _log_mean(xp, c0, c1) * float(dz_step[0])
     q = xp.maximum(-(s1 - s0) / xp.maximum(dt0, 1.0), -s0)
 
@@ -448,15 +851,15 @@ def _oblique_intensity_numpy(xp, chi, S, tau_top, z: np.ndarray, dx: float, dy: 
             c_cur, s_cur = c1, s1
             dt = dt0
         else:
-            c_cur = _shift_plane_dev(xp, chi[:, k], float(dx_s[k]), float(dy_s[k]))
-            s_cur = _shift_plane_dev(xp, S[:, k], float(dx_s[k]), float(dy_s[k]))
+            c_cur = _shift_log_dev(xp, chi[:, k], float(dx_s[k]), float(dy_s[k]))
+            s_cur = _shift_log_dev(xp, S[:, k], float(dx_s[k]), float(dy_s[k]))
             dt = _log_mean(xp, c_prev, c_cur) * float(dz_step[k - 1])
         ex = xp.exp(-dt)
         phi_e = xp.where(dt > 1e-6, -xp.expm1(-dt) / xp.maximum(dt, 1e-300), 1.0 - 0.5 * dt)
         q = q * ex - (s_cur - s_prev) * phi_e
         c_prev, s_prev = c_cur, s_cur
 
-    tt_s = _shift_plane_dev(xp, tau_top, float(dx_s[-1]), float(dy_s[-1])) / mu
+    tt_s = _shift_log_dev(xp, tau_top, float(dx_s[-1]), float(dy_s[-1])) / mu
     I_b = s_prev + q * xp.exp(-tt_s)
     return np.asarray(to_numpy(xp.sum(xp.maximum(I_b, 0.0), axis=0)), dtype=np.float64)
 
@@ -490,11 +893,19 @@ def extract_extra_frame_data(
     ref_clv: Optional[np.ndarray] = None,
     k_surf: int = 0,
     need_tau_xz: bool = True,
+    mu_curv: Optional[float] = None,
+    ray=None,
+    axis_limits: Optional[Dict[str, object]] = None,
+    g_z: Optional[np.ndarray] = None,
+    dz: Optional[np.ndarray] = None,
+    teff_in: float = 5777.0,
+    F_top_r1: Optional[float] = None,
+    mono_opa=None,
 ) -> Dict[str, object]:
     """Extract compact host-NumPy payloads for enabled extra movies + tau_xz in one pass over log_tau_3d.
 
     Only computes fields required by plots present in ``enabled``; transfers only compact 2D slices and 1D/2D
-    histograms to the host / FrameWriter workers.
+    histograms to the host / FrameWriter workers. mono_opa: mono_opacity.MonoOpacity (needed for multi_wavelength).
     """
     from .backend import to_numpy
 
@@ -504,7 +915,9 @@ def extract_extra_frame_data(
     nz, nx, ny = T.shape
 
     need_lt = bool(need_tau_xz or (en & {"tomography", "cutaway3d", "T_tau_phase",
-                                         "shocks_vorticity", "power_spectrum", "radiative_engine"}))
+                                         "shocks_vorticity", "power_spectrum", "radiative_engine",
+                                         "convection_budget", "spectral_line", "waves_stability",
+                                         "granule_census", "multi_wavelength", "mlt_thermo"}))
     lt3d = sampler.log_tau_3d(rho, T, P, chi, S) if need_lt else None
     tau_xz = 10.0 ** np.asarray(to_numpy(lt3d[:, :, 0]), dtype=np.float64) if lt3d is not None else None
     out: Dict[str, object] = {"tau_xz": tau_xz}
@@ -527,7 +940,8 @@ def extract_extra_frame_data(
                 vz_tau1 = vz_s
         out["tomo"] = tomo_slices
 
-    if lt3d is not None and z_tau1_mm is None and (en & {"cutaway3d", "shocks_vorticity", "radiative_engine"}):
+    if lt3d is not None and z_tau1_mm is None and (en & {"cutaway3d", "shocks_vorticity", "radiative_engine",
+                                                        "convection_budget", "waves_stability", "mlt_thermo"}):
         z_tau1_mm = np.asarray(to_numpy(_z_on_tau_dev(xp, lt3d, sampler.z_d, 0.0)), dtype=np.float64) / MM
 
     # 2. 3D cutaway box faces + tau=1 relief
@@ -602,7 +1016,7 @@ def extract_extra_frame_data(
         img_set = set(CLV_MUS_IMG)
         oblique_idx = [idx for idx, m in enumerate(mus_c) if abs(m - 1.0) >= 1e-9]
         oblique_imgs = _oblique_intensities_dev(
-            xp, chi, S, tau_top, z, dx, dy, mus_c[oblique_idx], phi=0.35) if oblique_idx else None
+            xp, chi, S, tau_top, z, dx, dy, mus_c[oblique_idx], phi=0.35, ray=ray) if oblique_idx else None
         oblique_map = {idx: oblique_imgs[k] for k, idx in enumerate(oblique_idx)}
         I_means = np.empty(len(mus_c), dtype=np.float64)
         I_stds = np.empty(len(mus_c), dtype=np.float64)
@@ -625,6 +1039,7 @@ def extract_extra_frame_data(
             "I_stds": I_stds,
             "contrasts": contrasts,
             "I1d_curve": None if ref_clv is None else np.asarray(ref_clv, dtype=np.float64),
+            "mu_curv": mu_curv,        # below it the curvature of the star matters (the rays are plane-parallel)
         }
 
     # 5. Shocks, Mach number, intergranular vorticity & turbulent pressure
@@ -667,6 +1082,8 @@ def extract_extra_frame_data(
             "m_max": m_max,
             "pt_pg": pt_pg,
             "pt_iso": pt_iso,
+            "ma_lim": None if axis_limits is None else axis_limits.get("ma_lim"),
+            "pt_lim": None if axis_limits is None else axis_limits.get("pt_lim"),
         }
 
     # 6. Granulation power spectra, scale vs. depth & upflow/downflow statistics
@@ -707,6 +1124,20 @@ def extract_extra_frame_data(
         f_up = 100.0 * np.asarray(to_numpy(xp.mean(vz > 0.0, axis=(1, 2))), dtype=np.float64)
         if vz_tau1 is None:
             vz_tau1 = np.asarray(to_numpy(_slice_on_tau_dev(xp, lt3d, vz, 0.0)), dtype=np.float64) / 1e5
+        v_fl = vz_tau1.ravel()
+        i_fl = I_rel.ravel()
+        v_lim_p = (float(axis_limits.get("vz_lim", 12.0)) if axis_limits
+                   else max(float(np.percentile(np.abs(v_fl), 99.0)), 4.0))
+        i_lo_p = float(axis_limits.get("pwr_i_lo", 0.40)) if axis_limits else float(np.percentile(i_fl, 0.5))
+        i_hi_p = float(axis_limits.get("pwr_i_hi", 1.60)) if axis_limits else float(np.percentile(i_fl, 99.5))
+        H2, xe, ye = np.histogram2d(v_fl, i_fl, bins=(64, 64), range=[[-v_lim_p, v_lim_p], [i_lo_p, i_hi_p]])
+        H2n = H2 / max(float(np.max(H2)), 1.0)
+        quads = (
+            100.0 * float(np.mean((v_fl > 0.0) & (i_fl > 1.0))),   # bright upflows
+            100.0 * float(np.mean((v_fl < 0.0) & (i_fl > 1.0))),   # bright downflows
+            100.0 * float(np.mean((v_fl < 0.0) & (i_fl < 1.0))),   # dark lanes
+            100.0 * float(np.mean((v_fl > 0.0) & (i_fl < 1.0))),   # dark upflows
+        )
         out["power_spectrum"] = {
             "k_cen": k_cen,
             "P_I": P_I,
@@ -714,6 +1145,11 @@ def extract_extra_frame_data(
             "E_kz": E_kz.astype(np.float32),
             "f_up": f_up,
             "vz_tau1": vz_tau1,
+            "vz_lim": None if axis_limits is None else axis_limits.get("vz_lim"),
+            "H2n": H2n.astype(np.float32),
+            "xe": xe,
+            "ye": ye,
+            "quads": quads,
         }
 
     # 7. Radiative cooling/heating engine, specific entropy & electron-density ionization front
@@ -742,6 +1178,426 @@ def extract_extra_frame_data(
             "s_xz": s_xz,
             "ne_xz": ne_xz,
             "z_tau1_xz": z_tau1_mm[:, 0],
+        }
+
+    # 8. Convective energy transport, buoyancy work & vertical flux budget
+    if "convection_budget" in en and lt3d is not None and z is not None:
+        F_star = 5.670374419e-5 * float(teff_in) ** 4
+        h_spec = e + P / xp.maximum(rho, 1e-300)
+        h_mean = xp.mean(h_spec, axis=(1, 2), keepdims=True)
+        rho_mean = xp.mean(rho, axis=(1, 2), keepdims=True)
+        v2_c = vx * vx + vy * vy + vz * vz
+        fe_3d = rho * vz * (h_spec - h_mean)
+        fk_3d = 0.5 * rho * v2_c * vz
+        gz_arr = (np.asarray(g_z, dtype=np.float64) if g_z is not None
+                  else np.full(nz, 27400.0, dtype=np.float64))
+        gz_d = xp.asarray(gz_arr)[:, None, None]
+        wb_xz = np.asarray(to_numpy((-gz_d * vz * (rho - rho_mean))[:, :, 0]), dtype=np.float64)
+        fe_xz = np.asarray(to_numpy(fe_3d[:, :, 0]), dtype=np.float64) / F_star
+        F_enth_prof = np.asarray(to_numpy(xp.mean(fe_3d, axis=(1, 2))), dtype=np.float64) / F_star
+        F_kin_prof = np.asarray(to_numpy(xp.mean(fk_3d, axis=(1, 2))), dtype=np.float64) / F_star
+        if Q_rad is not None:
+            dz_v = np.asarray(dz, dtype=np.float64) if dz is not None else np.gradient(z)
+            Qm = np.asarray(to_numpy(xp.mean(Q_rad, axis=(1, 2))), dtype=np.float64)
+            qdz = Qm * dz_v
+            above = np.cumsum(qdz[::-1])[::-1] - qdz
+            ft_r1 = float(F_top_r1) if (F_top_r1 is not None and math.isfinite(F_top_r1)) else F_star
+            F_rad_prof = (ft_r1 + above + 0.5 * qdz - 0.5 * qdz[-1]) / F_star
+        else:
+            F_rad_prof = np.full(nz, np.nan, dtype=np.float64)
+        hp_cm = float(axis_limits.get("Hp_cm", 1.5e7)) if axis_limits else 1.5e7
+        z_sub = max(-1.5 * hp_cm, 0.45 * float(z[0]))
+        k_sub = int(np.argmin(np.abs(z - z_sub)))
+        fkin_map = np.asarray(to_numpy(fk_3d[k_sub]), dtype=np.float64) / F_star
+        out["convection_budget"] = {
+            "fe_xz": fe_xz,
+            "wb_xz": wb_xz,
+            "fkin_map": fkin_map,
+            "z_sub_mm": float(z[k_sub]) / MM,
+            "z_tau1_xz": z_tau1_mm[:, 0],
+            "F_enth": F_enth_prof,
+            "F_kin": F_kin_prof,
+            "F_rad": F_rad_prof,
+            "flux_lo": None if axis_limits is None else axis_limits.get("flux_lo"),
+            "flux_hi": None if axis_limits is None else axis_limits.get("flux_hi"),
+        }
+
+    # 9. Synthetic 3D LTE spectral line profiles, C-shape bisector & Dopplergram
+    if "spectral_line" in en and lt3d is not None and z is not None and eos_tab is not None:
+        k_B = 1.380649e-16
+        m_Fe = 55.845 * 1.6735575e-24
+        h_nu_kB = (6.62607015e-27 * (2.99792458e10 / 550.0e-7)) / k_B
+        chi_ion_kB = (7.9024 * 1.602176634e-12) / k_B
+        chi_exc_kB = (3.0 * 1.602176634e-12) / k_B
+        # Restrict line synthesis to the active photosphere (median log tau <= 1.6)
+        lt_med = np.asarray(to_numpy(xp.median(lt3d, axis=(1, 2))), dtype=np.float64)
+        k_bot = max(0, int(np.argmin(np.abs(lt_med - 1.6))) - 2)
+        T_s = T[k_bot:]
+        rho_s = rho[k_bot:]
+        e_s = e[k_bot:]
+        vz_s = vz[k_bot:] / 1.0e5
+        cc_s = chi[0, k_bot:]
+        T_safe = xp.maximum(T_s, 500.0)
+        B550 = 1.0 / xp.expm1(xp.clip(h_nu_kB / T_safe, 1e-4, 200.0))
+        # Electron density lookup on host (eos_tab.electron_density) over active layers only
+        rho_sh = np.asarray(to_numpy(rho_s), dtype=np.float64)
+        e_sh = np.asarray(to_numpy(e_s), dtype=np.float64)
+        ne_sh = eos_tab.electron_density(rho_sh, e_sh)
+        if ne_sh is None:
+            ne_s = xp.maximum(P[k_bot:] / (k_B * T_safe) * 1.0e-4, 1.0)
+        else:
+            ne_s = xp.maximum(xp.asarray(ne_sh), 1.0)
+        Pe_s = ne_s * k_B * T_safe
+        saha = (0.666 * (T_safe ** 2.5) / xp.maximum(Pe_s, 1e-10)) * xp.exp(-chi_ion_kB / T_safe)
+        f_FeI = 1.0 / (1.0 + saha)
+        v_D = xp.sqrt(2.0 * k_B * T_safe / m_Fe) / 1.0e5
+        vw_s = xp.sqrt(v_D * v_D + 0.36)
+        eta_shape = (rho_s * f_FeI * xp.exp(-chi_exc_kB / T_safe)) / xp.maximum(v_D, 0.2)
+        k_m = max(0, min(k_surf - k_bot, int(T_s.shape[0]) - 1))
+        norm_eta = float(to_numpy(xp.median(cc_s[k_m] / xp.maximum(eta_shape[k_m], 1e-300))))
+        eb_s = eta_shape * norm_eta
+        spec_v_lim = float(axis_limits.get("spec_v_lim", 16.0)) if axis_limits else 16.0
+        v_grid = np.linspace(-spec_v_lim, spec_v_lim, 73, dtype=np.float64)
+        dz_s = np.diff(z[k_bot:])
+
+        Iv_w, Iv_s, Ic_3d = _synth_diagnostic_lines_dev(xp, B550, cc_s, eb_s, vw_s, vz_s, dz_s, v_grid, 3.5, 35.0)
+        # 1D horizontally averaged static atmosphere reference (tiny 1x1 column)
+        T1 = np.asarray(to_numpy(xp.mean(T_safe, axis=(1, 2))), dtype=np.float64)[:, None, None]
+        B1 = 1.0 / np.expm1(np.clip(h_nu_kB / T1, 1e-4, 200.0))
+        cc1 = np.exp(np.asarray(to_numpy(xp.mean(xp.log(xp.maximum(cc_s, 1e-300)), axis=(1, 2))), dtype=np.float64))[:, None, None]
+        eb1 = np.exp(np.asarray(to_numpy(xp.mean(xp.log(xp.maximum(eb_s, 1e-300)), axis=(1, 2))), dtype=np.float64))[:, None, None]
+        vw1 = np.asarray(to_numpy(xp.mean(vw_s, axis=(1, 2))), dtype=np.float64)[:, None, None]
+        _, Iv_s1, Ic_1d = _synth_diagnostic_lines_dev(np, B1, cc1, eb1, vw1, np.zeros_like(T1), dz_s, v_grid, 3.5, 35.0)
+
+        Ic_mean = max(float(np.mean(Ic_3d)), 1e-300)
+        prof_weak = np.mean(Iv_w, axis=(1, 2)) / Ic_mean
+        prof_strong = np.mean(Iv_s, axis=(1, 2)) / Ic_mean
+        prof_1d = Iv_s1[:, 0, 0] / max(float(Ic_1d[0, 0]), 1e-300)
+        vb_w, fb_w = _compute_bisector(v_grid, prof_weak)
+        vb_s, fb_s = _compute_bisector(v_grid, prof_strong)
+
+        # Parabolic sub-bin minimum per (x, y) pixel for line-core Dopplergram
+        i_min = np.argmin(Iv_s, axis=0)
+        ic_m = np.clip(i_min, 1, len(v_grid) - 2)
+        ym1 = np.take_along_axis(Iv_s, (ic_m - 1)[None], axis=0)[0]
+        y0 = np.take_along_axis(Iv_s, ic_m[None], axis=0)[0]
+        yp1 = np.take_along_axis(Iv_s, (ic_m + 1)[None], axis=0)[0]
+        den_p = ym1 - 2.0 * y0 + yp1
+        sh_p = np.where(np.abs(den_p) > 1e-30, 0.5 * (ym1 - yp1) / den_p, 0.0)
+        v_dopp = v_grid[ic_m] + np.clip(sh_p, -0.5, 0.5) * float(v_grid[1] - v_grid[0])
+
+        p85, p15 = np.percentile(Ic_3d, [85.0, 15.0])
+        m_gran = Ic_3d >= p85
+        m_lane = Ic_3d <= p15
+        prof_gran = (np.mean(Iv_s[:, m_gran], axis=1) / max(float(np.mean(Ic_3d[m_gran])), 1e-300)
+                     if np.any(m_gran) else prof_strong)
+        prof_lane = (np.mean(Iv_s[:, m_lane], axis=1) / max(float(np.mean(Ic_3d[m_lane])), 1e-300)
+                     if np.any(m_lane) else prof_strong)
+        out["spectral_line"] = {
+            "v_grid": v_grid,
+            "prof_weak": prof_weak,
+            "prof_strong": prof_strong,
+            "prof_1d": prof_1d,
+            "vb_weak": vb_w,
+            "fb_weak": fb_w,
+            "vb_strong": vb_s,
+            "fb_strong": fb_s,
+            "v_dopp": v_dopp.astype(np.float32),
+            "prof_gran": prof_gran,
+            "prof_lane": prof_lane,
+            "v_lim": spec_v_lim,
+            "bis_lo": None if axis_limits is None else axis_limits.get("bis_lo"),
+            "bis_hi": None if axis_limits is None else axis_limits.get("bis_hi"),
+        }
+
+    # 10. 3D volumetric subsurface plumes, vortex tubes & supersonic shocks (resampled to min(n, 96) uniform box)
+    if "plume_3d" in en and z is not None and dx > 0.0 and dy > 0.0 and eos_tab is not None:
+        n_uz = min(nz, 96)
+        n_ux = min(nx, 96)
+        n_uy = min(ny, 96)
+        zu = np.linspace(float(z[0]), float(z[-1]), n_uz)
+        idx_z = np.interp(zu, z, np.arange(nz))
+        k0_u = np.clip(np.floor(idx_z).astype(np.int64), 0, nz - 2)
+        fz_u = xp.asarray((idx_z - k0_u)[:, None, None])
+        k0_d = xp.asarray(k0_u)
+        ix_u = xp.asarray(np.round(np.linspace(0, nx - 1, n_ux)).astype(np.int64))
+        iy_u = xp.asarray(np.round(np.linspace(0, ny - 1, n_uy)).astype(np.int64))
+
+        def _vol_resample(a3):
+            az = (1.0 - fz_u) * a3[k0_d] + fz_u * a3[k0_d + 1]
+            return np.asarray(to_numpy(az[:, ix_u, :][:, :, iy_u]), dtype=np.float32)
+
+        # Entropy deficit standardized per layer (host EOS lookup on compact uniform grid)
+        rho_u = _vol_resample(rho).astype(np.float64)
+        e_u = _vol_resample(e).astype(np.float64)
+        if eos_tab.s is not None:
+            lr_e, le_e = eos_tab.lrho, eos_tab.le
+            ixe = np.clip((np.log10(np.maximum(rho_u, 1e-300)) - lr_e[0]) / (lr_e[1] - lr_e[0]), 0.0, len(lr_e) - 1.000001)
+            iye = np.clip((np.log10(np.maximum(e_u + eos_tab.e_off, 1.0)) - le_e[0]) / (le_e[1] - le_e[0]), 0.0, len(le_e) - 1.000001)
+            i0e, j0e = ixe.astype(np.int64), iye.astype(np.int64)
+            fxe, fye = ixe - i0e, iye - j0e
+            st_t = np.asarray(eos_tab.s, dtype=np.float64)
+            s_u = ((1.0 - fxe) * ((1.0 - fye) * st_t[i0e, j0e] + fye * st_t[i0e, j0e + 1])
+                   + fxe * ((1.0 - fye) * st_t[i0e + 1, j0e] + fye * st_t[i0e + 1, j0e + 1]))
+        else:
+            s_u = np.log(np.maximum(e_u, 1.0)) - (2.0 / 3.0) * np.log(np.maximum(rho_u, 1e-300))
+        s_m = np.mean(s_u, axis=(1, 2), keepdims=True)
+        s_sd = np.maximum(np.std(s_u, axis=(1, 2), keepdims=True), 1e-30)
+        ds_u = ((s_u - s_m) / s_sd).astype(np.float32)
+        vz_u = (_vol_resample(vz) / 1.0e5).astype(np.float32)
+
+        # 3D vorticity magnitude and Mach number on xp -> uniform box
+        dvz_dy = (xp.roll(vz, -1, axis=2) - xp.roll(vz, 1, axis=2)) / (2.0 * dy)
+        dvz_dx = (xp.roll(vz, -1, axis=1) - xp.roll(vz, 1, axis=1)) / (2.0 * dx)
+        dvy_dx = (xp.roll(vy, -1, axis=1) - xp.roll(vy, 1, axis=1)) / (2.0 * dx)
+        dvx_dy = (xp.roll(vx, -1, axis=2) - xp.roll(vx, 1, axis=2)) / (2.0 * dy)
+        # Central z-derivative on stretched grid
+        dz_g = xp.asarray(np.gradient(z))[:, None, None]
+        dvy_dz = xp.empty_like(vy)
+        dvx_dz = xp.empty_like(vx)
+        dvy_dz[1:-1] = (vy[2:] - vy[:-2]) / (2.0 * dz_g[1:-1])
+        dvy_dz[0] = (vy[1] - vy[0]) / max(float(z[1] - z[0]), 1e-30)
+        dvy_dz[-1] = (vy[-1] - vy[-2]) / max(float(z[-1] - z[-2]), 1e-30)
+        dvx_dz[1:-1] = (vx[2:] - vx[:-2]) / (2.0 * dz_g[1:-1])
+        dvx_dz[0] = (vx[1] - vx[0]) / max(float(z[1] - z[0]), 1e-30)
+        dvx_dz[-1] = (vx[-1] - vx[-2]) / max(float(z[-1] - z[-2]), 1e-30)
+        om_mag = xp.sqrt((dvz_dy - dvy_dz) ** 2 + (dvx_dz - dvz_dx) ** 2 + (dvy_dx - dvx_dy) ** 2)
+        om_u_raw = _vol_resample(om_mag)
+        om_p90 = np.maximum(np.percentile(om_u_raw, 90.0, axis=(1, 2), keepdims=True), 1e-30)
+        om_u = (om_u_raw / om_p90).astype(np.float32)
+
+        v2_p = vx * vx + vy * vy + vz * vz
+        g1_p = g1 if g1 is not None else 5.0 / 3.0
+        ma_u = _vol_resample(xp.sqrt(v2_p) / xp.sqrt(xp.maximum(g1_p * P / xp.maximum(rho, 1e-300), 1.0)))
+        z0_frac = float(np.clip((0.0 - float(z[0])) / max(float(z[-1] - z[0]), 1e-30), 0.0, 1.0))
+        out["plume_3d"] = {
+            "ds_u": ds_u,
+            "vz_u": vz_u,
+            "om_u": om_u,
+            "ma_u": ma_u,
+            "z0_frac": z0_frac,
+        }
+
+    # 11. Acoustic pressure waves, reverse granulation & asteroseismic stability cavities
+    if "waves_stability" in en and lt3d is not None and z is not None:
+        if T_tau1 is None:
+            T_tau1 = np.asarray(to_numpy(_slice_on_tau_dev(xp, lt3d, T, 0.0)), dtype=np.float64)
+        P_m = xp.mean(P, axis=(1, 2), keepdims=True)
+        T_m = xp.mean(T, axis=(1, 2), keepdims=True)
+        dp_xz = 100.0 * np.asarray(to_numpy(((P - P_m) / xp.maximum(P_m, 1e-300))[:, :, 0]), dtype=np.float64)
+        dt_xz = 100.0 * np.asarray(to_numpy(((T - T_m) / xp.maximum(T_m, 1e-300))[:, :, 0]), dtype=np.float64)
+
+        # Horizontal Pearson correlations r(T(z), vz(z)) and r(T(z), T(tau=1)) on xp
+        T_c = T - T_m
+        vz_c = vz - xp.mean(vz, axis=(1, 2), keepdims=True)
+        T1_d = xp.asarray(T_tau1 - float(np.mean(T_tau1)))
+        tn = xp.maximum(xp.sqrt(xp.sum(T_c * T_c, axis=(1, 2))), 1e-30)
+        vn = xp.maximum(xp.sqrt(xp.sum(vz_c * vz_c, axis=(1, 2))), 1e-30)
+        t1n = max(float(np.sqrt(np.sum((T_tau1 - np.mean(T_tau1)) ** 2))), 1e-30)
+        r_Tvz = np.asarray(to_numpy(xp.sum(T_c * vz_c, axis=(1, 2)) / (tn * vn)), dtype=np.float64)
+        r_TT1 = np.asarray(to_numpy(xp.sum(T_c * T1_d[None], axis=(1, 2)) / (tn * t1n)), dtype=np.float64)
+
+        # Brunt-Vaisala N^2 and acoustic cutoff nu_ac from 1D horizontal means
+        P_1d = np.asarray(to_numpy(xp.mean(P, axis=(1, 2))), dtype=np.float64)
+        rho_1d = np.asarray(to_numpy(xp.mean(rho, axis=(1, 2))), dtype=np.float64)
+        g1_1d = (np.asarray(to_numpy(xp.mean(g1, axis=(1, 2))), dtype=np.float64)
+                 if g1 is not None else np.full(nz, 5.0 / 3.0, dtype=np.float64))
+        gz_arr = (np.asarray(g_z, dtype=np.float64) if g_z is not None
+                  else np.full(nz, 27400.0, dtype=np.float64))
+        dlnP_dz = np.gradient(np.log(np.maximum(P_1d, 1e-300)), z)
+        dlnr_dz = np.gradient(np.log(np.maximum(rho_1d, 1e-300)), z)
+        N2 = gz_arr * (dlnP_dz / np.maximum(g1_1d, 1.0) - dlnr_dz)
+        nu_BV_hz = np.sign(N2) * np.sqrt(np.abs(N2)) / (2.0 * math.pi)
+        cs_1d = np.sqrt(np.maximum(g1_1d * P_1d / np.maximum(rho_1d, 1e-300), 1.0))
+        Hp_1d = np.maximum(P_1d / np.maximum(rho_1d * gz_arr, 1e-300), 1.0)
+        nu_ac_hz = cs_1d / (4.0 * math.pi * Hp_1d)
+        out["waves_stability"] = {
+            "dp_xz": dp_xz,
+            "dt_xz": dt_xz,
+            "z_tau1_xz": z_tau1_mm[:, 0],
+            "r_Tvz": r_Tvz,
+            "r_TT1": r_TT1,
+            "nu_BV_hz": nu_BV_hz,
+            "nu_ac_hz": nu_ac_hz,
+            "nu_unit": None if axis_limits is None else axis_limits.get("nu_unit"),
+            "nu_scale": None if axis_limits is None else axis_limits.get("nu_scale"),
+            "nu_lim": None if axis_limits is None else axis_limits.get("nu_lim"),
+        }
+
+    # 12. Granule morphology segmentation, equivalent-diameter census & horizontal divergence
+    if "granule_census" in en and lt3d is not None and I_top is not None and dx > 0.0 and dy > 0.0:
+        from scipy.ndimage import gaussian_filter, label, maximum_filter
+
+        I_rel_g = np.asarray(I_top, dtype=np.float64) / max(float(np.mean(I_top)), 1e-300)
+        if vz_tau1 is None:
+            vz_tau1 = np.asarray(to_numpy(_slice_on_tau_dev(xp, lt3d, vz, 0.0)), dtype=np.float64) / 1e5
+        vx_t1 = np.asarray(to_numpy(_slice_on_tau_dev(xp, lt3d, vx, 0.0)), dtype=np.float64) / 1e5
+        vy_t1 = np.asarray(to_numpy(_slice_on_tau_dev(xp, lt3d, vy, 0.0)), dtype=np.float64) / 1e5
+
+        I_sm = gaussian_filter(I_rel_g, sigma=max(nx / 42.0, 1.8), mode="wrap")
+        vz_sm = gaussian_filter(vz_tau1, sigma=max(nx / 42.0, 1.5), mode="wrap")
+        gran_mask = (I_sm > 0.93) | ((I_sm > 0.85) & (vz_sm > 0.4))
+        seed_sz = max(int(round(nx / 7.0)) | 1, 7)
+        loc_max = (I_sm == maximum_filter(I_sm, size=seed_sz, mode="wrap")) & gran_mask
+        seeds, n_seeds = label(loc_max)
+        sy, sx = np.where(seeds > 0)
+        if len(sx) > 0:
+            gy, gx = np.where(gran_mask)
+            dx_p = np.abs(gx[:, None] - sx[None, :])
+            dx_p = np.minimum(dx_p, ny - dx_p)
+            dy_p = np.abs(gy[:, None] - sy[None, :])
+            dy_p = np.minimum(dy_p, nx - dy_p)
+            nearest = np.argmin(dx_p * dx_p + dy_p * dy_p, axis=1) + 1
+            seg = np.zeros((nx, ny), dtype=np.int32)
+            seg[gy, gx] = nearest
+        else:
+            seg, n_seeds = label(gran_mask)
+
+        px_area_mm2 = (dx / MM) * (dy / MM)
+        min_pix = max(6, int((nx * ny) // 1400))
+        diams, mean_I, mean_vz = [], [], []
+        for gid in range(1, n_seeds + 1):
+            m = seg == gid
+            npix = int(np.count_nonzero(m))
+            if npix < min_pix:
+                seg[m] = 0
+                continue
+            diams.append(2.0 * math.sqrt(npix * px_area_mm2 / math.pi))
+            mean_I.append(float(np.mean(I_rel_g[m])))
+            mean_vz.append(float(np.mean(vz_tau1[m])))
+        bnd = (((seg != np.roll(seg, 1, axis=0)) | (seg != np.roll(seg, -1, axis=0))
+                | (seg != np.roll(seg, 1, axis=1)) | (seg != np.roll(seg, -1, axis=1))) & (seg > 0))
+        dvx_dx = (np.roll(vx_t1, -1, axis=0) - np.roll(vx_t1, 1, axis=0)) / (2.0 * dx / 1e5)
+        dvy_dy = (np.roll(vy_t1, -1, axis=1) - np.roll(vy_t1, 1, axis=1)) / (2.0 * dy / 1e5)
+        div_h = dvx_dx + dvy_dy
+        hp_mm = (float(axis_limits.get("Hp_cm", 1.5e7)) / MM) if axis_limits else (dx * nx / (40.0 * MM))
+        out["granule_census"] = {
+            "I_rel": I_rel_g.astype(np.float32),
+            "bnd": bnd,
+            "div_h": div_h.astype(np.float32),
+            "vx_t1": vx_t1.astype(np.float32),
+            "vy_t1": vy_t1.astype(np.float32),
+            "diams": np.asarray(diams, dtype=np.float64),
+            "mean_I": np.asarray(mean_I, dtype=np.float64),
+            "mean_vz": np.asarray(mean_vz, dtype=np.float64),
+            "Hp_mm": hp_mm,
+            "gran_d_lim": None if axis_limits is None else axis_limits.get("gran_d_lim"),
+            "vz_lim": None if axis_limits is None else axis_limits.get("vz_lim"),
+        }
+
+    # 13. Multi-wavelength CIE 1931 true-color RGB, Near-IR H-band (1.64 um), contrast(lambda) & formation heights
+    if "multi_wavelength" in en and lt3d is not None and z is not None and mono_opa is not None:
+        lt_med_m = np.asarray(to_numpy(xp.median(lt3d, axis=(1, 2))), dtype=np.float64)
+        k_bot_m = max(0, int(np.argmin(np.abs(lt_med_m - 2.2))) - 3)
+        if g_z is not None:
+            H_top_m = P[-1] / xp.maximum(rho[-1] * float(g_z[-1]), 1e-300)
+        elif tau_top is not None:
+            H_top_m = tau_top[0] / xp.maximum(chi[0, -1], 1e-300)
+        else:
+            H_top_m = xp.full((nx, ny), float(z[-1] - z[-2]), dtype=xp.float64)
+        I_lams, cf_sub = _band_intensities(xp, mono_opa, T[k_bot_m:], P[k_bot_m:], rho[k_bot_m:], H_top_m,
+                                           np.diff(z[k_bot_m:]), nsub=4)
+        rgb_srgb = _cie_srgb_from_spectrum(I_lams[_CIE_VIS_SLICE])
+        idx_uv = MWL_LAMS_NM.index(350.0)
+        idx_h = MWL_LAMS_NM.index(1640.0)
+        idx_co = MWL_LAMS_NM.index(4650.0)
+        I_uv = I_lams[idx_uv] / max(float(np.mean(I_lams[idx_uv])), 1e-300)
+        I_h = I_lams[idx_h] / max(float(np.mean(I_lams[idx_h])), 1e-300)
+        I_co = I_lams[idx_co] / max(float(np.mean(I_lams[idx_co])), 1e-300)
+        rms_c = np.array([100.0 * float(np.std(I_lams[i])) / max(float(np.mean(I_lams[i])), 1e-300)
+                          for i in range(len(MWL_LAMS_NM))], dtype=np.float64)
+        cf_sel_lams = (350.0, 550.0, 1640.0, 4650.0)
+        cf_curves = {}
+        for lk in cf_sel_lams:
+            ii = MWL_LAMS_NM.index(lk)
+            cf_f = np.zeros(nz, dtype=np.float64)
+            cf_f[k_bot_m:] = cf_sub[ii]
+            cf_f /= max(float(np.max(cf_f)), 1e-300)
+            cf_curves[lk] = cf_f.astype(np.float32)
+        hp_mm = (float(axis_limits.get("Hp_cm", 1.5e7)) / MM) if axis_limits else (float(z[-1] - z[0]) / (20.0 * MM))
+        out["multi_wavelength"] = {
+            "I_uv": I_uv.astype(np.float32),
+            "rgb_srgb": rgb_srgb,
+            "I_h": I_h.astype(np.float32),
+            "I_co": I_co.astype(np.float32),
+            "lams_nm": np.asarray(MWL_LAMS_NM, dtype=np.float64),
+            "rms_contrast": rms_c,
+            "cf_curves": cf_curves,
+            "Hp_mm": hp_mm,
+            "mwl_c_lim": None if axis_limits is None else axis_limits.get("mwl_c_lim"),
+        }
+
+    # 14. 3D MLT thermodynamics: adiabatic index Gamma_1, superadiabatic gradient & velocity asymmetry
+    if "mlt_thermo" in en and lt3d is not None and z is not None:
+        if g1 is not None:
+            g1_xz = np.asarray(to_numpy(g1[:, :, 0]), dtype=np.float64)
+            g1_1d = np.asarray(to_numpy(xp.mean(g1, axis=(1, 2))), dtype=np.float64)
+        elif eos_tab is not None and eos_tab.gamma1 is not None:
+            lr_e, le_e = eos_tab.lrho, eos_tab.le
+            rho_h = np.asarray(to_numpy(rho), dtype=np.float64)
+            e_h = np.asarray(to_numpy(e), dtype=np.float64)
+            ixe = np.clip((np.log10(np.maximum(rho_h, 1e-300)) - lr_e[0]) / (lr_e[1] - lr_e[0]), 0.0, len(lr_e) - 1.000001)
+            iye = np.clip((np.log10(np.maximum(e_h + eos_tab.e_off, 1.0)) - le_e[0]) / (le_e[1] - le_e[0]), 0.0, len(le_e) - 1.000001)
+            i0e, j0e = ixe.astype(np.int64), iye.astype(np.int64)
+            fxe, fye = ixe - i0e, iye - j0e
+            gt = np.asarray(eos_tab.gamma1, dtype=np.float64)
+            g1_all = ((1.0 - fxe) * ((1.0 - fye) * gt[i0e, j0e] + fye * gt[i0e, j0e + 1])
+                      + fxe * ((1.0 - fye) * gt[i0e + 1, j0e] + fye * gt[i0e + 1, j0e + 1]))
+            g1_xz = g1_all[:, :, 0]
+            g1_1d = np.mean(g1_all, axis=(1, 2))
+        else:
+            g1_xz = np.full((nz, nx), 5.0 / 3.0, dtype=np.float64)
+            g1_1d = np.full(nz, 5.0 / 3.0, dtype=np.float64)
+
+        T_1d = np.asarray(to_numpy(xp.mean(T, axis=(1, 2))), dtype=np.float64)
+        P_1d = np.asarray(to_numpy(xp.mean(P, axis=(1, 2))), dtype=np.float64)
+        rho_1d = np.asarray(to_numpy(xp.mean(rho, axis=(1, 2))), dtype=np.float64)
+        e_1d = np.asarray(to_numpy(xp.mean(e, axis=(1, 2))), dtype=np.float64)
+        nabla = np.gradient(np.log(np.maximum(T_1d, 1.0)), np.log(np.maximum(P_1d, 1e-300)))
+        if eos_tab is not None and eos_tab.s is not None:
+            lr_e, le_e = eos_tab.lrho, eos_tab.le
+            s_tab = np.asarray(eos_tab.s, dtype=np.float64)
+            T_tab = np.asarray(eos_tab.T, dtype=np.float64)
+            lP_tab = np.asarray(eos_tab.logP, dtype=np.float64)
+            ixe1 = np.clip((np.log10(np.maximum(rho_1d, 1e-300)) - lr_e[0]) / (lr_e[1] - lr_e[0]), 0.0, len(lr_e) - 1.000001)
+            iye1 = np.clip((np.log10(np.maximum(e_1d + eos_tab.e_off, 1.0)) - le_e[0]) / (le_e[1] - le_e[0]), 0.0, len(le_e) - 1.000001)
+            i01, j01 = ixe1.astype(np.int64), iye1.astype(np.int64)
+            fx1, fy1 = ixe1 - i01, iye1 - j01
+            s_1d = ((1.0 - fx1) * ((1.0 - fy1) * s_tab[i01, j01] + fy1 * s_tab[i01, j01 + 1])
+                    + fx1 * ((1.0 - fy1) * s_tab[i01 + 1, j01] + fy1 * s_tab[i01 + 1, j01 + 1]))
+            nabla_ad = np.empty(nz, dtype=np.float64)
+            ln10 = math.log(10.0)
+            for k in range(nz):
+                ir = int(np.clip(np.searchsorted(lr_e, math.log10(max(rho_1d[k], 1e-300))), 1, len(lr_e) - 2))
+                sk = float(s_1d[k])
+                s_lo, s_hi = s_tab[ir - 1], s_tab[ir + 1]
+                T_lo, P_lo = float(np.interp(sk, s_lo, T_tab[ir - 1])), float(np.interp(sk, s_lo, lP_tab[ir - 1]))
+                T_hi, P_hi = float(np.interp(sk, s_hi, T_tab[ir + 1])), float(np.interp(sk, s_hi, lP_tab[ir + 1]))
+                dlnP = (P_hi - P_lo) * ln10
+                nabla_ad[k] = (math.log(max(T_hi, 1.0) / max(T_lo, 1.0)) / dlnP
+                               if abs(dlnP) > 1e-6 else (g1_1d[k] - 1.0) / max(g1_1d[k], 1.0))
+        else:
+            nabla_ad = (g1_1d - 1.0) / np.maximum(g1_1d, 1.0)
+
+        up_m = vz > 0.0
+        dn_m = vz < 0.0
+        n_up = xp.maximum(xp.sum(up_m, axis=(1, 2)), 1)
+        n_dn = xp.maximum(xp.sum(dn_m, axis=(1, 2)), 1)
+        vz_up = np.asarray(to_numpy(xp.sum(xp.where(up_m, vz, 0.0), axis=(1, 2)) / n_up), dtype=np.float64) / 1e5
+        vz_dn = np.asarray(to_numpy(xp.sum(xp.where(dn_m, -vz, 0.0), axis=(1, 2)) / n_dn), dtype=np.float64) / 1e5
+        vz_rms = np.asarray(to_numpy(xp.sqrt(xp.mean(vz * vz, axis=(1, 2)))), dtype=np.float64) / 1e5
+        cs_1d = np.sqrt(np.maximum(g1_1d * P_1d / np.maximum(rho_1d, 1e-300), 1.0)) / 1e5
+        out["mlt_thermo"] = {
+            "g1_xz": g1_xz.astype(np.float32),
+            "z_tau1_xz": z_tau1_mm[:, 0],
+            "nabla": nabla,
+            "nabla_ad": nabla_ad,
+            "g1_1d": g1_1d,
+            "vz_up": vz_up,
+            "vz_dn": vz_dn,
+            "vz_rms": vz_rms,
+            "cs_1d": cs_1d,
+            "cs_lim": None if axis_limits is None else axis_limits.get("cs_lim"),
         }
 
     return out
@@ -1024,8 +1880,7 @@ def render_hovmoller_frame(
 
         # Panel 0: Convective enthalpy flux
         ax = axes[0]
-        im1 = ax.pcolormesh(tt, z_mm, F_conv.T, cmap="inferno", vmin=-0.1, vmax=1.25,
-                            shading="gouraud", rasterized=True)
+        im1 = _bicubic_map(ax, tt, z_mm, F_conv.T, cmap="inferno", vmin=-0.1, vmax=1.25)
         ax.plot(tt, z_tau1_mm, color=th["tau_c"], lw=1.4, label=r"mean $\tau_\mathrm{Ross}=1$ height")
         ax.axhline(0.0, color="white", ls="--", lw=0.6, alpha=0.45)
         ax.set_ylabel("height $z$ [Mm]")
@@ -1038,9 +1893,8 @@ def render_hovmoller_frame(
 
         # Panel 1: Flux imbalance
         ax = axes[1]
-        im2 = ax.pcolormesh(tt, z_mm, F_err.T, cmap="RdBu_r",
-                            norm=TwoSlopeNorm(vmin=-0.4, vcenter=0.0, vmax=0.4),
-                            shading="gouraud", rasterized=True)
+        im2 = _bicubic_map(ax, tt, z_mm, F_err.T, cmap="RdBu_r",
+                           norm=TwoSlopeNorm(vmin=-0.4, vcenter=0.0, vmax=0.4))
         ax.plot(tt, z_tau1_mm, color=th["tau_c"], lw=1.2, alpha=0.85)
         ax.axhline(0.0, color="white", ls="--", lw=0.6, alpha=0.45)
         ax.set_ylabel("height $z$ [Mm]")
@@ -1054,8 +1908,8 @@ def render_hovmoller_frame(
         if has_vz:
             ax = axes[2]
             vlim = _sym_limit(vz_m, 98, 0.15)
-            im3 = ax.pcolormesh(tt, z_mm, vz_m.T, cmap="coolwarm",
-                                vmin=-vlim, vmax=vlim, shading="gouraud", rasterized=True)
+            im3 = _bicubic_map(ax, tt, z_mm, vz_m.T, cmap="coolwarm",
+                               vmin=-vlim, vmax=vlim)
             ax.plot(tt, z_tau1_mm, color=th["tau_c"], lw=1.1, alpha=0.75)
             ax.axhline(0.0, color="white", ls="--", lw=0.6, alpha=0.45)
             ax.set_ylabel("height $z$ [Mm]")
@@ -1115,9 +1969,8 @@ def render_phase_frame(
         ax_bot = fig.add_axes([1.22 / 16.0, 0.65 / 9.0, 12.95 / 16.0, 1.62 / 9.0], sharex=ax_top)
 
         T_cen = 0.5 * (T_bins[:-1] + T_bins[1:])
-        im = ax_top.pcolormesh(lt_grid, T_cen, H_norm, cmap="inferno",
-                               norm=PowerNorm(gamma=0.45, vmin=0.005, vmax=1.0),
-                               shading="gouraud", rasterized=True)
+        im = _bicubic_map(ax_top, lt_grid, T_cen, H_norm, cmap="inferno",
+                          norm=PowerNorm(gamma=0.45, vmin=0.005, vmax=1.0))
         ax_top.axvline(0.0, color=th["tau_c"], ls=":", lw=1.0, alpha=0.75)
         lbl_up = r"outflows ($v_r > 0$)" if radial else r"upflows ($v_z > 0$)"
         lbl_dn = r"inflows ($v_r < 0$)" if radial else r"downflows ($v_z < 0$)"
@@ -1852,8 +2705,7 @@ def render_hovmoller_global_frame(
 
         # Panel 0: Convective enthalpy luminosity
         ax = axes[0]
-        im1 = ax.pcolormesh(tt, r_R1, L_conv.T, cmap="inferno", vmin=-0.1, vmax=1.25,
-                            shading="gouraud", rasterized=True)
+        im1 = _bicubic_map(ax, tt, r_R1, L_conv.T, cmap="inferno", vmin=-0.1, vmax=1.25)
         _guides(ax, with_labels=True)
         ax.set_ylabel("radius $r$ [$R_1$]")
         ax.set_title(rf"Convective enthalpy luminosity $L_\mathrm{{enth}}(t, r) / L_\mathrm{{1D}}$  ({len(tt)} samples)",
@@ -1865,9 +2717,8 @@ def render_hovmoller_global_frame(
 
         # Panel 1: Total luminosity imbalance
         ax = axes[1]
-        im2 = ax.pcolormesh(tt, r_R1, L_err.T, cmap="RdBu_r",
-                            norm=TwoSlopeNorm(vmin=-0.5, vcenter=0.0, vmax=0.5),
-                            shading="gouraud", rasterized=True)
+        im2 = _bicubic_map(ax, tt, r_R1, L_err.T, cmap="RdBu_r",
+                           norm=TwoSlopeNorm(vmin=-0.5, vcenter=0.0, vmax=0.5))
         _guides(ax, with_labels=False)
         ax.set_ylabel("radius $r$ [$R_1$]")
         ax.set_title(r"Total luminosity imbalance $(L_\mathrm{rad}+L_\mathrm{enth}+L_\mathrm{kin})/L_\mathrm{1D} - 1$  (waves & relaxation)",
@@ -1880,8 +2731,8 @@ def render_hovmoller_global_frame(
         if has_vr:
             ax = axes[2]
             vlim = _sym_limit(vr_m, 98, 0.5)
-            im3 = ax.pcolormesh(tt, r_R1, vr_m.T, cmap="coolwarm",
-                                vmin=-vlim, vmax=vlim, shading="gouraud", rasterized=True)
+            im3 = _bicubic_map(ax, tt, r_R1, vr_m.T, cmap="coolwarm",
+                               vmin=-vlim, vmax=vlim)
             _guides(ax, with_labels=False)
             ax.set_ylabel("radius $r$ [$R_1$]")
             ax.set_title(r"Shell radial velocity $\langle \rho v_r\rangle/\langle\rho\rangle(t, r)$  (pulsations & expansion)",
@@ -1971,7 +2822,13 @@ def render_limb_darkening_frame(
         ax_clv.plot(mus_c, I_means / I0, "o-", color=th["accent_c"], lw=2.2, ms=5.0,
                     label=r"3D $\langle I(\mu)\rangle / \langle I(1)\rangle$")
         if I1d is not None and len(I1d) == len(mus_c):
-            ax_clv.plot(mus_c, I1d, "--", color=th["vrms_c"], lw=2.0, label="1D SPHERA reference CLV")
+            ax_clv.plot(mus_c, I1d, "--", color=th["vrms_c"], lw=2.0, label="1D SPHERA model (same opacity bins)")
+        # straight plane-parallel rays: over the ~5 H_p above the surface a ray's mu^2 changes by 10 H_p / R in a
+        # sphere, so below mu ~ sqrt(10 H_p / R) (0.2 in Arcturus, 0.05 in the Sun) the curve is not reliable
+        mu_curv = clv.get("mu_curv")
+        if mu_curv is not None and float(mu_curv) > float(np.min(mus_c)):
+            ax_clv.axvspan(float(np.min(mus_c)), min(float(mu_curv), 1.0), color=th["sub_fg"], alpha=0.18, lw=0,
+                           label="stellar curvature neglected")
         ax_clv.invert_xaxis()
         ax_clv.set_xlabel(r"viewing angle $\mu = \cos\theta$  (center $\rightarrow$ limb)")
         ax_clv.set_ylabel(r"$I(\mu) / I(\mu=1)$")
@@ -2018,7 +2875,7 @@ def render_shocks_vorticity_frame(
     t_unit: str = "min",
     subtitle: str = "",
 ) -> None:
-    """Movie 6: Mach number, shock compression -div(v), surface vorticity omega_z, and turbulent pressure support."""
+    """Movie 6: Mach number, compression -div(v), surface vorticity omega_z, and turbulent pressure support."""
     th = _DARK_THEME
     m_xz = np.asarray(shk["m_xz"], dtype=np.float64)
     comp_xz = np.asarray(shk["comp_xz"], dtype=np.float64)
@@ -2044,25 +2901,27 @@ def render_shocks_vorticity_frame(
         # Top-left: Mach number (y = 0)
         ax = fig.add_axes([0.92 / 16.0, 4.46 / 9.0, 5.95 / 16.0, 2.94 / 9.0])
         m_hi = max(float(np.nanpercentile(m_xz, 99.5)) if np.any(np.isfinite(m_xz)) else 1.5, 1.5)
-        im = ax.pcolormesh(x_mm, z_mm, m_xz, cmap="inferno", vmin=0.0, vmax=m_hi, shading="gouraud", rasterized=True)
+        im = _bicubic_map(ax, x_mm, z_mm, m_xz, cmap="inferno", vmin=0.0, vmax=m_hi)
         if np.any(np.isfinite(m_xz)) and float(np.nanmax(m_xz)) >= 1.0:
             ax.contour(x_mm, z_mm, m_xz, levels=[1.0], colors=[th["tau_c"]], linewidths=1.35)
         if np.any(np.isfinite(z_tau1_xz)):
             ax.plot(x_mm, z_tau1_xz, color="white", ls="--", lw=1.1, alpha=0.85)
         ax.set_ylabel("height $z$ [Mm]")
+        ax.set_xlabel("$x$ [Mm]")
         ax.set_title(r"Mach number $\mathrm{Ma} = |\mathbf{v}|/c_s$, $y=0$  (cyan: $\mathrm{Ma}=1$; dashed: $\tau=1$)",
                      fontsize=10.8, fontweight="bold", pad=5)
         cb = fig.colorbar(im, cax=fig.add_axes([6.98 / 16.0, 4.46 / 9.0, 0.17 / 16.0, 2.94 / 9.0]))
         cb.outline.set_edgecolor(th["spine_c"]); cb.set_label(r"$\mathrm{Ma}$", color=th["fg"])
 
-        # Top-right: Shock compression -div(v) (y = 0)
+        # Top-right: compression -div(v) (y = 0): shocks, but also every downflow of a stratified atmosphere
         ax = fig.add_axes([8.62 / 16.0, 4.46 / 9.0, 5.95 / 16.0, 2.94 / 9.0])
         c_pl = comp_xz / c_scale
         clim = c_raw / c_scale
-        im = ax.pcolormesh(x_mm, z_mm, c_pl, cmap="RdBu_r", vmin=-clim, vmax=clim, shading="gouraud", rasterized=True)
+        im = _bicubic_map(ax, x_mm, z_mm, c_pl, cmap="RdBu_r", vmin=-clim, vmax=clim)
         if np.any(np.isfinite(z_tau1_xz)):
             ax.plot(x_mm, z_tau1_xz, color=th["tau_c"], ls="--", lw=1.1, alpha=0.9)
-        ax.set_title(r"Shock compression $-\nabla\cdot\mathbf{v}$, $y=0$  (red = shocks, blue = expansion)",
+        ax.set_xlabel("$x$ [Mm]")
+        ax.set_title(r"Compression $-\nabla\cdot\mathbf{v}$, $y=0$  (red = compression, blue = expansion)",
                      fontsize=10.8, fontweight="bold", pad=5)
         cb = fig.colorbar(im, cax=fig.add_axes([14.68 / 16.0, 4.46 / 9.0, 0.17 / 16.0, 2.94 / 9.0]))
         cb.outline.set_edgecolor(th["spine_c"])
@@ -2082,12 +2941,14 @@ def render_shocks_vorticity_frame(
         cb.set_label(rf"$\omega_z$ [$10^{{{o_exp}}}$ s$^{{-1}}$]", color=th["fg"])
 
         # Bottom-middle: Mach number vs height (generous margin right of vorticity colorbar)
+        ma_lim = float(shk.get("ma_lim") or 3.5)
         ax = fig.add_axes([5.72 / 16.0, 0.68 / 9.0, 4.18 / 16.0, 2.86 / 9.0])
         ax.fill_betweenx(z_mm, m_mean, m_p95, color=th["accent_c"], alpha=0.22, label="mean to 95th pct")
         ax.plot(m_mean, z_mm, color=th["accent_c"], lw=2.0, label=r"$\langle\mathrm{Ma}\rangle$")
         ax.plot(m_max, z_mm, color=th["teff_c"], ls="--", lw=1.4, label=r"$\max\,\mathrm{Ma}$")
         ax.axvline(1.0, color=th["tau_c"], ls=":", lw=1.3, label="sonic (Ma = 1)")
         ax.axhline(0.0, color="white", ls="--", lw=0.7, alpha=0.5)
+        ax.set_xlim(0.0, ma_lim)
         ax.set_xlabel("Mach number"); ax.set_ylabel("height $z$ [Mm]")
         ax.set_title("Mach Number vs. Height", fontsize=11.0, fontweight="bold", pad=5)
         ax.grid(color=th["grid_c"], lw=0.5, alpha=0.6)
@@ -2096,10 +2957,12 @@ def render_shocks_vorticity_frame(
         ax.legend(fontsize=9.0, loc="lower right", framealpha=0.88)
 
         # Bottom-right: Turbulent pressure support
+        pt_lim = float(shk.get("pt_lim") or 50.0)
         ax = fig.add_axes([11.05 / 16.0, 0.68 / 9.0, 4.25 / 16.0, 2.86 / 9.0])
         ax.plot(100.0 * pt_pg, z_mm, color=th["vrms_c"], lw=2.1, label=r"vertical $\langle\rho v_z^2\rangle/\langle P\rangle$")
         ax.plot(100.0 * pt_iso, z_mm, color=th["vz_c"], ls="--", lw=1.6, label=r"isotropic $\langle\rho v^2\rangle/3\langle P\rangle$")
         ax.axhline(0.0, color="white", ls="--", lw=0.7, alpha=0.5)
+        ax.set_xlim(0.0, pt_lim)
         ax.set_xlabel(r"$P_\mathrm{turb} / P_\mathrm{gas}$ [%]"); ax.set_ylabel("height $z$ [Mm]")
         ax.set_title("Turbulent Pressure Support", fontsize=11.0, fontweight="bold", pad=5)
         ax.grid(color=th["grid_c"], lw=0.5, alpha=0.6)
@@ -2168,9 +3031,7 @@ def render_power_spectrum_frame(
 
         # Top-right: Scale-vs-depth spectrogram
         ax = fig.add_axes([8.62 / 16.0, 4.52 / 9.0, 6.08 / 16.0, 2.86 / 9.0])
-        im = ax.pcolormesh(lam_mm[::-1], z_mm, E_kz[:, ::-1], cmap="magma", vmin=0.0, vmax=1.0,
-                           shading="gouraud", rasterized=True)
-        ax.set_xscale("log")
+        im = _bicubic_map(ax, lam_mm[::-1], z_mm, E_kz[:, ::-1], cmap="magma", vmin=0.0, vmax=1.0, log_x=True)
         ax.xaxis.set_minor_formatter(NullFormatter())
         ax.axhline(0.0, color=th["tau_c"], ls="--", lw=1.0, alpha=0.85)
         ax.set_xlabel(r"horizontal wavelength $\Lambda = 2\pi/k$ [Mm]")
@@ -2195,23 +3056,33 @@ def render_power_spectrum_frame(
             ax.spines[sp].set_visible(False)
         ax.legend(fontsize=9.5, loc="lower right", framealpha=0.88)
 
-        # Bottom-right: Photospheric v_z histogram
-        ax = fig.add_axes([8.62 / 16.0, 0.68 / 9.0, 6.45 / 16.0, 2.78 / 9.0])
-        fvz = vz_tau1[np.isfinite(vz_tau1)]
-        if fvz.size >= 4:
-            sd = max(float(np.std(fvz)), 1e-12)
-            skew = float(np.mean(((fvz - float(np.mean(fvz))) / sd) ** 3))
-            ax.hist(fvz, bins=40, density=True, color=th["vrms_c"], alpha=0.55, edgecolor=th["bg"], lw=0.4,
-                    label=rf"$v_z(\tau=1)$: mean {float(np.mean(fvz)):+.2f}, skew {skew:+.2f}")
-            ax.legend(fontsize=9.5, loc="upper right", framealpha=0.88)
-        ax.axvline(0.0, color="white", ls="--", lw=1.0, alpha=0.7)
+        # Bottom-right: Brightness-velocity joint PDF (fixed per-run axes, aligned with top-right spectrogram)
+        ax = fig.add_axes([8.62 / 16.0, 0.68 / 9.0, 6.08 / 16.0, 2.78 / 9.0])
+        if "H2n" in pwr and "xe" in pwr and "ye" in pwr:
+            H2n = np.asarray(pwr["H2n"], dtype=np.float64)
+            xe = np.asarray(pwr["xe"], dtype=np.float64)
+            ye = np.asarray(pwr["ye"], dtype=np.float64)
+            q1, q2, q3, q4 = pwr["quads"]
+            im = ax.pcolormesh(xe, ye, np.where(H2n > 0.0, H2n, np.nan).T, cmap="magma",
+                               norm=LogNorm(vmin=0.005, vmax=1.0), shading="flat", rasterized=True)
+            ax.axvline(0.0, color="#FFFFFF", ls="--", lw=1.0, alpha=0.65)
+            ax.axhline(1.0, color="#FFFFFF", ls="--", lw=1.0, alpha=0.65)
+            ax.text(0.97, 0.94, f"bright upflows\n{q1:.0f}%", transform=ax.transAxes,
+                    color=th["tau_c"], ha="right", va="top", fontsize=8.8, fontweight="bold")
+            ax.text(0.03, 0.06, f"dark lanes\n{q3:.0f}%", transform=ax.transAxes,
+                    color="#58A6FF", ha="left", va="bottom", fontsize=8.8, fontweight="bold")
+            ax.text(0.03, 0.94, f"bright downflows\n{q2:.0f}%", transform=ax.transAxes,
+                    color=th["accent_c"], ha="left", va="top", fontsize=8.4)
+            ax.text(0.97, 0.06, f"dark upflows\n{q4:.0f}%", transform=ax.transAxes,
+                    color=th["sub_fg"], ha="right", va="bottom", fontsize=8.4)
+            ax.set_xlim(float(xe[0]), float(xe[-1]))
+            ax.set_ylim(float(ye[0]), float(ye[-1]))
+            cb = fig.colorbar(im, cax=fig.add_axes([14.80 / 16.0, 0.68 / 9.0, 0.18 / 16.0, 2.78 / 9.0]))
+            cb.outline.set_edgecolor(th["spine_c"]); cb.set_label("rel. density", color=th["fg"])
         ax.set_xlabel(r"vertical velocity $v_z$ at $\tau_\mathrm{Ross}=1$ [km s$^{-1}$]")
-        ax.set_ylabel("probability density")
-        ax.set_title("Photospheric Velocity Distribution (granule/lane asymmetry)",
-                     fontsize=11.3, fontweight="bold", pad=6)
-        ax.grid(color=th["grid_c"], lw=0.5, alpha=0.6)
-        for sp in ("top", "right"):
-            ax.spines[sp].set_visible(False)
+        ax.set_ylabel(r"$I(\mu=1) / \langle I\rangle$")
+        ax.set_title("Brightness–Velocity Joint PDF (Origin of Convective Blueshift)",
+                     fontsize=11.0, fontweight="bold", pad=6)
 
         _title(fig, f"{title}   granulation scales & spectra", t, t_unit_s, t_unit, teff_now, teff_in, subtitle, dark=True)
         fig.savefig(path, dpi=dpi, facecolor=th["bg"])
@@ -2253,12 +3124,12 @@ def render_radiative_engine_frame(
         # Top-left: Specific radiative heating/cooling Q_rad/rho (y = 0)
         ax = fig.add_axes([0.92 / 16.0, 4.46 / 9.0, 5.80 / 16.0, 2.94 / 9.0])
         qlim = _sym_limit(q_xz, 99.2, 1.0)
-        im = ax.pcolormesh(x_mm, z_mm, q_xz, cmap="RdBu_r",
-                           norm=SymLogNorm(linthresh=qlim * 0.02, vmin=-qlim, vmax=qlim),
-                           shading="gouraud", rasterized=True)
+        im = _bicubic_map(ax, x_mm, z_mm, q_xz, cmap="RdBu_r",
+                          norm=SymLogNorm(linthresh=qlim * 0.02, vmin=-qlim, vmax=qlim))
         if np.any(np.isfinite(z_tau1_xz)):
             ax.plot(x_mm, z_tau1_xz, color=th["tau_c"], ls="--", lw=1.1, alpha=0.9)
         ax.set_ylabel("height $z$ [Mm]")
+        ax.set_xlabel("$x$ [Mm]")
         ax.set_title(r"Radiative heating/cooling $Q_\mathrm{rad}/\rho$, $y=0$  (blue = cooling, red = heating)",
                      fontsize=10.6, fontweight="bold", pad=5)
         cb = fig.colorbar(im, cax=fig.add_axes([6.82 / 16.0, 4.46 / 9.0, 0.17 / 16.0, 2.94 / 9.0]))
@@ -2274,9 +3145,10 @@ def render_radiative_engine_frame(
                 s0, s1 = float(np.mean(fin_s)) - 0.1, float(np.mean(fin_s)) + 0.1
         else:
             s0, s1 = 1.5, 2.5
-        im = ax.pcolormesh(x_mm, z_mm, s_pl, cmap="viridis", vmin=s0, vmax=s1, shading="gouraud", rasterized=True)
+        im = _bicubic_map(ax, x_mm, z_mm, s_pl, cmap="viridis", vmin=s0, vmax=s1)
         if np.any(np.isfinite(z_tau1_xz)):
             ax.plot(x_mm, z_tau1_xz, color=th["tau_c"], ls="--", lw=1.1, alpha=0.9)
+        ax.set_xlabel("$x$ [Mm]")
         ax.set_title(r"Specific entropy $s(x, z)$, $y=0$  (low-entropy downdraft plumes)",
                      fontsize=10.8, fontweight="bold", pad=5)
         cb = fig.colorbar(im, cax=fig.add_axes([14.68 / 16.0, 4.46 / 9.0, 0.17 / 16.0, 2.94 / 9.0]))
@@ -2289,7 +3161,7 @@ def render_radiative_engine_frame(
         im = ax.imshow(q1_pl.T, origin="lower", extent=[float(x_mm[0]), float(x_mm[-1]), float(y_mm[0]), float(y_mm[-1])],
                        cmap="RdBu_r", interpolation="bicubic", vmin=-q1_lim, vmax=q1_lim)
         ax.set_xlabel("$x$ [Mm]"); ax.set_ylabel("$y$ [Mm]")
-        ax.set_title(r"$Q_\mathrm{rad}/\rho$ at $\tau_\mathrm{Ross}=1$" + "\n(blue = cooling tops, red = lanes)",
+        ax.set_title(r"$Q_\mathrm{rad}/\rho$ at $\tau_\mathrm{Ross}=1$" + "\n(blue = cooling, red = heating)",
                      fontsize=10.5, fontweight="bold", pad=5)
         cb = fig.colorbar(im, cax=fig.add_axes([3.92 / 16.0, 0.68 / 9.0, 0.16 / 16.0, 2.86 / 9.0]))
         cb.outline.set_edgecolor(th["spine_c"])
@@ -2302,7 +3174,7 @@ def render_radiative_engine_frame(
             n0, n1 = np.nanpercentile(lne, [1.0, 99.5])
             if not (math.isfinite(n0) and math.isfinite(n1)) or n1 <= n0 + 0.1:
                 n0, n1 = 6.0, 16.0
-            im = ax.pcolormesh(x_mm, z_mm, lne, cmap="cividis", vmin=n0, vmax=n1, shading="gouraud", rasterized=True)
+            im = _bicubic_map(ax, x_mm, z_mm, lne, cmap="cividis", vmin=n0, vmax=n1)
             cb = fig.colorbar(im, cax=fig.add_axes([14.68 / 16.0, 0.68 / 9.0, 0.17 / 16.0, 2.86 / 9.0]))
             cb.outline.set_edgecolor(th["spine_c"]); cb.set_label(r"$\log_{10}\,n_e$ [cm$^{-3}$]", color=th["fg"])
         else:
@@ -2317,5 +3189,751 @@ def render_radiative_engine_frame(
                      fontsize=11.0, fontweight="bold", pad=5)
 
         _title(fig, f"{title}   radiative engine & ionization", t, t_unit_s, t_unit, teff_now, teff_in, subtitle, dark=True)
+        fig.savefig(path, dpi=dpi, facecolor=th["bg"])
+        plt.close(fig)
+
+
+def render_convection_budget_frame(
+    path: str,
+    t: float,
+    x_mm: np.ndarray,
+    y_mm: np.ndarray,
+    z_mm: np.ndarray,
+    conv: dict,
+    teff_now: float,
+    teff_in: float,
+    title: str,
+    width_px: int = 1600,
+    height_px: int = 900,
+    t_unit_s: float = 60.0,
+    t_unit: str = "min",
+    subtitle: str = "",
+) -> None:
+    """Movie 9: Enthalpy flux, buoyancy work, subsurface kinetic-energy flux map & vertical flux budget."""
+    th = _DARK_THEME
+    fe_xz = np.asarray(conv["fe_xz"], dtype=np.float64)
+    wb_xz = np.asarray(conv["wb_xz"], dtype=np.float64)
+    fkin_map = np.asarray(conv["fkin_map"], dtype=np.float64)
+    z_sub_mm = float(conv["z_sub_mm"])
+    z_tau1_xz = np.asarray(conv["z_tau1_xz"], dtype=np.float64)
+    F_enth = np.asarray(conv["F_enth"], dtype=np.float64)
+    F_kin = np.asarray(conv["F_kin"], dtype=np.float64)
+    F_rad = np.asarray(conv["F_rad"], dtype=np.float64)
+    F_tot = F_enth + F_kin + F_rad
+
+    wlim = _sym_limit(wb_xz, 99.0, 1e-4)
+    w_exp = int(math.floor(math.log10(wlim)))
+    w_sc = 10.0 ** w_exp
+
+    with plt.rc_context(_rc_theme(dark=True, font_size=11.5)):
+        fig, dpi = _canvas(width_px, height_px, facecolor=th["bg"])
+
+        # Top-left: Enthalpy flux (y = 0)
+        ax = fig.add_axes([0.92 / 16.0, 4.48 / 9.0, 5.85 / 16.0, 2.90 / 9.0])
+        flim = _sym_limit(fe_xz, 99.0, 1.0)
+        im = _bicubic_map(ax, x_mm, z_mm, fe_xz, cmap="RdBu_r",
+                          norm=SymLogNorm(linthresh=0.15, vmin=-flim, vmax=flim))
+        if np.any(np.isfinite(z_tau1_xz)):
+            ax.plot(x_mm, z_tau1_xz, color=th["tau_c"], ls="--", lw=1.25, alpha=0.95)
+        ax.set_ylabel("height $z$ [Mm]")
+        ax.set_xlabel("$x$ [Mm]")
+        ax.set_title(r"Enthalpy Flux $\rho v_z (h - \langle h\rangle)/F_*$, $y=0$  (blue above $\tau=1$: overshoot)",
+                     fontsize=10.3, fontweight="bold", pad=5)
+        cb = fig.colorbar(im, cax=fig.add_axes([6.87 / 16.0, 4.48 / 9.0, 0.17 / 16.0, 2.90 / 9.0]))
+        cb.outline.set_edgecolor(th["spine_c"]); cb.set_label(r"$F_\mathrm{enth}/F_*$", color=th["fg"])
+
+        # Top-right: Buoyancy work (y = 0)
+        ax = fig.add_axes([8.55 / 16.0, 4.48 / 9.0, 5.85 / 16.0, 2.90 / 9.0])
+        im = _bicubic_map(ax, x_mm, z_mm, wb_xz / w_sc, cmap="PuOr_r",
+                          norm=SymLogNorm(linthresh=0.04 * (wlim / w_sc), vmin=-(wlim / w_sc), vmax=(wlim / w_sc)))
+        if np.any(np.isfinite(z_tau1_xz)):
+            ax.plot(x_mm, z_tau1_xz, color=th["tau_c"], ls="--", lw=1.25, alpha=0.95)
+        ax.set_xlabel("$x$ [Mm]")
+        ax.set_title(r"Buoyancy Work $-g\,v_z(\rho - \langle\rho\rangle)$, $y=0$  (orange: driving, purple: braking)",
+                     fontsize=10.3, fontweight="bold", pad=5)
+        cb = fig.colorbar(im, cax=fig.add_axes([14.50 / 16.0, 4.48 / 9.0, 0.17 / 16.0, 2.90 / 9.0]))
+        cb.outline.set_edgecolor(th["spine_c"])
+        cb.set_label(rf"$W_b$ [$10^{{{w_exp}}}$ erg cm$^{{-3}}$ s$^{{-1}}$]", color=th["fg"])
+
+        # Bottom-left: Subsurface kinetic-energy flux map
+        ax = fig.add_axes([0.92 / 16.0, 0.68 / 9.0, 3.05 / 16.0, 2.86 / 9.0])
+        klim = _sym_limit(fkin_map, 99.0, 0.2)
+        im = ax.imshow(fkin_map.T, origin="lower", extent=[float(x_mm[0]), float(x_mm[-1]), float(y_mm[0]), float(y_mm[-1])],
+                       cmap="RdBu_r", norm=SymLogNorm(linthresh=0.1, vmin=-klim, vmax=klim), interpolation="bicubic")
+        ax.set_xlabel("$x$ [Mm]"); ax.set_ylabel("$y$ [Mm]")
+        ax.set_title(rf"Kinetic Energy Flux at $z={z_sub_mm:.3g}$ Mm" + "\n(blue = plunging downdraft cores)",
+                     fontsize=10.2, fontweight="bold", pad=5)
+        cb = fig.colorbar(im, cax=fig.add_axes([4.08 / 16.0, 0.68 / 9.0, 0.16 / 16.0, 2.86 / 9.0]))
+        cb.outline.set_edgecolor(th["spine_c"]); cb.set_label(r"$F_\mathrm{kin}/F_*$", color=th["fg"])
+
+        # Bottom-right: Vertical energy-flux budget (fixed y-axis across frames)
+        ax = fig.add_axes([6.10 / 16.0, 0.68 / 9.0, 9.20 / 16.0, 2.86 / 9.0])
+        ax.plot(z_mm, F_enth, color=th["accent_c"], lw=2.3, label=r"enthalpy $F_\mathrm{enth}/F_*$")
+        ax.plot(z_mm, F_kin, color=th["vrms_c"], lw=2.0, label=r"kinetic $F_\mathrm{kin}/F_*$")
+        if np.any(np.isfinite(F_rad)):
+            ax.plot(z_mm, F_rad, color=th["tau_c"], lw=2.2, label=r"radiative $F_\mathrm{rad}/F_*$")
+            ax.plot(z_mm, F_tot, color="#FFFFFF", lw=2.0, ls="--", label=r"total $F_\mathrm{tot}/F_*$")
+        ax.fill_between(z_mm, 0.0, F_enth, where=(F_enth < 0.0) & (z_mm > 0.2 * float(z_mm[0])),
+                        color=th["vrms_c"], alpha=0.22, label=r"overshoot ($F_\mathrm{enth} < 0$)")
+        ax.axhline(0.0, color=th["sub_fg"], lw=0.8, alpha=0.6)
+        ax.axhline(1.0, color="#FFFFFF", ls=":", lw=1.0, alpha=0.55)
+        ax.axvline(0.0, color=th["tau_c"], ls="--", lw=1.0, alpha=0.75)
+        ax.set_xlim(float(z_mm[0]), float(z_mm[-1]))
+        ax.set_ylim(float(conv.get("flux_lo") or -0.8), float(conv.get("flux_hi") or 2.0))
+        ax.set_xlabel("height $z$ [Mm]"); ax.set_ylabel(r"normalized flux $F / (\sigma T_\mathrm{eff,in}^4)$")
+        ax.set_title("Horizontally Averaged Vertical Energy-Flux Budget & Overshoot Layer",
+                     fontsize=11.0, fontweight="bold", pad=5)
+        ax.grid(color=th["grid_c"], lw=0.55, alpha=0.6)
+        for sp in ("top", "right"):
+            ax.spines[sp].set_visible(False)
+        ax.legend(fontsize=8.6, ncol=3, loc="upper right", framealpha=0.88)
+
+        _title(fig, f"{title}   convective energy transport & buoyancy", t, t_unit_s, t_unit, teff_now, teff_in,
+               subtitle, dark=True)
+        fig.savefig(path, dpi=dpi, facecolor=th["bg"])
+        plt.close(fig)
+
+
+def render_spectral_line_frame(
+    path: str,
+    t: float,
+    x_mm: np.ndarray,
+    y_mm: np.ndarray,
+    spec: dict,
+    teff_now: float,
+    teff_in: float,
+    title: str,
+    width_px: int = 1600,
+    height_px: int = 900,
+    t_unit_s: float = 60.0,
+    t_unit: str = "min",
+    subtitle: str = "",
+) -> None:
+    """Movie 10: Synthetic 3D LTE spectral line profiles, C-shape bisectors, Dopplergram & granule/lane split."""
+    th = _DARK_THEME
+    v_grid = np.asarray(spec["v_grid"], dtype=np.float64)
+    prof_w = np.asarray(spec["prof_weak"], dtype=np.float64)
+    prof_s = np.asarray(spec["prof_strong"], dtype=np.float64)
+    prof_1d = np.asarray(spec["prof_1d"], dtype=np.float64)
+    vb_w = np.asarray(spec["vb_weak"], dtype=np.float64)
+    fb_w = np.asarray(spec["fb_weak"], dtype=np.float64)
+    vb_s = np.asarray(spec["vb_strong"], dtype=np.float64)
+    fb_s = np.asarray(spec["fb_strong"], dtype=np.float64)
+    v_dopp = np.asarray(spec["v_dopp"], dtype=np.float64)
+    prof_gran = np.asarray(spec["prof_gran"], dtype=np.float64)
+    prof_lane = np.asarray(spec["prof_lane"], dtype=np.float64)
+    v_lim = float(spec.get("v_lim") or float(np.max(np.abs(v_grid))))
+    bis_lo = float(spec.get("bis_lo") if spec.get("bis_lo") is not None else -2.5)
+    bis_hi = float(spec.get("bis_hi") if spec.get("bis_hi") is not None else 1.5)
+
+    with plt.rc_context(_rc_theme(dark=True, font_size=11.5)):
+        fig, dpi = _canvas(width_px, height_px, facecolor=th["bg"])
+
+        # Top-left: 3D vs 1D line profile (compact legend strictly in clear lower-right wing region)
+        ax = fig.add_axes([0.96 / 16.0, 4.52 / 9.0, 6.40 / 16.0, 2.86 / 9.0])
+        ax.plot(v_grid, prof_s, color=th["tau_c"], lw=2.3, label="3D strong Fe I")
+        ax.plot(v_grid, prof_1d, color="#FFFFFF", ls="--", lw=1.7, alpha=0.85, label="1D static avg")
+        ax.plot(v_grid, prof_w, color=th["accent_c"], lw=2.0, label="3D weak Fe I")
+        ax.axvline(0.0, color=th["sub_fg"], ls=":", lw=1.0)
+        ax.set_xlim(-v_lim, v_lim); ax.set_ylim(0.04, 1.06)
+        ax.set_xlabel(r"Doppler velocity $\Delta v$ [km s$^{-1}$]  ($<0$ blueshift, $>0$ redshift)")
+        ax.set_ylabel(r"normalized intensity $I / I_c$")
+        ax.set_title("Disk-Center Synthetic Spectral Line Profiles (3D vs. 1D Static)", fontsize=11.0, fontweight="bold", pad=6)
+        ax.grid(color=th["grid_c"], lw=0.55, alpha=0.6)
+        for sp in ("top", "right"):
+            ax.spines[sp].set_visible(False)
+        ax.legend(fontsize=8.8, loc="lower right", framealpha=0.90)
+
+        # Top-right: C-shape bisectors (fixed x-axis across frames)
+        ax = fig.add_axes([8.62 / 16.0, 4.52 / 9.0, 6.45 / 16.0, 2.86 / 9.0])
+        if len(vb_s):
+            ax.plot(vb_s, fb_s, "o-", color=th["tau_c"], lw=2.3, ms=3.8, label="strong line bisector")
+        if len(vb_w):
+            ax.plot(vb_w, fb_w, "s-", color=th["accent_c"], lw=2.1, ms=3.6, label="weak line bisector")
+        ax.axvline(0.0, color="#FFFFFF", ls="--", lw=1.1, alpha=0.7, label="rest wavelength ($v=0$)")
+        ax.set_xlim(bis_lo, bis_hi); ax.set_ylim(0.18, 0.98)
+        ax.set_xlabel(r"bisector velocity [km s$^{-1}$]  ($<0$ convective blueshift)")
+        ax.set_ylabel(r"normalized intensity $I / I_c$")
+        ax.set_title("Line Bisectors: 3D Convective Blueshift & C-Shape Asymmetry", fontsize=11.0, fontweight="bold", pad=6)
+        ax.grid(color=th["grid_c"], lw=0.55, alpha=0.6)
+        for sp in ("top", "right"):
+            ax.spines[sp].set_visible(False)
+        ax.legend(fontsize=9.0, loc="lower left", framealpha=0.90)
+
+        # Bottom-left: Spatially resolved line-core Dopplergram
+        ax = fig.add_axes([0.96 / 16.0, 0.68 / 9.0, 3.05 / 16.0, 2.82 / 9.0])
+        dlim = _sym_limit(v_dopp, 98.5, 2.5)
+        im = ax.imshow(v_dopp.T, origin="lower", extent=[float(x_mm[0]), float(x_mm[-1]), float(y_mm[0]), float(y_mm[-1])],
+                       cmap="RdBu_r", vmin=-dlim, vmax=dlim, interpolation="bicubic")
+        ax.set_xlabel("$x$ [Mm]"); ax.set_ylabel("$y$ [Mm]")
+        ax.set_title("Synthetic Line-Core Dopplergram\n(blue = rising granules, red = lanes)",
+                     fontsize=10.3, fontweight="bold", pad=5)
+        cb = fig.colorbar(im, cax=fig.add_axes([4.12 / 16.0, 0.68 / 9.0, 0.16 / 16.0, 2.82 / 9.0]))
+        cb.outline.set_edgecolor(th["spine_c"]); cb.set_label(r"$v_\mathrm{core}$ [km s$^{-1}$]", color=th["fg"])
+
+        # Bottom-right: Granule vs Lane profiles (compact legend strictly in clear lower-right wing region)
+        ax = fig.add_axes([5.65 / 16.0, 0.68 / 9.0, 9.42 / 16.0, 2.82 / 9.0])
+        ax.plot(v_grid, prof_gran, color="#58A6FF", lw=2.2, label="brightest 15% granules")
+        ax.plot(v_grid, prof_lane, color="#F85149", lw=2.2, label="darkest 15% lanes")
+        ax.plot(v_grid, prof_s, color="#FFFFFF", lw=2.0, ls="--", label="3D disk-center avg")
+        ax.axvline(0.0, color=th["sub_fg"], ls=":", lw=1.0)
+        ax.set_xlim(-v_lim, v_lim); ax.set_ylim(0.04, 1.06)
+        ax.set_xlabel(r"Doppler velocity $\Delta v$ [km s$^{-1}$]")
+        ax.set_ylabel(r"normalized intensity $I / I_c$")
+        ax.set_title("Origin of Line Asymmetry: Granule Cores vs. Intergranular Lanes", fontsize=11.0, fontweight="bold", pad=5)
+        ax.grid(color=th["grid_c"], lw=0.55, alpha=0.6)
+        for sp in ("top", "right"):
+            ax.spines[sp].set_visible(False)
+        ax.legend(fontsize=8.8, loc="lower right", framealpha=0.90)
+
+        _title(fig, f"{title}   synthetic 3D spectral line & bisector", t, t_unit_s, t_unit, teff_now, teff_in,
+               subtitle, dark=True)
+        fig.savefig(path, dpi=dpi, facecolor=th["bg"])
+        plt.close(fig)
+
+
+def render_plume_3d_frame(
+    path: str,
+    t: float,
+    x_mm: np.ndarray,
+    y_mm: np.ndarray,
+    z_mm: np.ndarray,
+    plm: dict,
+    teff_now: float,
+    teff_in: float,
+    title: str,
+    width_px: int = 1600,
+    height_px: int = 900,
+    t_unit_s: float = 60.0,
+    t_unit: str = "min",
+    subtitle: str = "",
+) -> None:
+    """Movie 11: 3D volumetric ray-cast subsurface convection plumes + 3D vortex tubes & supersonic shocks."""
+    th = _DARK_THEME
+    ds_u = np.asarray(plm["ds_u"], dtype=np.float32)
+    vz_u = np.asarray(plm["vz_u"], dtype=np.float32)
+    om_u = np.asarray(plm["om_u"], dtype=np.float32)
+    ma_u = np.asarray(plm["ma_u"], dtype=np.float32)
+    z0_frac = float(plm["z0_frac"])
+
+    img_plume, proj_fn, half_b = _raycast_volume_fast(ds_u, vz_u, "plumes", z0_frac)
+    img_vort, _, _ = _raycast_volume_fast(om_u, ma_u, "vort_shock", z0_frac)
+    hx, hy, hz_b = half_b
+    z0_b = -hz_b + z0_frac * (2.0 * hz_b)
+    box_edges = [
+        ([-hx, hx], [-hy, -hy], [-hz_b, -hz_b]), ([-hx, hx], [hy, hy], [-hz_b, -hz_b]),
+        ([-hx, -hx], [-hy, hy], [-hz_b, -hz_b]), ([hx, hx], [-hy, hy], [-hz_b, -hz_b]),
+        ([-hx, hx], [-hy, -hy], [hz_b, hz_b]), ([-hx, hx], [hy, hy], [hz_b, hz_b]),
+        ([-hx, -hx], [-hy, hy], [hz_b, hz_b]), ([hx, hx], [-hy, hy], [hz_b, hz_b]),
+        ([-hx, -hx], [-hy, -hy], [-hz_b, hz_b]), ([hx, hx], [-hy, -hy], [-hz_b, hz_b]),
+        ([-hx, -hx], [hy, hy], [-hz_b, hz_b]), ([hx, hx], [hy, hy], [-hz_b, hz_b]),
+    ]
+    z0_ring = np.array([[-hx, -hy, z0_b], [hx, -hy, z0_b], [hx, hy, z0_b], [-hx, hy, z0_b], [-hx, -hy, z0_b]])
+    lx_mm = float(x_mm[-1] - x_mm[0])
+    ly_mm = float(y_mm[-1] - y_mm[0])
+    lz_mm = float(z_mm[-1] - z_mm[0])
+
+    with plt.rc_context(_rc_theme(dark=True, font_size=11.5)):
+        fig, dpi = _canvas(width_px, height_px, facecolor=th["bg"])
+        panels = [
+            (img_plume,
+             r"3D Subsurface Convection Plumes  (cyan: cold downdrafts, amber: warm upflows)",
+             [("#38BDF8", r"Cold low-entropy downdrafts ($s < \langle s\rangle - 0.9\sigma_s,\; v_z < 0$)"),
+              ("#F59E0B", r"Warm high-entropy upflow cores ($s > \langle s\rangle + 0.7\sigma_s,\; v_z > 0$)"),
+              ("#56D4DD", r"Dashed ring: photosphere level $z = 0$ ($\tau_\mathrm{Ross} \approx 1$)")]),
+            (img_vort,
+             r"3D Vortex Tubes & Supersonic Shocks  (violet-gold: $|\boldsymbol{\omega}|$, red-orange: $\mathrm{Ma}>1.1$)",
+             [("#C084FC", r"High-enstrophy 3D vortex tubes ($|\boldsymbol{\omega}| > 1.6\,P_{90}$)"),
+              ("#FB7185", r"Supersonic shock pockets ($\mathrm{Ma} > 1.15$, chromosphere/lanes)"),
+              ("#56D4DD", r"Dashed ring: photosphere level $z = 0$ ($\tau_\mathrm{Ross} \approx 1$)")]),
+        ]
+        for idx_p, (img_v, ptitle, leg_items) in enumerate(panels):
+            x0_ax = 0.35 / 16.0 if idx_p == 0 else 8.15 / 16.0
+            ax = fig.add_axes([x0_ax, 1.15 / 9.0, 7.50 / 16.0, 6.25 / 9.0], facecolor=th["bg"])
+            ax.imshow(img_v, origin="lower", interpolation="bicubic")
+            for ex, ey, ez in box_edges:
+                px, py = proj_fn(np.column_stack([ex, ey, ez]))
+                ax.plot(px, py, color="#FFFFFF", lw=0.75, alpha=0.35)
+            px0, py0 = proj_fn(z0_ring)
+            ax.plot(px0, py0, color=th["tau_c"], ls="--", lw=1.25, alpha=0.80)
+            p_midx = proj_fn([[0.0, -hy * 1.14, -hz_b * 1.08]])
+            p_midy = proj_fn([[hx * 1.14, 0.0, -hz_b * 1.08]])
+            p_midz = proj_fn([[hx * 1.04, hy * 1.04, 0.0]])
+            fmt_l = lambda v: f"{v:.0f}" if v >= 100.0 else f"{v:.3g}"
+            ax.text(p_midx[0][0], p_midx[1][0], f"$x$ ({fmt_l(lx_mm)} Mm)", color=th["sub_fg"],
+                    fontsize=9.5, ha="center", va="top", clip_on=False)
+            ax.text(p_midy[0][0], p_midy[1][0], f"$y$ ({fmt_l(ly_mm)} Mm)", color=th["sub_fg"],
+                    fontsize=9.5, ha="left", va="top", clip_on=False)
+            ax.text(p_midz[0][0] + 4, p_midz[1][0], f"$z$\n({fmt_l(lz_mm)} Mm)", color=th["sub_fg"],
+                    fontsize=9.0, ha="left", va="center", clip_on=False)
+            ax.set_axis_off()
+            ax.set_title(ptitle, fontsize=10.6, fontweight="bold", color=th["fg"], pad=6)
+            for li, (col_l, txt_l) in enumerate(leg_items):
+                ax.text(0.02, -0.02 - 0.055 * li, "■  " + txt_l, transform=ax.transAxes,
+                        color=col_l, fontsize=9.2, va="top", ha="left")
+
+        _title(fig, f"{title}   3D volumetric plumes, vortices & shocks", t, t_unit_s, t_unit, teff_now, teff_in,
+               subtitle, dark=True)
+        fig.savefig(path, dpi=dpi, facecolor=th["bg"])
+        plt.close(fig)
+
+
+def render_waves_stability_frame(
+    path: str,
+    t: float,
+    x_mm: np.ndarray,
+    z_mm: np.ndarray,
+    wav: dict,
+    teff_now: float,
+    teff_in: float,
+    title: str,
+    width_px: int = 1600,
+    height_px: int = 900,
+    t_unit_s: float = 60.0,
+    t_unit: str = "min",
+    subtitle: str = "",
+) -> None:
+    """Movie 12: Acoustic pressure perturbations, reverse granulation, correlation flip & Brunt-Vaisala stability."""
+    th = _DARK_THEME
+    dp_xz = np.asarray(wav["dp_xz"], dtype=np.float64)
+    dt_xz = np.asarray(wav["dt_xz"], dtype=np.float64)
+    z_tau1_xz = np.asarray(wav["z_tau1_xz"], dtype=np.float64)
+    r_Tvz = np.asarray(wav["r_Tvz"], dtype=np.float64)
+    r_TT1 = np.asarray(wav["r_TT1"], dtype=np.float64)
+    nu_BV_hz = np.asarray(wav["nu_BV_hz"], dtype=np.float64)
+    nu_ac_hz = np.asarray(wav["nu_ac_hz"], dtype=np.float64)
+
+    nu_scale = float(wav.get("nu_scale") or (1.0e3 if float(np.nanmax(nu_ac_hz)) >= 5.0e-4 else 1.0e6))
+    nu_unit = str(wav.get("nu_unit") or ("mHz" if nu_scale < 1.0e5 else r"\mu\mathrm{Hz}"))
+    nu_BV = nu_BV_hz * nu_scale
+    nu_ac = nu_ac_hz * nu_scale
+    nu_lim = float(wav.get("nu_lim") or max(2.0 * math.ceil(float(np.nanpercentile(np.abs(nu_ac), 98.0)) * 1.4 / 2.0), 4.0))
+
+    with plt.rc_context(_rc_theme(dark=True, font_size=11.5)):
+        fig, dpi = _canvas(width_px, height_px, facecolor=th["bg"])
+
+        # Top-left: Relative pressure fluctuations dP / <P>
+        ax = fig.add_axes([0.92 / 16.0, 4.48 / 9.0, 5.85 / 16.0, 2.90 / 9.0])
+        dplim = _sym_limit(dp_xz, 98.5, 5.0)
+        im = _bicubic_map(ax, x_mm, z_mm, dp_xz, cmap="RdBu_r", vmin=-dplim, vmax=dplim)
+        if np.any(np.isfinite(z_tau1_xz)):
+            ax.plot(x_mm, z_tau1_xz, color=th["tau_c"], ls="--", lw=1.25, alpha=0.95)
+        ax.set_ylabel("height $z$ [Mm]")
+        ax.set_xlabel("$x$ [Mm]")
+        ax.set_title(r"Pressure Perturbations $\delta P / \langle P\rangle$, $y=0$  (acoustic waves & ram cushions)",
+                     fontsize=10.3, fontweight="bold", pad=5)
+        cb = fig.colorbar(im, cax=fig.add_axes([6.87 / 16.0, 4.48 / 9.0, 0.17 / 16.0, 2.90 / 9.0]))
+        cb.outline.set_edgecolor(th["spine_c"]); cb.set_label(r"$\delta P / \langle P\rangle$ [%]", color=th["fg"])
+
+        # Top-right: Temperature contrast dT / <T>
+        ax = fig.add_axes([8.55 / 16.0, 4.48 / 9.0, 5.85 / 16.0, 2.90 / 9.0])
+        dtlim = _sym_limit(dt_xz, 98.5, 5.0)
+        im = _bicubic_map(ax, x_mm, z_mm, dt_xz, cmap="RdBu_r", vmin=-dtlim, vmax=dtlim)
+        if np.any(np.isfinite(z_tau1_xz)):
+            ax.plot(x_mm, z_tau1_xz, color=th["tau_c"], ls="--", lw=1.25, alpha=0.95)
+        ax.set_xlabel("$x$ [Mm]")
+        ax.set_title(r"Temperature Contrast $\delta T / \langle T\rangle$, $y=0$  (reverse granulation above $\tau=1$)",
+                     fontsize=10.3, fontweight="bold", pad=5)
+        cb = fig.colorbar(im, cax=fig.add_axes([14.50 / 16.0, 4.48 / 9.0, 0.17 / 16.0, 2.90 / 9.0]))
+        cb.outline.set_edgecolor(th["spine_c"]); cb.set_label(r"$\delta T / \langle T\rangle$ [%]", color=th["fg"])
+
+        # Bottom-left: Reverse-granulation correlation vs z (fixed [-1, 1] x-axis)
+        ax = fig.add_axes([0.92 / 16.0, 0.68 / 9.0, 6.45 / 16.0, 2.86 / 9.0])
+        ax.plot(r_Tvz, z_mm, color=th["accent_c"], lw=2.3, label=r"$r(T(z),\; v_z(z))$  (upflow-temperature link)")
+        ax.plot(r_TT1, z_mm, color=th["tau_c"], lw=2.2, label=r"$r(T(z),\; T(\tau=1))$  (granule memory)")
+        ax.axvline(0.0, color="#FFFFFF", ls="--", lw=1.0, alpha=0.65)
+        ax.axhline(0.0, color=th["tau_c"], ls=":", lw=1.0, alpha=0.8)
+        ax.fill_betweenx(z_mm, r_TT1, 0.0, where=(r_TT1 < 0.0) & (z_mm > 0.0),
+                         color="#58A6FF", alpha=0.22, label="reverse granulation ($r < 0$)")
+        ax.set_xlim(-1.0, 1.0)
+        ax.set_xlabel("Pearson correlation coefficient $r$"); ax.set_ylabel("height $z$ [Mm]")
+        ax.set_title("Granulation Inversion & Convective Overshoot Signature", fontsize=11.0, fontweight="bold", pad=5)
+        ax.grid(color=th["grid_c"], lw=0.55, alpha=0.6)
+        for sp in ("top", "right"):
+            ax.spines[sp].set_visible(False)
+        ax.legend(fontsize=8.9, loc="lower left", framealpha=0.88)
+
+        # Bottom-right: Brunt-Vaisala & acoustic cutoff vs z (fixed per-run frequency x-axis)
+        ax = fig.add_axes([8.55 / 16.0, 0.68 / 9.0, 6.55 / 16.0, 2.86 / 9.0])
+        ax.plot(nu_BV, z_mm, color=th["vrms_c"], lw=2.3,
+                label=r"Brunt–Väisälä $\mathrm{sgn}(N^2)|N|/(2\pi)$")
+        ax.plot(nu_ac, z_mm, color=th["accent_c"], lw=2.2, ls="--",
+                label=r"acoustic cutoff $\nu_\mathrm{ac} = c_s / (4\pi H_p)$")
+        ax.fill_betweenx(z_mm, nu_BV, 0.0, where=nu_BV < 0.0,
+                         color="#F85149", alpha=0.20, label=r"convectively unstable ($N^2 < 0$)")
+        ax.fill_betweenx(z_mm, 0.0, nu_BV, where=nu_BV > 0.0,
+                         color="#56D4DD", alpha=0.18, label=r"gravity-wave cavity ($N^2 > 0$)")
+        ax.axvline(0.0, color="#FFFFFF", ls="-", lw=0.9, alpha=0.55)
+        ax.axhline(0.0, color=th["tau_c"], ls=":", lw=1.0, alpha=0.8)
+        ax.set_xlim(-nu_lim, nu_lim)
+        ax.set_xlabel(rf"characteristic frequency $\nu$ [${nu_unit}$]"); ax.set_ylabel("height $z$ [Mm]")
+        ax.set_title("Asteroseismic Propagation Cavities & Convective Stability", fontsize=11.0, fontweight="bold", pad=5)
+        ax.grid(color=th["grid_c"], lw=0.55, alpha=0.6)
+        for sp in ("top", "right"):
+            ax.spines[sp].set_visible(False)
+        ax.legend(fontsize=8.7, loc="lower right", framealpha=0.88)
+
+        _title(fig, f"{title}   acoustic waves, reverse granulation & stability", t, t_unit_s, t_unit, teff_now, teff_in,
+               subtitle, dark=True)
+        fig.savefig(path, dpi=dpi, facecolor=th["bg"])
+        plt.close(fig)
+
+
+def render_granule_census_frame(
+    path: str,
+    t: float,
+    x_mm: np.ndarray,
+    y_mm: np.ndarray,
+    gran: dict,
+    teff_now: float,
+    teff_in: float,
+    title: str,
+    width_px: int = 1600,
+    height_px: int = 900,
+    t_unit_s: float = 60.0,
+    t_unit: str = "min",
+    subtitle: str = "",
+) -> None:
+    """Movie 13 (box-in-a-star): Granule segmentation, horizontal divergence, diameter census & size-brightness scaling."""
+    th = _DARK_THEME
+    I_rel = np.asarray(gran["I_rel"], dtype=np.float64)
+    bnd = np.asarray(gran["bnd"], dtype=bool)
+    div_h = np.asarray(gran["div_h"], dtype=np.float64)
+    vx_t1 = np.asarray(gran["vx_t1"], dtype=np.float64)
+    vy_t1 = np.asarray(gran["vy_t1"], dtype=np.float64)
+    diams = np.asarray(gran["diams"], dtype=np.float64)
+    mean_I = np.asarray(gran["mean_I"], dtype=np.float64)
+    mean_vz = np.asarray(gran["mean_vz"], dtype=np.float64)
+    hp_mm = float(gran.get("Hp_mm", (float(x_mm[-1] - x_mm[0])) / 40.0))
+    d_lim = float(gran.get("gran_d_lim") or (20.0 * hp_mm))
+    vz_lim = float(gran.get("vz_lim") or 10.0)
+    v_sc_lim = max(0.25 * vz_lim, 2.5)
+
+    d_raw = _sym_limit(div_h, 98.5, 1e-8)
+    d_exp = int(math.floor(math.log10(d_raw)))
+    d_sc = 10.0 ** d_exp
+    nx_g, ny_g = I_rel.shape
+    ext_xy = [float(x_mm[0]), float(x_mm[-1]), float(y_mm[0]), float(y_mm[-1])]
+
+    with plt.rc_context(_rc_theme(dark=True, font_size=11.5)):
+        fig, dpi = _canvas(width_px, height_px, facecolor=th["bg"])
+
+        # Top-left: Square segmented granules map on I(mu=1) (exact 1:1 aspect)
+        ax = fig.add_axes([0.88 / 16.0, 4.54 / 9.0, 2.86 / 16.0, 2.86 / 9.0])
+        iv0, iv1 = np.percentile(I_rel, [1.0, 99.3])
+        if iv1 <= iv0:
+            iv0, iv1 = 0.8, 1.2
+        ax.imshow(I_rel.T, origin="lower", extent=ext_xy, cmap="afmhot",
+                  vmin=iv0, vmax=iv1, interpolation="bicubic", aspect="equal")
+        ov = np.zeros((ny_g, nx_g, 4), dtype=np.float32)
+        ov[bnd.T, 0] = 0.0; ov[bnd.T, 1] = 0.96; ov[bnd.T, 2] = 0.83; ov[bnd.T, 3] = 0.85
+        ax.imshow(ov, origin="lower", extent=ext_xy, aspect="equal")
+        ax.set_ylabel("$y$ [Mm]")
+        med_d = float(np.median(diams)) if len(diams) else 0.0
+        d_fmt = f"{med_d:.0f}" if hp_mm >= 10.0 else f"{med_d:.2f}"
+        ax.set_xlabel("$x$ [Mm]")
+        ax.set_title(rf"Granule Segmentation on $I(\mu=1)$" + "\n"
+                     + rf"($N={len(diams)}$ cells, median $D={d_fmt}$ Mm)",
+                     fontsize=10.0, fontweight="bold", pad=5)
+
+        # Bottom-left: Square horizontal velocity divergence + quivers on tau = 1 (exact 1:1 aspect)
+        ax = fig.add_axes([0.88 / 16.0, 0.66 / 9.0, 2.86 / 16.0, 2.86 / 9.0])
+        dlim = d_raw / d_sc
+        im = ax.imshow((div_h / d_sc).T, origin="lower", extent=ext_xy, cmap="RdBu_r",
+                       vmin=-dlim, vmax=dlim, interpolation="bicubic", aspect="equal")
+        step_q = max(nx_g // 14, 1)
+        qx, qy = np.meshgrid(x_mm[::step_q], y_mm[::step_q], indexing="ij")
+        ax.quiver(qx, qy, vx_t1[::step_q, ::step_q], vy_t1[::step_q, ::step_q],
+                  color="#FFFFFF", alpha=0.68, width=0.0032, headwidth=3.6)
+        ax.set_xlabel("$x$ [Mm]"); ax.set_ylabel("$y$ [Mm]")
+        ax.set_title(r"Horizontal Divergence $\nabla_h\cdot\mathbf{v}_h$ ($\tau=1$)" + "\n"
+                     + "(red: expanding tops, blue: sinks)",
+                     fontsize=10.0, fontweight="bold", pad=5)
+        cb = fig.colorbar(im, cax=fig.add_axes([3.84 / 16.0, 0.66 / 9.0, 0.16 / 16.0, 2.86 / 9.0]))
+        cb.outline.set_edgecolor(th["spine_c"])
+        cb.set_label(rf"$\nabla_h\cdot\mathbf{{v}}_h$ [$10^{{{d_exp}}}$ s$^{{-1}}$]", color=th["fg"])
+
+        # Top-right: Granule diameter PDF vs 10 H_p (fixed per-run x-axis)
+        ax = fig.add_axes([5.75 / 16.0, 4.54 / 9.0, 9.40 / 16.0, 2.86 / 9.0])
+        bins_d = np.linspace(0.0, d_lim, 17)
+        if len(diams):
+            mn_d = float(np.mean(diams))
+            mn_fmt = f"{mn_d:.0f}" if hp_mm >= 10.0 else f"{mn_d:.2f}"
+            ax.hist(diams, bins=bins_d, color=th["accent_c"], alpha=0.65, edgecolor=th["bg"], lw=0.7,
+                    label=rf"detected cells (mean {mn_fmt}, median {d_fmt} Mm)")
+        hp10 = 10.0 * hp_mm
+        hp_fmt = f"{hp10:.0f}" if hp_mm >= 10.0 else f"{hp10:.2f}"
+        ax.axvline(hp10, color=th["tau_c"], ls="--", lw=1.8,
+                   label=rf"Freytag scaling $10\,H_p \approx {hp_fmt}$ Mm")
+        ax.set_xlim(0.0, d_lim)
+        ax.set_xlabel(r"equivalent granule diameter $D = 2\sqrt{A/\pi}$ [Mm]")
+        ax.set_ylabel("number of granules")
+        ax.set_title("Granule Size Distribution vs. Pressure Scale Height", fontsize=11.0, fontweight="bold", pad=5)
+        ax.grid(color=th["grid_c"], lw=0.55, alpha=0.6)
+        for sp in ("top", "right"):
+            ax.spines[sp].set_visible(False)
+        ax.legend(fontsize=9.2, loc="upper right", framealpha=0.90)
+
+        # Bottom-right: Granule diameter vs mean intensity, colored by mean vz (fixed axes)
+        ax = fig.add_axes([5.75 / 16.0, 0.66 / 9.0, 8.55 / 16.0, 2.86 / 9.0])
+        sc = ax.scatter(diams, mean_I, c=mean_vz, cmap="RdBu_r", vmin=-v_sc_lim, vmax=v_sc_lim,
+                        s=52, edgecolor="#FFFFFF", linewidth=0.45, alpha=0.92)
+        ax.axhline(1.0, color="#FFFFFF", ls=":", lw=1.0, alpha=0.55)
+        ax.axvline(hp10, color=th["tau_c"], ls="--", lw=1.2, alpha=0.7)
+        ax.set_xlim(0.0, d_lim)
+        ax.set_ylim(0.85, 1.35)
+        ax.set_xlabel("equivalent granule diameter $D$ [Mm]")
+        ax.set_ylabel(r"mean granule intensity $\langle I\rangle_\mathrm{cell} / \langle I\rangle$")
+        ax.set_title(r"Granule Size–Brightness–Upflow Scaling (colored by $\langle v_z\rangle$)",
+                     fontsize=10.8, fontweight="bold", pad=5)
+        ax.grid(color=th["grid_c"], lw=0.55, alpha=0.6)
+        for sp in ("top", "right"):
+            ax.spines[sp].set_visible(False)
+        cb = fig.colorbar(sc, cax=fig.add_axes([14.42 / 16.0, 0.66 / 9.0, 0.17 / 16.0, 2.86 / 9.0]))
+        cb.outline.set_edgecolor(th["spine_c"]); cb.set_label(r"$\langle v_z\rangle$ [km s$^{-1}$]", color=th["fg"])
+
+        _title(fig, f"{title}   granule morphology & horizontal divergence", t, t_unit_s, t_unit, teff_now, teff_in,
+               subtitle, dark=True)
+        fig.savefig(path, dpi=dpi, facecolor=th["bg"])
+        plt.close(fig)
+
+
+def render_multi_wavelength_frame(
+    path: str,
+    t: float,
+    x_mm: np.ndarray,
+    y_mm: np.ndarray,
+    z_mm: np.ndarray,
+    mwl: dict,
+    teff_now: float,
+    teff_in: float,
+    title: str,
+    width_px: int = 1600,
+    height_px: int = 900,
+    t_unit_s: float = 60.0,
+    t_unit: str = "min",
+    subtitle: str = "",
+) -> None:
+    """Movie 14 (box-in-a-star): Square UV (350 nm), CIE 1931 RGB, H-band (1.64 um) & CO band (4.65 um) maps + contrast & C_I(z)."""
+    th = _DARK_THEME
+    I_uv = np.asarray(mwl["I_uv"], dtype=np.float64)
+    rgb_srgb = np.asarray(mwl["rgb_srgb"], dtype=np.float32)
+    I_h = np.asarray(mwl["I_h"], dtype=np.float64)
+    I_co = np.asarray(mwl["I_co"], dtype=np.float64)
+    lams = np.asarray(mwl["lams_nm"], dtype=np.float64)
+    rms_c = np.asarray(mwl["rms_contrast"], dtype=np.float64)
+    cf_curves = mwl["cf_curves"]
+    hp_mm = float(mwl.get("Hp_mm", float(z_mm[-1] - z_mm[0]) / 20.0))
+    c_lim = float(mwl.get("mwl_c_lim") or max(45.0, float(np.nanmax(rms_c)) * 1.15))
+    ext_xy = [float(x_mm[0]), float(x_mm[-1]), float(y_mm[0]), float(y_mm[-1])]
+    idx_uv = int(np.argmin(np.abs(lams - 350.0)))
+    idx_h = int(np.argmin(np.abs(lams - 1640.0)))
+    idx_co = int(np.argmin(np.abs(lams - 4650.0)))
+
+    with plt.rc_context(_rc_theme(dark=True, font_size=11.5)):
+        fig, dpi = _canvas(width_px, height_px, facecolor=th["bg"])
+
+        # Top row: 4 exact 1:1 square maps (2.82 x 2.82 in) across the width
+        sq = 2.82
+        y_top = 4.46
+        x_pos = (0.76, 4.56, 7.92, 11.90)
+        cb_w = 0.13
+
+        # 1) UV 350 nm
+        ax = fig.add_axes([x_pos[0] / 16.0, y_top / 9.0, sq / 16.0, sq / 9.0])
+        u0, u1 = np.percentile(I_uv, [1.0, 99.3])
+        if u1 <= u0:
+            u0, u1 = 0.6, 1.4
+        im = ax.imshow(I_uv.T, origin="lower", extent=ext_xy, cmap="magma",
+                       vmin=u0, vmax=u1, interpolation="bicubic", aspect="equal")
+        ax.set_xlabel("$x$ [Mm]"); ax.set_ylabel("$y$ [Mm]")
+        ax.set_title(rf"Near-UV 350 nm" + "\n" + rf"($\delta I_\mathrm{{rms}}={rms_c[idx_uv]:.1f}\%$)",
+                     fontsize=10.0, fontweight="bold", pad=5)
+        cb = fig.colorbar(im, cax=fig.add_axes([(x_pos[0] + sq + 0.08) / 16.0, y_top / 9.0, cb_w / 16.0, sq / 9.0]))
+        cb.outline.set_edgecolor(th["spine_c"]); cb.ax.tick_params(labelsize=8.8)
+
+        # 2) CIE 1931 true-color RGB (380-650 nm, standard sRGB)
+        ax = fig.add_axes([x_pos[1] / 16.0, y_top / 9.0, sq / 16.0, sq / 9.0])
+        ax.imshow(np.transpose(rgb_srgb, (1, 0, 2)), origin="lower", extent=ext_xy,
+                  interpolation="bicubic", aspect="equal")
+        ax.set_xlabel("$x$ [Mm]")
+        ax.tick_params(axis="y", labelleft=False)
+        ax.set_title("True-Color RGB\n(CIE 1931, average at full brightness)", fontsize=10.0, fontweight="bold", pad=5)
+
+        # 3) Near-IR H-band 1.64 um (H- opacity minimum)
+        ax = fig.add_axes([x_pos[2] / 16.0, y_top / 9.0, sq / 16.0, sq / 9.0])
+        h0, h1 = np.percentile(I_h, [1.0, 99.3])
+        if h1 <= h0:
+            h0, h1 = 0.8, 1.2
+        im = ax.imshow(I_h.T, origin="lower", extent=ext_xy, cmap="inferno",
+                       vmin=h0, vmax=h1, interpolation="bicubic", aspect="equal")
+        ax.set_xlabel("$x$ [Mm]")
+        ax.tick_params(axis="y", labelleft=False)
+        ax.set_title(rf"H-Band 1.64 $\mu$m ($\mathrm{{H}}^-$ min)" + "\n"
+                     + rf"($\delta I_\mathrm{{rms}}={rms_c[idx_h]:.1f}\%$)",
+                     fontsize=10.0, fontweight="bold", pad=5)
+        cb = fig.colorbar(im, cax=fig.add_axes([(x_pos[2] + sq + 0.08) / 16.0, y_top / 9.0, cb_w / 16.0, sq / 9.0]))
+        cb.outline.set_edgecolor(th["spine_c"]); cb.ax.tick_params(labelsize=8.8)
+
+        # 4) CO fundamental band 4.65 um (upper photosphere)
+        ax = fig.add_axes([x_pos[3] / 16.0, y_top / 9.0, sq / 16.0, sq / 9.0])
+        k0, k1 = np.percentile(I_co, [1.0, 99.3])
+        if k1 <= k0:
+            k0, k1 = 0.8, 1.2
+        im = ax.imshow(I_co.T, origin="lower", extent=ext_xy, cmap="inferno",
+                       vmin=k0, vmax=k1, interpolation="bicubic", aspect="equal")
+        ax.set_xlabel("$x$ [Mm]")
+        ax.tick_params(axis="y", labelleft=False)
+        ax.set_title(rf"CO Band 4.65 $\mu$m (upper photosphere)" + "\n"
+                     + rf"($\delta I_\mathrm{{rms}}={rms_c[idx_co]:.1f}\%$)",
+                     fontsize=10.0, fontweight="bold", pad=5)
+        cb = fig.colorbar(im, cax=fig.add_axes([(x_pos[3] + sq + 0.08) / 16.0, y_top / 9.0, cb_w / 16.0, sq / 9.0]))
+        cb.outline.set_edgecolor(th["spine_c"]); cb.ax.tick_params(labelsize=8.8)
+        cb.set_label(r"$I_\lambda / \langle I_\lambda\rangle$", color=th["fg"])
+
+        # Bottom-left: Granulation RMS contrast vs wavelength (fixed per-run axes)
+        ax = fig.add_axes([0.86 / 16.0, 0.68 / 9.0, 6.45 / 16.0, 2.70 / 9.0])
+        ax.plot(lams, rms_c, "o-", color=th["accent_c"], lw=2.3, ms=5.0)
+        ax.fill_between(lams, 0.0, rms_c, color=th["accent_c"], alpha=0.16)
+        for lmark, lbl, col in [(350, "UV", "#A78BFA"), (550, "V", "#34D399"),
+                                (1640, "H-min", "#F87171"), (4650, "CO", "#F4A261")]:
+            ax.axvline(lmark, color=col, ls=":", lw=1.2, alpha=0.8)
+            ax.text(lmark * (0.975 if lmark == 4650 else 1.025), c_lim * 0.94, lbl, color=col, fontsize=8.6, va="top",
+                    ha="right" if lmark == 4650 else "left")
+        ax.set_xscale("log")
+        ax.set_xlim(320.0, 5000.0)
+        ticks = [350, 550, 800, 1250, 1640, 2200, 3700, 4650]
+        ax.set_xticks(ticks); ax.set_xticklabels([str(k) for k in ticks])
+        ax.minorticks_off()
+        ax.set_ylim(0.0, c_lim)
+        ax.set_xlabel(r"wavelength $\lambda$ [nm]")
+        ax.set_ylabel(r"granulation contrast $\delta I_\mathrm{rms}$ [%]")
+        ax.set_title("Granulation Intensity Contrast vs. Wavelength (UV to CO Band)", fontsize=10.8, fontweight="bold", pad=5)
+        ax.grid(color=th["grid_c"], lw=0.55, alpha=0.6)
+        for sp in ("top", "right"):
+            ax.spines[sp].set_visible(False)
+
+        # Bottom-right: Formation-height contribution functions C_I(z) (fixed per-run axes)
+        ax = fig.add_axes([8.35 / 16.0, 0.68 / 9.0, 6.85 / 16.0, 2.70 / 9.0])
+        for lam_k, lbl, col, ls in [
+            (350.0, "350 nm (Near-UV)", "#A78BFA", "-"),
+            (550.0, "550 nm (Optical V)", "#34D399", "-"),
+            (1640.0, r"1640 nm (H-band $\mathrm{H}^-$ min)", "#F87171", "-"),
+            (4650.0, "4650 nm (CO band)", "#F4A261", "-"),
+        ]:
+            if lam_k in cf_curves:
+                ax.plot(np.asarray(cf_curves[lam_k], dtype=np.float64), z_mm, color=col, lw=2.1, ls=ls, label=lbl)
+        ax.axhline(0.0, color=th["tau_c"], ls=":", lw=1.0, alpha=0.8)
+        z_span = 5.5 * hp_mm
+        ax.set_ylim(max(float(z_mm[0]), -z_span), min(float(z_mm[-1]), z_span))
+        ax.set_xlim(0.0, 1.08)
+        ax.set_xlabel("normalized intensity contribution function $C_I(z)$")
+        ax.set_ylabel("height $z$ [Mm]")
+        ax.set_title(r"Photospheric Formation Height by Wavelength (Deepest at 1.64 $\mu$m)",
+                     fontsize=10.5, fontweight="bold", pad=5)
+        ax.grid(color=th["grid_c"], lw=0.55, alpha=0.6)
+        for sp in ("top", "right"):
+            ax.spines[sp].set_visible(False)
+        ax.legend(fontsize=8.8, loc="upper right", framealpha=0.90)
+
+        _title(fig, f"{title}   multi-wavelength surface & formation heights", t, t_unit_s, t_unit, teff_now, teff_in,
+               subtitle, dark=True)
+        fig.savefig(path, dpi=dpi, facecolor=th["bg"])
+        plt.close(fig)
+
+
+def render_mlt_thermo_frame(
+    path: str,
+    t: float,
+    x_mm: np.ndarray,
+    z_mm: np.ndarray,
+    mlt: dict,
+    teff_now: float,
+    teff_in: float,
+    title: str,
+    width_px: int = 1600,
+    height_px: int = 900,
+    t_unit_s: float = 60.0,
+    t_unit: str = "min",
+    subtitle: str = "",
+) -> None:
+    """Movie 15 (box-in-a-star): Gamma_1(x,z) H-ionization front, nabla vs nabla_ad, <Gamma_1>(z) & velocity split."""
+    th = _DARK_THEME
+    g1_xz = np.asarray(mlt["g1_xz"], dtype=np.float64)
+    z_tau1_xz = np.asarray(mlt["z_tau1_xz"], dtype=np.float64)
+    nabla = np.asarray(mlt["nabla"], dtype=np.float64)
+    nabla_ad = np.asarray(mlt["nabla_ad"], dtype=np.float64)
+    g1_1d = np.asarray(mlt["g1_1d"], dtype=np.float64)
+    vz_up = np.asarray(mlt["vz_up"], dtype=np.float64)
+    vz_dn = np.asarray(mlt["vz_dn"], dtype=np.float64)
+    vz_rms = np.asarray(mlt["vz_rms"], dtype=np.float64)
+    cs_1d = np.asarray(mlt["cs_1d"], dtype=np.float64)
+    cs_lim = float(mlt.get("cs_lim") or max(18.0, float(np.nanpercentile(cs_1d, 95.0)) * 1.15))
+
+    with plt.rc_context(_rc_theme(dark=True, font_size=11.5)):
+        fig, dpi = _canvas(width_px, height_px, facecolor=th["bg"])
+
+        # Top-left: Corrugated H-ionization front Gamma_1(x, z) on y = 0
+        ax = fig.add_axes([0.92 / 16.0, 4.48 / 9.0, 5.85 / 16.0, 2.90 / 9.0])
+        im = _bicubic_map(ax, x_mm, z_mm, g1_xz, cmap="magma", vmin=1.12, vmax=1.67)
+        if np.any(np.isfinite(z_tau1_xz)):
+            ax.plot(x_mm, z_tau1_xz, color=th["tau_c"], ls="--", lw=1.25, alpha=0.95)
+        ax.set_ylabel("height $z$ [Mm]")
+        ax.set_xlabel("$x$ [Mm]")
+        ax.set_title(r"Adiabatic Index $\Gamma_1(x, z)$, $y=0$  (dark dip: corrugated H-ionization zone)",
+                     fontsize=10.3, fontweight="bold", pad=5)
+        cb = fig.colorbar(im, cax=fig.add_axes([6.87 / 16.0, 4.48 / 9.0, 0.17 / 16.0, 2.90 / 9.0]))
+        cb.outline.set_edgecolor(th["spine_c"]); cb.set_label(r"$\Gamma_1$", color=th["fg"])
+
+        # Top-right: Temperature gradients nabla vs nabla_ad (fixed [-0.1, 1.2] x-axis)
+        ax = fig.add_axes([8.55 / 16.0, 4.48 / 9.0, 6.55 / 16.0, 2.90 / 9.0])
+        ax.plot(nabla, z_mm, color=th["accent_c"], lw=2.3, label=r"3D mean $\nabla = \mathrm{d}\ln T / \mathrm{d}\ln P$")
+        ax.plot(nabla_ad, z_mm, color=th["tau_c"], lw=2.1, ls="--", label=r"adiabatic $\nabla_\mathrm{ad}$ (EOS)")
+        ax.fill_betweenx(z_mm, nabla_ad, nabla, where=nabla > nabla_ad, color="#F85149", alpha=0.22,
+                         label=r"superadiabatic ($\nabla > \nabla_\mathrm{ad}$)")
+        ax.axhline(0.0, color="#FFFFFF", ls=":", lw=0.9, alpha=0.6)
+        ax.set_xlim(-0.1, 1.2)
+        ax.set_xlabel(r"temperature gradient $\nabla$")
+        ax.set_ylabel("height $z$ [Mm]")
+        ax.set_title("Superadiabatic Layer & Schwarzschild Instability Boundary", fontsize=10.8, fontweight="bold", pad=5)
+        ax.grid(color=th["grid_c"], lw=0.55, alpha=0.6)
+        for sp in ("top", "right"):
+            ax.spines[sp].set_visible(False)
+        ax.legend(fontsize=8.9, loc="upper right", framealpha=0.90)
+
+        # Bottom-left: Mean Gamma_1 vs z (fixed [1.08, 1.72] x-axis)
+        ax = fig.add_axes([0.92 / 16.0, 0.68 / 9.0, 6.45 / 16.0, 2.86 / 9.0])
+        ax.plot(g1_1d, z_mm, color=th["vrms_c"], lw=2.3, label=r"$\langle\Gamma_1\rangle$ (H-ionization dip)")
+        ax.axvline(5.0 / 3.0, color="#FFFFFF", ls=":", lw=1.0, alpha=0.55, label=r"monatomic ideal gas ($5/3$)")
+        ax.axvline(4.0 / 3.0, color="#F85149", ls="--", lw=1.0, alpha=0.65, label=r"dynamical limit ($4/3$)")
+        ax.axhline(0.0, color=th["tau_c"], ls=":", lw=1.0, alpha=0.8)
+        ax.set_xlim(1.08, 1.72)
+        ax.set_xlabel(r"mean adiabatic index $\langle\Gamma_1\rangle$")
+        ax.set_ylabel("height $z$ [Mm]")
+        ax.set_title(r"Equation-of-State Ionization Zone ($\Gamma_1$ vs. Height)", fontsize=10.8, fontweight="bold", pad=5)
+        ax.grid(color=th["grid_c"], lw=0.55, alpha=0.6)
+        for sp in ("top", "right"):
+            ax.spines[sp].set_visible(False)
+        ax.legend(fontsize=8.8, loc="upper left", framealpha=0.90)
+
+        # Bottom-right: Upflow vs downflow speed split & sound speed (fixed per-run x-axis)
+        ax = fig.add_axes([8.55 / 16.0, 0.68 / 9.0, 6.55 / 16.0, 2.86 / 9.0])
+        ax.plot(vz_up, z_mm, color="#58A6FF", lw=2.1, label=r"mean upflow $\langle v_z\rangle_{>0}$")
+        ax.plot(vz_dn, z_mm, color="#F85149", lw=2.1, label=r"mean downflow $\langle -v_z\rangle_{<0}$")
+        ax.plot(vz_rms, z_mm, color="#FFFFFF", lw=2.0, ls="--", label=r"RMS $v_{z,\mathrm{rms}}$")
+        ax.plot(cs_1d, z_mm, color=th["accent_c"], lw=1.8, ls=":", label=r"sound speed $c_s$")
+        ax.axhline(0.0, color=th["tau_c"], ls=":", lw=1.0, alpha=0.8)
+        ax.set_xlim(0.0, cs_lim)
+        ax.set_xlabel(r"characteristic speed [km s$^{-1}$]")
+        ax.set_ylabel("height $z$ [Mm]")
+        ax.set_title("Convective Velocity Asymmetry: Broad Upflows vs. Fast Downdrafts",
+                     fontsize=10.6, fontweight="bold", pad=5)
+        ax.grid(color=th["grid_c"], lw=0.55, alpha=0.6)
+        for sp in ("top", "right"):
+            ax.spines[sp].set_visible(False)
+        ax.legend(fontsize=8.8, loc="upper right", framealpha=0.90)
+
+        _title(fig, f"{title}   thermodynamics, superadiabaticity & velocity split", t, t_unit_s, t_unit, teff_now, teff_in,
+               subtitle, dark=True)
         fig.savefig(path, dpi=dpi, facecolor=th["bg"])
         plt.close(fig)

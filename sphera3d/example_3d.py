@@ -54,7 +54,7 @@ def main() -> None:
     c12_c13 = 7.4                 # Carbon isotopic ratio 12C/13C (89.0 = solar)
     o16_o18 = 500.0                # Oxygen isotopic ratio 16O/18O (500.0 = solar)
     resolving_power = 20000.0      # Opacity-sampling resolution used to build the binned opacities
-    n_opacity_bins = 8             # Number of opacity bins (wavelengths grouped by formation depth; edges evenly
+    n_opacity_bins = 12             # Number of opacity bins (wavelengths grouped by formation depth; edges evenly
                                    # spaced in log10 tau_Ross from 0 to -3). More bins = more accurate radiative
                                    # transfer, cost ~ proportional (4: 0, -1.5, -3; 6: 0, -0.75, ..., -3; 12: ...)
 
@@ -81,7 +81,7 @@ def main() -> None:
     model_type = "auto"
 
     # Star in a box (global model; grid nx^3, so nx = ny = nz; box/vertical-grid settings below are not used)
-    global_box_half_width = 1.5    # Half of the box side [R] (R = tau_Ross = 1 radius of the 1D model; star at the centre)
+    global_box_half_width = 2.0    # Half of the box side [R] (R = tau_Ross = 1 radius of the 1D model; star at the centre)
     core_radius = 0.2              # Core radius [R]: gravity smoothed, kept on its adiabat and motions damped inside it
     luminosity_lsun = None         # Luminosity of the starting model's envelope [Lsun] (None = 4 pi R^2 sigma Teff^4)
     envelope_mass_fraction = 0.5   # Gas mass of the starting envelope / stellar mass (rest = the core's point mass)
@@ -95,7 +95,7 @@ def main() -> None:
     # log tau_Ross = -8 of the 1D model (continued above its top), so the 3D model covers log tau -6.9
     # (the run prints H_p and the resulting box; Arcturus: ~2600 Mm wide). Very extended stars (H_p not small
     # compared with the radius, e.g. logg < ~0.5) get a box limited to 0.5 R wide and 0.25 R deep, with a warning.
-    nx, ny, nz = 64, 64, 64        # Number of cells in x, y, z. nz > 64: the extra vertical cells first refine the
+    nx, ny, nz = 128, 128, 128        # Number of cells in x, y, z. nz > 64: the extra vertical cells first refine the
                                    # layers above the surface at the same surface cell (time step; ~1.5x cost at
                                    # nz 96: the Sun's cells at +5 H_p 0.52 -> 0.16 H_p, uniform 0.094 H_p at nz 128),
                                    # then the whole grid
@@ -122,6 +122,11 @@ def main() -> None:
     n_mu = 2                     # Gauss-Legendre ray inclinations per hemisphere (spherical: at the surface, z = 0)
     n_phi = 8                      # Ray azimuths per inclination (spherical: must be even)
     n_tangent = 8                  # Spherical only: grazing (tangent) rays
+    rt_ray_sampling = "lookup"     # Opacity and emission on the rays (box and star in a box): "lookup" (default) = the
+                                   # opacity tables looked up at the T, P, rho interpolated to the ray, with up to
+                                   # rt_substeps steps between two levels;
+                                   # "linear" = the scheme until 2026-12-22, only to reproduce or continue older runs
+    rt_substeps = 4                # Largest number of sub-steps (used only where opacity or emission change steeply)
     # Hydrodynamics scheme (box in a star; the star-in-a-box model always uses "muscl"):
     #   "muscl": MUSCL-Hancock + HLLC Riemann solver: second order in space and time (the original scheme).
     #   "weno5": WENO5-Z reconstruction + low-dissipation HLLC-LM Riemann solver + 3rd-order Runge-Kutta: fifth
@@ -142,6 +147,12 @@ def main() -> None:
     # Star in a box: None = a mixing-length envelope carrying the luminosity below the 1D model (recommended);
     # a number = an adiabatic interior of that entropy instead.
     s_bottom = None                # e.g. 1.85e9
+    match_teff = False             # True: correct the bottom entropy (starting from s_bottom) in steps until the mean 3D
+                                   # Teff agrees with the input teff; each correction restarts the relaxation test, so
+                                   # the run takes longer. Needs run_until_relaxed = True (box in a star).
+                                   # False: the entropy stays fixed and Teff is a prediction
+    match_teff_tol = 10.0          # Allowed difference between the mean 3D Teff and the input teff [K]. Useful down to
+                                   # the statistical error of the mean, up to ~0.2% of Teff (relax_teff_error)
     alpha_mlt = "magic2015"        # Mixing length alpha of the 1D reference model: "magic2015" (3D calibration of
                                    # Magic et al. 2015: Sun 1.975, Arcturus 1.85) or a number (e.g. 1.5)
     bottom_mlt_alpha = None        # Mixing length alpha of that continuation (None = the 1D model's alpha; larger =
@@ -171,22 +182,36 @@ def main() -> None:
     # run_time_factor are then not used. More tolerances: relax_teff_error, relax_structure_tol, relax_entropy_tol,
     # relax_vrms_tol, relax_pmode_tol, relax_mass_tol, relax_radius_tol, relax_trend_sigma (see the README).
     run_until_relaxed = True
-    relax_window_turnovers = 2.0   # Test window [turnovers]; the Teff average and the 1D files then use this window
+    relax_window_turnovers = 2.0   # Test window [turnovers]
     relax_skip_turnovers = 0.5     # Turnovers before the window (start-up transient)
     relax_max_time_factor = 20.0   # Limit of a run_until_relaxed run [x the automatic run length]
+    # Averaging phase (run_until_relaxed): once relaxed, the run goes on for average_turnovers turnovers without box
+    # shifts, and only these are averaged (Teff, <3D> model, 1D files). At their end all criteria must hold over them
+    # within average_margin x their limits; if not, the run goes on and the averaging window moves along (nothing
+    # starts over) until they do, for at most average_max_extra more turnovers.
+    average_turnovers = 2.0        # Length of the averaging phase [turnovers]; 0 = none: stop when relaxed and average
+                                   # the test window
+    average_margin = 1.5           # 1.0 = the limits themselves; larger = more tolerant of small fluctuations
+    average_max_extra = 2.0        # 0 = always stop after average_turnovers (with a warning if no longer relaxed)
     relax_teff_tol = 0.002         # Teff steady: no trend beyond 2 sigma or this x Teff
     relax_flux_tol = 0.05          # Total energy flux constant with depth within this fraction
     relax_frame_stride = 1         # Relaxation pages with every n-th frame (0 = none)
     run_name = "Arcturus"            # Output folder name: <output_dir>/<run_name>/
+    continue_run = False           # True:  continue the run in this folder from its last snapshot, if that was made with
+                                   #        the parameters set here (star, composition, opacities, box, grid, radiative
+                                   #        transfer, hydro scheme; run length, relaxation test, frames and plots may
+                                   #        differ). No snapshot yet: fresh run. Snapshot of other parameters: the run
+                                   #        stops with a list of the differences and deletes nothing.
+                                   # False: completely fresh run; DELETES the old frames and snapshots of this run_name
 
     # PNG frames and video
-    n_frames = 1200                 # Number of PNG frames (= video frames), evenly spaced in time from t = 0 to the
+    n_frames = 1000                 # Number of PNG frames (= video frames), evenly spaced in time from t = 0 to the
                                    # end of the run, both included (the video lasts n_frames / video_fps seconds)
     frame_width = 2560             # Width of the PNG frames and of the video [px] (even number)
     frame_height = 1440             # Height of the PNG frames and of the video [px] (even number)
     video_fps = 30                 # Video frames per second
     video_crf = 20                 # H.264 quality (CRF): 0 = lossless, 18 ~ visually lossless, 23 = default, 51 = worst
-    frame_workers = 4              # Background processes drawing the PNG frames (0 = draw in the main process)
+    frame_workers = 8              # Background processes drawing the PNG frames (0 = draw in the main process)
     video_streaming = True         # Encode the videos while the run goes on (growing parts in video_parts/, joined
                                    # at the end); False = encode them from the PNG frames at the end of the run
     show_velocity_arrows = False    # Draw velocity arrows on the temperature slice of frame_*.png (False = hide)
@@ -208,6 +233,14 @@ def main() -> None:
         "shocks_vorticity": True,    # png_shocks_vorticity/shk_*.png + _shocks_vorticity.mp4: Mach, shocks, vorticity (box)
         "power_spectrum": True,      # png_power_spectrum/pwr_*.png + _power_spectrum.mp4: granulation scales & spectra (box)
         "radiative_engine": True,    # png_radiative_engine/rad_*.png + _radiative_engine.mp4: Q_rad, entropy & n_e (box)
+        "convection_budget": True,   # png_convection_budget/conv_*.png + _convection_budget.mp4: flux budget & buoyancy (box)
+        "spectral_line": True,       # png_spectral_line/spec_*.png + _spectral_line.mp4: 3D line, bisector & Doppler (box)
+        "plume_3d": True,            # png_plume_3d/plume_*.png + _plume_3d.mp4: 3D volumetric plumes, vortices & shocks (box)
+        "waves_stability": True,     # png_waves_stability/waves_*.png + _waves_stability.mp4: waves, rev. gran. & N^2 (box)
+        "granule_census": True,      # png_granule_census/gran_*.png + _granule_census.mp4: granule segmentation & div_h (box)
+        "multi_wavelength": True,    # png_multi_wavelength/mwl_*.png + _multi_wavelength.mp4: UV, RGB, H-band & CO 4.65 um (box)
+        "mlt_thermo": True,          # png_mlt_thermo/mlt_*.png + _mlt_thermo.mp4: Gamma_1, nabla vs nabla_ad & v split (box)
+        "temperature_slice": True,   # png_temperature_slice/tslice_*.png + _temperature_slice.mp4: T slice only, on black (box)
         "structure_1d_vs_3d": True,  # <run_name>_structure_1d_vs_3d.png (end of run): 1D model vs <3D> average
     }
 
@@ -245,12 +278,16 @@ def main() -> None:
         n_mu=n_mu,
         n_phi=n_phi,
         n_tangent=n_tangent,
+        rt_ray_sampling=rt_ray_sampling,
+        rt_substeps=rt_substeps,
         hydro_scheme=hydro_scheme,
         cfl=cfl,
         bottom_boundary=bottom_boundary,
         perturbation_kms=perturbation_kms,
         seed=seed,
         s_bottom=s_bottom,
+        match_teff=match_teff,
+        match_teff_tol=match_teff_tol,
         alpha_mlt=alpha_mlt,
         bottom_mlt_alpha=bottom_mlt_alpha,
         recenter_photosphere=recenter_photosphere,
@@ -264,11 +301,15 @@ def main() -> None:
         relax_window_turnovers=relax_window_turnovers,
         relax_skip_turnovers=relax_skip_turnovers,
         relax_max_time_factor=relax_max_time_factor,
+        average_turnovers=average_turnovers,
+        average_margin=average_margin,
+        average_max_extra=average_max_extra,
         relax_teff_tol=relax_teff_tol,
         relax_flux_tol=relax_flux_tol,
         relax_frame_stride=relax_frame_stride,
         use_gpu=use_gpu,
         run_name=run_name,
+        continue_run=continue_run,
         work_dir=SPHERA_DIR,
         **({} if output_dir is None else {"out_root": output_dir}),
         n_frames=n_frames,

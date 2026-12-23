@@ -231,9 +231,9 @@ __device__ __forceinline__ void eval_continuum_analytic(
         if (kff > 0.0) kap += kff;
     }
 
-    // 2) H2- free-free: John (1975) table, evaluated as in MARCS / Turbospectrum (see continuum.py): quadratic
-    //    Lagrange in wavelength on ln(kappa) (T interpolation done per layer on the host, pl[30..39]), zero
-    //    outside the table, times the stimulated-emission factor
+    // 2) H2- free-free: John (1975) table (see continuum.py): quadratic Lagrange in wavelength on ln(kappa)
+    //    (T interpolation done per layer on the host, pl[30..39]), zero outside the table; stimulated emission
+    //    is already included in the table
     if (n_h2 > 0.0 && P_e > 0.0 && pl[40] > 0.5) {
         const double h2m_lam[10] = {__H2M_LAM_A__};
         double lam_a = wl_nm * 10.0;
@@ -248,8 +248,7 @@ __device__ __forceinline__ void eval_continuum_analytic(
             double a2 = dxx1 * dxx3 / (dx21 * dx32);
             double a3 = dxx1 * dxx2 / (dx31 * dx32);
             double ln_k2 = a1 * pl[30 + b] - a2 * pl[31 + b] + a3 * pl[32 + b];
-            double stim2 = -expm1(-C2_CM_K_D / (wl_nm * 1.0e-7 * T));
-            kap += n_h2 * P_e * exp(ln_k2) * stim2;
+            kap += n_h2 * P_e * exp(ln_k2);
         }
     }
 

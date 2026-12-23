@@ -17,6 +17,8 @@ import math
 
 import numpy as np
 
+from .ray_tables import CUDA_LOOKUP
+
 _SRC = r"""
 __device__ __forceinline__ double shear_sample(const double* plane, int ix, int iy, int ox, int oy,
                                                double fx, double fy, int nx, int ny)
@@ -39,6 +41,49 @@ __device__ __forceinline__ void interval(double c0, double c1, double h, double 
     *dtau = dt;
     *e = exp(-dt);
     *phi = (dt > 1.0e-6) ? (-expm1(-dt) / fmax(dt, 1.0e-300)) : (1.0 - 0.5 * dt);
+}
+
+// second half of a plane-parallel sweep (rt_sweep, rt_sweep_tab): emergent flux, downward sweep (qd: exp(-dtau) and ab:
+// A_dn of every interval), qs <- q_up + q_dn, qd <- d(q_up - q_dn) / dz. q = q_up at the top, s_top, tt = tau_top there
+__device__ __forceinline__ void rt_sweep_finish(double q, double s_top, double tt, double m, const double* hz, double* qs,
+                                                double* qd, const double* ab, double* fluxo, int nz, long long pl, long long col)
+{
+    // top: incoming I- = S_top (1 - exp(-tau_top / mu)); emergent flux contribution of this bin
+    double ext = exp(-tt / m);
+    double I_out = q + s_top;
+    double I_in = s_top * (1.0 - ext);
+    *fluxo = m * (I_out - I_in);
+
+    // downward sweep: qs <- q_up + q_dn, qd <- q_up - q_dn
+    double qdn = -s_top * ext;
+    double qup = qs[(long long)(nz - 1) * pl + col];
+    qs[(long long)(nz - 1) * pl + col] = qup + qdn;
+    qd[(long long)(nz - 1) * pl + col] = qup - qdn;
+    for (int k = nz - 2; k >= 0; --k) {
+        long long ik = (long long)k * pl + col;
+        qdn = qdn * qd[ik] + ab[ik];
+        qup = qs[ik];
+        qs[ik] = qup + qdn;
+        qd[ik] = qup - qdn;
+    }
+    // column derivative of q_up - q_dn (in place, keeping the original neighbours in registers): 3-point Lagrange
+    // (rt.py), one-sided 3-point at the top, at the bottom that of the level above
+    double qkm2 = 0.0;
+    double qkm1 = qd[col];
+    double qk = qd[pl + col];
+    for (int k = 1; k < nz - 1; ++k) {
+        double qp = qd[(long long)(k + 1) * pl + col];
+        double h1 = hz[k - 1], h2 = hz[k];
+        qd[(long long)k * pl + col] = -h2 / (h1 * (h1 + h2)) * qkm1 + (h2 - h1) / (h1 * h2) * qk
+                                      + h1 / (h2 * (h1 + h2)) * qp;
+        qkm2 = qkm1; qkm1 = qk; qk = qp;
+    }
+    {
+        double a1 = hz[nz - 3], a2 = hz[nz - 2];
+        qd[(long long)(nz - 1) * pl + col] = a2 / (a1 * (a1 + a2)) * qkm2 - (a1 + a2) / (a1 * a2) * qkm1
+                                             + (2.0 * a2 + a1) / (a2 * (a1 + a2)) * qk;
+    }
+    qd[col] = qd[pl + col];
 }
 
 // A: one thread per (f, b, ix, iy) in the sheared frame of family f
@@ -91,44 +136,8 @@ extern "C" __global__ void rt_sweep(const double* chi, const double* S, const do
         q = q * e - a;
         qs[(long long)k * pl + col] = q;
     }
-    // top: incoming I- = S_top (1 - exp(-tau_top / mu)); emergent flux contribution of this bin
-    double s_top = s_cur;
     double tt = shear_sample(ttop + (long long)b * pl, ix, iy, ox[nz - 1], oy[nz - 1], fxk[nz - 1], fyk[nz - 1], nx, ny);
-    double ext = exp(-tt / m);
-    double I_out = q + s_top;
-    double I_in = s_top * (1.0 - ext);
-    fluxb[((long long)f * nb + b) * pl + col] = m * (I_out - I_in);
-
-    // downward sweep: qs <- q_up + q_dn, qd <- q_up - q_dn
-    double qdn = -s_top * ext;
-    double qup = qs[(long long)(nz - 1) * pl + col];
-    qs[(long long)(nz - 1) * pl + col] = qup + qdn;
-    qd[(long long)(nz - 1) * pl + col] = qup - qdn;
-    for (int k = nz - 2; k >= 0; --k) {
-        long long ik = (long long)k * pl + col;
-        qdn = qdn * qd[ik] + ab[ik];
-        qup = qs[ik];
-        qs[ik] = qup + qdn;
-        qd[ik] = qup - qdn;
-    }
-    // column derivative of q_up - q_dn (in place, keeping the original neighbours in registers): 3-point Lagrange
-    // (rt.py), one-sided 3-point at the top, at the bottom that of the level above
-    double qkm2 = 0.0;
-    double qkm1 = qd[col];
-    double qk = qd[pl + col];
-    for (int k = 1; k < nz - 1; ++k) {
-        double qp = qd[(long long)(k + 1) * pl + col];
-        double h1 = hz[k - 1], h2 = hz[k];
-        qd[(long long)k * pl + col] = -h2 / (h1 * (h1 + h2)) * qkm1 + (h2 - h1) / (h1 * h2) * qk
-                                      + h1 / (h2 * (h1 + h2)) * qp;
-        qkm2 = qkm1; qkm1 = qk; qk = qp;
-    }
-    {
-        double a1 = hz[nz - 3], a2 = hz[nz - 2];
-        qd[(long long)(nz - 1) * pl + col] = a2 / (a1 * (a1 + a2)) * qkm2 - (a1 + a2) / (a1 * a2) * qkm1
-                                             + (2.0 * a2 + a1) / (a2 * (a1 + a2)) * qk;
-    }
-    qd[col] = qd[pl + col];
+    rt_sweep_finish(q, s_cur, tt, m, hz, qs, qd, ab, fluxb + ((long long)f * nb + b) * pl + col, nz, pl, col);
 }
 
 // B: vertical optical depth of every bin from the top, tau_v[b, k, ix, iy]
@@ -222,6 +231,37 @@ extern "C" __global__ void rt_vint(const double* chi, const double* S, const dou
 }
 
 // ===================== spherical geometry (rt_spherical.py) =====================
+__device__ __forceinline__ void rts_derivative(double* du, double* dd, const double* s, int k0, int nz, long long pl,
+                                               long long col)
+{
+    // dI/ds along both halves (s increasing upward), in place: 3-point Lagrange (rt_spherical.lagrange3; the
+    // spacing next to a tangent ray's turning level has a fixed ratio), one-sided 3-point at the top, at k0 that of
+    // the level above
+    double* arrs[2] = {du, dd};
+    for (int a = 0; a < 2; ++a) {
+        double* I = arrs[a];
+        if (nz - k0 < 3) {
+            double d = (I[(long long)(k0 + 1) * pl + col] - I[(long long)k0 * pl + col]) / (s[k0 + 1] - s[k0]);
+            I[(long long)k0 * pl + col] = d; I[(long long)(k0 + 1) * pl + col] = d;
+            continue;
+        }
+        double ikm2 = 0.0;
+        double ikm1 = I[(long long)k0 * pl + col];
+        double ik = I[(long long)(k0 + 1) * pl + col];
+        for (int k = k0 + 1; k < nz - 1; ++k) {
+            double ip = I[(long long)(k + 1) * pl + col];
+            double h1 = s[k] - s[k - 1], h2 = s[k + 1] - s[k];
+            I[(long long)k * pl + col] = -h2 / (h1 * (h1 + h2)) * ikm1 + (h2 - h1) / (h1 * h2) * ik
+                                         + h1 / (h2 * (h1 + h2)) * ip;
+            ikm2 = ikm1; ikm1 = ik; ik = ip;
+        }
+        double a1 = s[nz - 2] - s[nz - 3], a2 = s[nz - 1] - s[nz - 2];
+        I[(long long)(nz - 1) * pl + col] = a2 / (a1 * (a1 + a2)) * ikm2 - (a1 + a2) / (a1 * a2) * ikm1
+                                            + (2.0 * a2 + a1) / (a2 * (a1 + a2)) * ik;
+        I[(long long)k0 * pl + col] = I[(long long)(k0 + 1) * pl + col];
+    }
+}
+
 // A: one thread per (family, bin, ray column); down sweep on the down-going half, up sweep on the up-going half
 extern "C" __global__ void rts_sweep(const double* chi, const double* S, const double* ttop,
                                      const int* uox, const int* uoy, const double* ufx, const double* ufy,
@@ -295,32 +335,7 @@ extern "C" __global__ void rts_sweep(const double* chi, const double* S, const d
         c_prev = c_k; s_prev = s_k;
     }
     FO[((long long)f * nb + b) * pl + col] = q + s_prev;
-    // dI/ds along both halves (s increasing upward), in place: 3-point Lagrange (rt_spherical.lagrange3; the
-    // spacing next to a tangent ray's turning level has a fixed ratio), one-sided 3-point at the top, at k0 that of
-    // the level above
-    double* arrs[2] = {du, dd};
-    for (int a = 0; a < 2; ++a) {
-        double* I = arrs[a];
-        if (nz - k0 < 3) {
-            double d = (I[(long long)(k0 + 1) * pl + col] - I[(long long)k0 * pl + col]) / (s[k0 + 1] - s[k0]);
-            I[(long long)k0 * pl + col] = d; I[(long long)(k0 + 1) * pl + col] = d;
-            continue;
-        }
-        double ikm2 = 0.0;
-        double ikm1 = I[(long long)k0 * pl + col];
-        double ik = I[(long long)(k0 + 1) * pl + col];
-        for (int k = k0 + 1; k < nz - 1; ++k) {
-            double ip = I[(long long)(k + 1) * pl + col];
-            double h1 = s[k] - s[k - 1], h2 = s[k + 1] - s[k];
-            I[(long long)k * pl + col] = -h2 / (h1 * (h1 + h2)) * ikm1 + (h2 - h1) / (h1 * h2) * ik
-                                         + h1 / (h2 * (h1 + h2)) * ip;
-            ikm2 = ikm1; ikm1 = ik; ik = ip;
-        }
-        double a1 = s[nz - 2] - s[nz - 3], a2 = s[nz - 1] - s[nz - 2];
-        I[(long long)(nz - 1) * pl + col] = a2 / (a1 * (a1 + a2)) * ikm2 - (a1 + a2) / (a1 * a2) * ikm1
-                                            + (2.0 * a2 + a1) / (a2 * (a1 + a2)) * ik;
-        I[(long long)k0 * pl + col] = I[(long long)(k0 + 1) * pl + col];
-    }
+    rts_derivative(du, dd, s, k0, nz, pl, col);
 }
 
 // C: heating per cell from both halves of every family (back to the box frame)
@@ -378,6 +393,155 @@ extern "C" __global__ void rts_flux(const double* fo, const double* fi,
     flux[tid] += acc;
 }
 
+// ===================== table lookups on the ray with sub-steps (ray_tables.py) =====================
+""" + CUDA_LOOKUP + r"""__device__ __forceinline__ void ray_point(const RayTab& T, const double* LT, const double* LP, const double* LR, int k,
+                                          int ix, int iy, const int* ox, const int* oy, const double* fx, const double* fy,
+                                          int nx, int ny, RayPt& o)
+{
+    long long q = (long long)k * nx * ny;
+    o.t = shear_sample(LT + q, ix, iy, ox[k], oy[k], fx[k], fy[k], nx, ny);
+    o.p = shear_sample(LP + q, ix, iy, ox[k], oy[k], fx[k], fy[k], nx, ny);
+    o.r = shear_sample(LR + q, ix, iy, ox[k], oy[k], fx[k], fy[k], nx, ny);
+    ray_lookup(T, o);
+}
+
+// rt_sweep with the gas interpolated to the ray and looked up there; b0: first bin of the chunk in the tables
+extern "C" __global__ void rt_sweep_tab(const double* LT, const double* LP, const double* LR, const double* Htop,
+                                        const double* lnk, const double* lnB, const double* g, int nT, int nP, int nTB,
+                                        int nsub, double tol, int b0,
+                                        const int* gox, const int* goy, const double* gfx, const double* gfy,
+                                        const double* mu, const double* hz,
+                                        double* qsum, double* dqd, double* abuf, double* fluxb,
+                                        int nfam, int nb, int nz, int nx, int ny)
+{
+    long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long pl = (long long)nx * ny;
+    if (tid >= (long long)nfam * nb * pl) return;
+    int iy = tid % ny, ix = (tid / ny) % nx, b = (tid / pl) % nb, f = tid / (pl * nb);
+    long long col = (long long)ix * ny + iy, fb = ((long long)f * nb + b) * nz * pl;
+    double* qs = qsum + fb; double* qd = dqd + fb; double* ab = abuf + fb;
+    const int* ox = gox + (long long)f * nz; const int* oy = goy + (long long)f * nz;
+    const double* fxk = gfx + (long long)f * nz; const double* fyk = gfy + (long long)f * nz;
+    double m = mu[f], E, Au, Ad, tau, q = 0.0;
+    RayTab T = {lnk, lnB, g, b0 + b, nT, nP, nTB, nsub, tol};
+    RayPt A, B;
+    ray_point(T, LT, LP, LR, 0, ix, iy, ox, oy, fxk, fyk, nx, ny, A);
+    for (int k = 1; k < nz; ++k) {
+        ray_point(T, LT, LP, LR, k, ix, iy, ox, oy, fxk, fyk, nx, ny, B);
+        ray_compose(T, A, B, 0.0, hz[k - 1] / m, 0, &E, &Au, &Ad, &tau);
+        if (k == 1) { q = fmax(-(B.s - A.s) / fmax(tau, 1.0), -A.s); qs[col] = q; }      // bottom as in rt_sweep
+        qd[(long long)(k - 1) * pl + col] = E;
+        ab[(long long)(k - 1) * pl + col] = Ad;
+        q = q * E - Au;
+        qs[(long long)k * pl + col] = q;
+        A = B;
+    }
+    double tt = A.c * shear_sample(Htop, ix, iy, ox[nz - 1], oy[nz - 1], fxk[nz - 1], fyk[nz - 1], nx, ny);
+    rt_sweep_finish(q, A.s, tt, m, hz, qs, qd, ab, fluxb + ((long long)f * nb + b) * pl + col, nz, pl, col);
+}
+
+// rts_sweep with the gas interpolated to the ray and looked up there
+extern "C" __global__ void rts_sweep_tab(const double* LT, const double* LP, const double* LR, const double* Htop,
+                                         const double* lnk, const double* lnB, const double* g, int nT, int nP, int nTB,
+                                         int nsub, double tol, int b0,
+                                         const int* uox, const int* uoy, const double* ufx, const double* ufy,
+                                         const int* dox, const int* doy, const double* dfx, const double* dfy,
+                                         const double* sp, const int* k0a, const int* corea, const double* mutop,
+                                         double* QU, double* QD, double* DU, double* DD, double* FO, double* FI,
+                                         int nfam, int nb, int nz, int nx, int ny)
+{
+    long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long pl = (long long)nx * ny;
+    if (tid >= (long long)nfam * nb * pl) return;
+    int iy = tid % ny, ix = (tid / ny) % nx, b = (tid / pl) % nb, f = tid / (pl * nb);
+    long long col = (long long)ix * ny + iy, fb = ((long long)f * nb + b) * nz * pl, o = (long long)f * nz;
+    double* qu = QU + fb; double* qd = QD + fb; double* du = DU + fb; double* dd = DD + fb;
+    const double* s = sp + o;
+    int k0 = k0a[f], core = corea[f], kt = nz - 1;
+    for (int k = 0; k < k0; ++k) {
+        long long i = (long long)k * pl + col;
+        qu[i] = 0.0; qd[i] = 0.0; du[i] = 0.0; dd[i] = 0.0;
+    }
+    RayTab T = {lnk, lnB, g, b0 + b, nT, nP, nTB, nsub, tol};
+    RayPt A, B;
+    double E, Au, Ad, tau;
+    // downward sweep
+    ray_point(T, LT, LP, LR, kt, ix, iy, dox + o, doy + o, dfx + o, dfy + o, nx, ny, B);
+    double tt = B.c * shear_sample(Htop, ix, iy, dox[o + kt], doy[o + kt], dfx[o + kt], dfy[o + kt], nx, ny);
+    double ext = exp(-tt / mutop[f]);
+    double q = -B.s * ext;
+    qd[(long long)kt * pl + col] = q;
+    dd[(long long)kt * pl + col] = q + B.s;
+    FI[((long long)f * nb + b) * pl + col] = B.s * (1.0 - ext);
+    for (int k = nz - 2; k >= k0; --k) {
+        ray_point(T, LT, LP, LR, k, ix, iy, dox + o, doy + o, dfx + o, dfy + o, nx, ny, A);
+        ray_compose(T, A, B, s[k], s[k + 1], !core, &E, &Au, &Ad, &tau);
+        q = q * E + Ad;
+        qd[(long long)k * pl + col] = q;
+        dd[(long long)k * pl + col] = q + A.s;
+        B = A;
+    }
+    // upward sweep
+    ray_point(T, LT, LP, LR, k0, ix, iy, uox + o, uoy + o, ufx + o, ufy + o, nx, ny, A);
+    if (!core) q = dd[(long long)k0 * pl + col] - A.s;                    // turning point: I_up = I_dn
+    for (int k = k0 + 1; k < nz; ++k) {
+        ray_point(T, LT, LP, LR, k, ix, iy, uox + o, uoy + o, ufx + o, ufy + o, nx, ny, B);
+        ray_compose(T, A, B, s[k - 1], s[k], !core, &E, &Au, &Ad, &tau);
+        if (k == k0 + 1) {
+            if (core) q = fmax(-(B.s - A.s) / fmax(tau, 1.0), -A.s);      // bottom as in rts_sweep
+            qu[(long long)k0 * pl + col] = q;
+            du[(long long)k0 * pl + col] = q + A.s;
+        }
+        q = q * E - Au;
+        qu[(long long)k * pl + col] = q;
+        du[(long long)k * pl + col] = q + B.s;
+        A = B;
+    }
+    FO[((long long)f * nb + b) * pl + col] = q + A.s;
+    rts_derivative(du, dd, s, k0, nz, pl, col);
+}
+
+// emergent intensity of every (ray inclination, bin, pixel) with the gas interpolated to the ray and looked up there
+// (surface image: one vertical ray; limb darkening: viz_extra); shifts and pixels as rt_oblique_intensity
+extern "C" __global__ void rt_intensity_tab(const double* LT, const double* LP, const double* LR, const double* Htop,
+                                            const double* lnk, const double* lnB, const double* g, int nT, int nP, int nTB,
+                                            int nsub, double tol, int b0,
+                                            const int* gox, const int* goy, const double* gfx, const double* gfy,
+                                            const double* mus, const double* hz, double* I_mb,
+                                            int nmu, int nb, int nz, int nx, int ny)
+{
+    long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long pl = (long long)nx * ny;
+    if (tid >= (long long)nmu * nb * pl) return;
+    int iy = tid % ny, ix = (tid / ny) % nx, b = (tid / pl) % nb, mi = tid / (pl * nb);
+    long long o = (long long)mi * nz;
+    double m = mus[mi], E, Au, Ad, tau, q = 0.0;
+    RayTab T = {lnk, lnB, g, b0 + b, nT, nP, nTB, nsub, tol};
+    RayPt A, B;
+    ray_point(T, LT, LP, LR, 0, ix, iy, gox + o, goy + o, gfx + o, gfy + o, nx, ny, A);
+    for (int k = 1; k < nz; ++k) {
+        ray_point(T, LT, LP, LR, k, ix, iy, gox + o, goy + o, gfx + o, gfy + o, nx, ny, B);
+        ray_compose(T, A, B, 0.0, hz[k - 1] / m, 0, &E, &Au, &Ad, &tau);
+        if (k == 1) q = fmax(-(B.s - A.s) / fmax(tau, 1.0), -A.s);
+        q = q * E - Au;
+        A = B;
+    }
+    double tt = A.c * shear_sample(Htop, ix, iy, gox[o + nz - 1], goy[o + nz - 1], gfx[o + nz - 1], gfy[o + nz - 1], nx, ny);
+    I_mb[tid] = fmax(A.s + q * exp(-tt / m), 0.0);
+}
+
+// shear_sample in the logarithm (viz_extra._shift_log_dev)
+__device__ __forceinline__ double shear_sample_log(const double* plane, int ix, int iy, int ox, int oy,
+                                                   double fx, double fy, int nx, int ny)
+{
+    int x0 = (ix + ox) % nx; if (x0 < 0) x0 += nx;
+    int y0 = (iy + oy) % ny; if (y0 < 0) y0 += ny;
+    int x1 = (x0 + 1) % nx, y1 = (y0 + 1) % ny;
+    double a = log(fmax(plane[(long long)x0 * ny + y0], 1.0e-300)), b = log(fmax(plane[(long long)x0 * ny + y1], 1.0e-300));
+    double c = log(fmax(plane[(long long)x1 * ny + y0], 1.0e-300)), d = log(fmax(plane[(long long)x1 * ny + y1], 1.0e-300));
+    return exp((1.0 - fx) * ((1.0 - fy) * a + fy * b) + fx * ((1.0 - fy) * c + fy * d));
+}
+
 // Bolometric emergent intensity along nmu inclined rays (viz_extra limb_darkening):
 // one thread per (m_idx, b, ix, iy), sweeping upward k = 0 .. nz - 1 in registers (zero 3D/4D temporaries).
 extern "C" __global__ void rt_oblique_intensity(const double* chi, const double* S, const double* ttop,
@@ -403,25 +567,148 @@ extern "C" __global__ void rt_oblique_intensity(const double* chi, const double*
     const double* fyk = gfy + (long long)mi * nz;
     double m = mus[mi];
 
-    double c_prev = shear_sample(chib, ix, iy, ox[0], oy[0], fxk[0], fyk[0], nx, ny);
-    double s_prev = shear_sample(Sb, ix, iy, ox[0], oy[0], fxk[0], fyk[0], nx, ny);
-    double c_cur = shear_sample(chib + pl, ix, iy, ox[1], oy[1], fxk[1], fyk[1], nx, ny);
-    double s_cur = shear_sample(Sb + pl, ix, iy, ox[1], oy[1], fxk[1], fyk[1], nx, ny);
+    double c_prev = shear_sample_log(chib, ix, iy, ox[0], oy[0], fxk[0], fyk[0], nx, ny);
+    double s_prev = shear_sample_log(Sb, ix, iy, ox[0], oy[0], fxk[0], fyk[0], nx, ny);
+    double c_cur = shear_sample_log(chib + pl, ix, iy, ox[1], oy[1], fxk[1], fyk[1], nx, ny);
+    double s_cur = shear_sample_log(Sb + pl, ix, iy, ox[1], oy[1], fxk[1], fyk[1], nx, ny);
     double e, phi, dtau;
     interval(c_prev, c_cur, hz[0], m, &e, &phi, &dtau);
     double q = fmax(-(s_cur - s_prev) / fmax(dtau, 1.0), -s_prev);
     q = q * e - (s_cur - s_prev) * phi;
     for (int k = 2; k < nz; ++k) {
         c_prev = c_cur; s_prev = s_cur;
-        c_cur = shear_sample(chib + (long long)k * pl, ix, iy, ox[k], oy[k], fxk[k], fyk[k], nx, ny);
-        s_cur = shear_sample(Sb + (long long)k * pl, ix, iy, ox[k], oy[k], fxk[k], fyk[k], nx, ny);
+        c_cur = shear_sample_log(chib + (long long)k * pl, ix, iy, ox[k], oy[k], fxk[k], fyk[k], nx, ny);
+        s_cur = shear_sample_log(Sb + (long long)k * pl, ix, iy, ox[k], oy[k], fxk[k], fyk[k], nx, ny);
         interval(c_prev, c_cur, hz[k - 1], m, &e, &phi, &dtau);
         q = q * e - (s_cur - s_prev) * phi;
     }
-    double tt = shear_sample(ttop + (long long)b * pl, ix, iy, ox[nz - 1], oy[nz - 1],
+    double tt = shear_sample_log(ttop + (long long)b * pl, ix, iy, ox[nz - 1], oy[nz - 1],
                              fxk[nz - 1], fyk[nz - 1], nx, ny);
     double I_b = s_cur + q * exp(-tt / m);
     I_mb[tid] = (I_b > 0.0) ? I_b : 0.0;
+}
+
+// Synthetic LTE vertical (mu = 1) spectral line pair + continuum (viz_extra spectral_line):
+// one thread per (iv, ix, iy), sweeping k = 0 .. nz_s - 1 in registers with zero 3D temporaries.
+extern "C" __global__ void rt_synth_lines(const double* B, const double* cc, const double* eb,
+                                          const double* vw, const double* vz, const double* dz,
+                                          const double* v_grid, double s_weak, double s_strong,
+                                          double* I_weak, double* I_strong, double* I_c,
+                                          int nv, int nz, int nx, int ny)
+{
+    long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long pl = (long long)nx * ny;
+    if (tid >= (long long)nv * pl) return;
+    long long col = tid % pl;
+    int iv = (int)(tid / pl);
+    double vv = v_grid[iv];
+    double b0 = B[col];
+    double c0 = cc[col];
+    double u0 = (vv + vz[col]) / vw[col];
+    double p0 = exp(-fmin(u0 * u0, 40.0));
+    double cw0 = c0 + s_weak * eb[col] * p0;
+    double cs0 = c0 + s_strong * eb[col] * p0;
+    double qw = 0.0, qs = 0.0, qc = 0.0;
+    int do_c = (iv == 0);
+    for (int k = 1; k < nz; ++k) {
+        long long idx = (long long)k * pl + col;
+        double b1 = B[idx];
+        double c1 = cc[idx];
+        double u1 = (vv + vz[idx]) / vw[idx];
+        double p1 = exp(-fmin(u1 * u1, 40.0));
+        double cw1 = c1 + s_weak * eb[idx] * p1;
+        double cs1 = c1 + s_strong * eb[idx] * p1;
+        double h = dz[k - 1];
+        double dB = b1 - b0;
+        double dtw = 0.5 * (cw0 + cw1) * h;
+        double ew = exp(-dtw);
+        double phiw = (dtw > 1.0e-6) ? (-expm1(-dtw) / fmax(dtw, 1.0e-300)) : (1.0 - 0.5 * dtw);
+        qw = qw * ew - dB * phiw;
+        double dts = 0.5 * (cs0 + cs1) * h;
+        double es = exp(-dts);
+        double phis = (dts > 1.0e-6) ? (-expm1(-dts) / fmax(dts, 1.0e-300)) : (1.0 - 0.5 * dts);
+        qs = qs * es - dB * phis;
+        if (do_c) {
+            double dtc = 0.5 * (c0 + c1) * h;
+            double ec = exp(-dtc);
+            double phic = (dtc > 1.0e-6) ? (-expm1(-dtc) / fmax(dtc, 1.0e-300)) : (1.0 - 0.5 * dtc);
+            qc = qc * ec - dB * phic;
+        }
+        b0 = b1; c0 = c1; cw0 = cw1; cs0 = cs1;
+    }
+    I_weak[tid] = fmax(qw + b0, 0.0);
+    I_strong[tid] = fmax(qs + b0, 0.0);
+    if (do_c) I_c[col] = fmax(qc + b0, 0.0);
+}
+
+// Multi-wavelength vertical (mu = 1) monochromatic continuum intensity + contribution function (viz_extra multi_wavelength):
+// one thread per (il, ix, iy), adaptive up to nsub sub-steps in registers (eliminates vertical stair-stepping at 1.64 um).
+extern "C" __global__ void rt_mono_intensities(const double* T, const double* chi0, const double* Htop,
+                                               const double* dz, const double* hnu_k, const double* b_pref,
+                                               const double* op_fac, double* I_out, double* cf_sum,
+                                               int nlam, int nz, int nx, int ny, int nsub)
+{
+    long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long pl = (long long)nx * ny;
+    if (tid >= (long long)nlam * pl) return;
+    long long col = tid % pl;
+    int il = (int)(tid / pl);
+    double hnk = hnu_k[il], bp = b_pref[il], ofac = op_fac[il];
+
+    // Upward sweep with adaptive sub-stepping in (ln T, ln chi)
+    double t0 = fmax(T[col], 500.0);
+    double lt0 = log(t0);
+    double c0 = fmax(chi0[col] * ofac, 1.0e-300);
+    double lc0 = log(c0);
+    double b0 = bp / expm1(fmin(fmax(hnk / t0, 1.0e-4), 200.0));
+    double q = 0.0;
+    for (int k = 1; k < nz; ++k) {
+        long long idx = (long long)k * pl + col;
+        double t1 = fmax(T[idx], 500.0);
+        double lt1 = log(t1);
+        double c1 = fmax(chi0[idx] * ofac, 1.0e-300);
+        double lc1 = log(c1);
+        double d = fmax(fabs(lc1 - lc0) / 0.5, fabs(lt1 - lt0) / 0.08);
+        int ns = (int)fmin(fmax(ceil(d), 1.0), (double)nsub);
+        double hs = dz[k - 1] / ns;
+        double p_lc = lc0, p_c = c0, p_b = b0;
+        for (int s = 1; s <= ns; ++s) {
+            double w = (double)s / ns;
+            double n_lc = (s < ns) ? (lc0 + w * (lc1 - lc0)) : lc1;
+            double n_c = (s < ns) ? exp(n_lc) : c1;
+            double n_t = (s < ns) ? exp(lt0 + w * (lt1 - lt0)) : t1;
+            double n_b = bp / expm1(fmin(fmax(hnk / n_t, 1.0e-4), 200.0));
+            double lr = n_lc - p_lc;
+            double dt = ((fabs(lr) < 1.0e-4) ? 0.5 * (p_c + n_c) * (1.0 - lr * lr / 12.0) : (n_c - p_c) / lr) * hs;
+            double ex = exp(-dt);
+            double phi = (dt > 1.0e-6) ? (-expm1(-dt) / fmax(dt, 1.0e-300)) : (1.0 - 0.5 * dt);
+            q = q * ex - (n_b - p_b) * phi;
+            p_lc = n_lc; p_c = n_c; p_b = n_b;
+        }
+        lt0 = lt1; lc0 = lc1; c0 = c1; b0 = p_b;
+    }
+    double ttop = c0 * Htop[col];
+    I_out[tid] = fmax(q * exp(-ttop) + b0, 0.0);
+
+    // Downward optical depth for horizontally summed contribution function C_I(il, k) = B * chi * exp(-tau)
+    double tau = ttop;
+    double c_hi = c0, lc_hi = lc0;
+    double cf_top = b0 * c0 * exp(-fmin(tau, 80.0));
+    atomicAdd(cf_sum + (long long)il * nz + (nz - 1), cf_top);
+    for (int k = nz - 2; k >= 0; --k) {
+        long long idx = (long long)k * pl + col;
+        double tk = fmax(T[idx], 500.0);
+        double ck = fmax(chi0[idx] * ofac, 1.0e-300);
+        double lck = log(ck);
+        double lr = lc_hi - lck;
+        double dt = ((fabs(lr) < 1.0e-4) ? 0.5 * (ck + c_hi) * (1.0 - lr * lr / 12.0) : (c_hi - ck) / lr) * dz[k];
+        tau += dt;
+        if (tau < 60.0) {
+            double bk = bp / expm1(fmin(fmax(hnk / tk, 1.0e-4), 200.0));
+            atomicAdd(cf_sum + (long long)il * nz + k, bk * ck * exp(-tau));
+        }
+        c_hi = ck; lc_hi = lck;
+    }
 }
 """
 
@@ -435,6 +722,13 @@ def _module():
 
         _MODULE = cp.RawModule(code=_SRC, options=("-std=c++11",), name_expressions=None)
     return _MODULE
+
+
+def ray_args(ray, b0):
+    """Leading arguments of the *_sweep_tab kernels (ray: ray_tables.RayTables with its state set; b0: first bin)."""
+    i32 = np.int32
+    return (ray.LT, ray.LP, ray.LR, ray.H, ray.lnk, ray.lnB, ray.g, i32(ray.n[0]), i32(ray.n[1]), i32(ray.n[2]),
+            i32(ray.substeps), np.float64(ray.tol), i32(b0))
 
 
 def _launch(kernel, n, args, threads=128):
@@ -519,12 +813,14 @@ class FusedRT:
         self.work = WorkBuffers()
         mod = _module()
         self.k_sweep = mod.get_function("rt_sweep")
+        self.k_sweep_tab = mod.get_function("rt_sweep_tab")
         self.k_tau = mod.get_function("rt_tau")
         self.k_heat = mod.get_function("rt_heat")
         self.k_flux = mod.get_function("rt_flux")
 
-    def solve(self, chi, S, tau_top_vert, want_jms=True):
+    def solve(self, chi, S, tau_top_vert, want_jms=True, ray=None):
         """Q, emergent flux and J - S per bin (None with want_jms = False, which saves an array of n_bin x cells).
+        ray: RayTables with the state of the gas (lookups on the ray), None = chi and S interpolated to the ray.
         The ray families and bins are processed in chunks whose intensity buffers fit in the free GPU memory
         (rt_chunks); the heating, J - S and the flux are sums over families and bins, accumulated chunk by chunk.
         The work buffers are kept between calls (WorkBuffers)."""
@@ -566,9 +862,14 @@ class FusedRT:
                 qd = dqd.reshape(-1)[:n * m * nz * pl].reshape(n, m, nz, nx, ny)
                 ab = abuf.reshape(-1)[:n * m * nz * pl].reshape(n, m, nz, nx, ny)
                 fb = fluxb.reshape(-1)[:n * m * pl].reshape(n, m, nx, ny)
-                _launch(self.k_sweep, n * m * pl,
-                        (chi[b0:b1], S[b0:b1], ttop[b0:b1], gox, goy, gfx, gfy, mu, self.hz, self.z2,
-                         qs, qd, ab, fb, i32(n), i32(m), i32(nz), i32(nx), i32(ny)))
+                if ray is not None:
+                    _launch(self.k_sweep_tab, n * m * pl,
+                            ray_args(ray, b0) + (gox, goy, gfx, gfy, mu, self.hz, qs, qd, ab, fb, i32(n), i32(m),
+                                                 i32(nz), i32(nx), i32(ny)))
+                else:
+                    _launch(self.k_sweep, n * m * pl,
+                            (chi[b0:b1], S[b0:b1], ttop[b0:b1], gox, goy, gfx, gfy, mu, self.hz, self.z2,
+                             qs, qd, ab, fb, i32(n), i32(m), i32(nz), i32(nx), i32(ny)))
                 _launch(self.k_heat, nz * pl,
                         (chi[b0:b1], tv, qs, qd, uox, uoy, ufx, ufy, w, mu, Q, jm,
                          np.float64(rt.tau_blend), i32(n), i32(m), i32(nz), i32(nx), i32(ny), i32(want_jms)))
@@ -578,8 +879,9 @@ class FusedRT:
 
 
 def oblique_intensities(chi, S, tau_top, z: np.ndarray, dx: float, dy: float,
-                        mus: np.ndarray, phi: float = 0.35) -> np.ndarray:
-    """Bolometric emergent intensity (n_mu, nx, ny) for inclined rays on the GPU in one fused kernel launch."""
+                        mus: np.ndarray, phi: float = 0.35, ray=None) -> np.ndarray:
+    """Bolometric emergent intensity (n_mu, nx, ny) for inclined rays on the GPU in one fused kernel launch. ray:
+    RayTables with the state of the gas (lookups on the ray); None = chi, S interpolated in the logarithm."""
     import cupy as cp
 
     chi_c = cp.ascontiguousarray(chi, dtype=cp.float64)
@@ -592,7 +894,7 @@ def oblique_intensities(chi, S, tau_top, z: np.ndarray, dx: float, dy: float,
         return np.empty((0, nx, ny), dtype=np.float64)
 
     zz = np.asarray(z, dtype=np.float64)
-    zc = zz - float(zz[0])
+    zc = zz - min(max(0.0, float(zz[0])), float(zz[-1]))     # pixel = where the ray crosses z = 0 (the surface)
     hz_d = cp.asarray(np.diff(zz), dtype=cp.float64)
     gox = np.empty((nmu, nz), dtype=np.int32)
     goy = np.empty((nmu, nz), dtype=np.int32)
@@ -611,10 +913,59 @@ def oblique_intensities(chi, S, tau_top, z: np.ndarray, dx: float, dy: float,
         gfy[mi] = sy - oy_f
 
     I_mb = cp.empty((nmu, nb, nx, ny), dtype=cp.float64)
-    k = _module().get_function("rt_oblique_intensity")
     i32 = np.int32
-    _launch(k, nmu * nb * nx * ny,
-            (chi_c, S_c, tt_c, cp.asarray(gox), cp.asarray(goy), cp.asarray(gfx), cp.asarray(gfy),
-             cp.asarray(mus_a, dtype=cp.float64), hz_d, I_mb,
-             i32(nmu), i32(nb), i32(nz), i32(nx), i32(ny)))
+    kern, lead = (("rt_oblique_intensity", (chi_c, S_c, tt_c)) if ray is None else
+                  ("rt_intensity_tab", ray_args(ray, 0)))
+    _launch(_module().get_function(kern), nmu * nb * nx * ny,
+            lead + (cp.asarray(gox), cp.asarray(goy), cp.asarray(gfx), cp.asarray(gfy),
+                    cp.asarray(mus_a, dtype=cp.float64), hz_d, I_mb,
+                    i32(nmu), i32(nb), i32(nz), i32(nx), i32(ny)))
     return cp.asnumpy(cp.sum(I_mb, axis=1))
+
+
+def synth_diagnostic_lines(B, cc, eb, vw, vz, dz: np.ndarray, v_grid: np.ndarray,
+                           s_weak: float = 3.5, s_strong: float = 35.0):
+    """Synthesize weak + strong LTE diagnostic lines and continuum on the GPU in one fused kernel launch.
+    Returns host NumPy arrays (I_weak (nv, nx, ny), I_strong (nv, nx, ny), I_c (nx, ny))."""
+    import cupy as cp
+
+    B_c = cp.ascontiguousarray(B, dtype=cp.float64)
+    cc_c = cp.ascontiguousarray(cc, dtype=cp.float64)
+    eb_c = cp.ascontiguousarray(eb, dtype=cp.float64)
+    vw_c = cp.ascontiguousarray(vw, dtype=cp.float64)
+    vz_c = cp.ascontiguousarray(vz, dtype=cp.float64)
+    dz_d = cp.asarray(np.asarray(dz, dtype=np.float64))
+    vg_d = cp.asarray(np.asarray(v_grid, dtype=np.float64))
+    nz, nx, ny = B_c.shape
+    nv = len(v_grid)
+    I_weak = cp.empty((nv, nx, ny), dtype=cp.float64)
+    I_strong = cp.empty((nv, nx, ny), dtype=cp.float64)
+    I_c = cp.empty((nx, ny), dtype=cp.float64)
+    i32 = np.int32
+    _launch(_module().get_function("rt_synth_lines"), nv * nx * ny,
+            (B_c, cc_c, eb_c, vw_c, vz_c, dz_d, vg_d, np.float64(s_weak), np.float64(s_strong),
+             I_weak, I_strong, I_c, i32(nv), i32(nz), i32(nx), i32(ny)))
+    return cp.asnumpy(I_weak), cp.asnumpy(I_strong), cp.asnumpy(I_c)
+
+
+def mono_intensities(T, chi0, H_top, dz: np.ndarray, hnu_k: np.ndarray, b_pref: np.ndarray,
+                     op_fac: np.ndarray, nsub: int = 4):
+    """Multi-wavelength vertical intensities (nlam, nx, ny) and mean contribution functions (nlam, nz) on GPU."""
+    import cupy as cp
+
+    T_c = cp.ascontiguousarray(T, dtype=cp.float64)
+    c0_c = cp.ascontiguousarray(chi0, dtype=cp.float64)
+    Ht_c = cp.ascontiguousarray(H_top, dtype=cp.float64)
+    dz_d = cp.asarray(np.asarray(dz, dtype=np.float64))
+    hnk_d = cp.asarray(np.asarray(hnu_k, dtype=np.float64))
+    bp_d = cp.asarray(np.asarray(b_pref, dtype=np.float64))
+    of_d = cp.asarray(np.asarray(op_fac, dtype=np.float64))
+    nz, nx, ny = T_c.shape
+    nlam = len(hnu_k)
+    I_out = cp.empty((nlam, nx, ny), dtype=cp.float64)
+    cf_sum = cp.zeros((nlam, nz), dtype=cp.float64)
+    i32 = np.int32
+    _launch(_module().get_function("rt_mono_intensities"), nlam * nx * ny,
+            (T_c, c0_c, Ht_c, dz_d, hnk_d, bp_d, of_d, I_out, cf_sum,
+             i32(nlam), i32(nz), i32(nx), i32(ny), i32(max(int(nsub), 1))))
+    return cp.asnumpy(I_out), cp.asnumpy(cf_sum) / float(nx * ny)

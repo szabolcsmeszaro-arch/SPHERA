@@ -360,6 +360,11 @@ class HSEStructure:
 # always use the damped outer iteration.
 SHIFT_R0_MAX_Z0 = 0.5
 
+# Outer r_0 iteration: largest accepted secant step in units of the damped step err_r / (1 + 2 z0/R1). The correct step
+# is err_r / (dr_ref/dr_0); dr_ref/dr_0 falls from ~1 (compact) to ~0.4 at z0/R1 = 0.4 (ratio ~4.5; > 20 at 1.3). The former
+# limit of 3 rejected it there, and the damped steps alone were too slow for 16 passes. The step is also capped at 0.4 R1.
+R0_SECANT_MAX_RATIO = 50.0
+
 
 def _log_mean_pos(a: float, b: float) -> float:
     """Exact logarithmic mean of positive scalars (integrates exponential f(x) exactly)."""
@@ -506,7 +511,7 @@ def integrate_spherical_hse(
             # err_r = R1 - r55(r0); d(err_r)/dr0 < 0, so newton step is -err_r * slope
             dr0_sec = -err_r * slope
             # Use secant if it agrees in sign and is well-behaved
-            if dr0_sec * err_r > 0.0 and abs(dr0_sec) < 3.0 * abs(dr0_damp):
+            if dr0_sec * err_r > 0.0 and abs(dr0_sec) < R0_SECANT_MAX_RATIO * abs(dr0_damp):
                 dr0 = dr0_sec
             else:
                 dr0 = dr0_damp

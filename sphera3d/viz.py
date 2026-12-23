@@ -80,6 +80,70 @@ def _axes(fig, left: float, bottom: float, width: float, height: float):
     return fig.add_axes([left / 16.0, bottom / 9.0, width / 16.0, height / 9.0])
 
 
+def _bicubic_weights(q: np.ndarray, x: np.ndarray) -> np.ndarray:
+    """(len(q), len(x)) weights of the cubic B-spline (the filter of imshow's interpolation="bicubic") at the positions
+    q between the increasing sample positions x; x may be unevenly spaced: the spline runs over the sample number."""
+    n = len(x)
+    num = np.arange(n, dtype=np.float64)
+    if n > 2 and np.all(np.diff(x) > 0.0):
+        from scipy.interpolate import PchipInterpolator
+        u = PchipInterpolator(x, num)(q)
+    else:
+        u = np.interp(q, x, num)
+    u = np.clip(u, 0.0, n - 1.0)
+    i = np.floor(u).astype(np.int64)
+    f = u - i
+    W = np.zeros((len(q), n))
+    rows = np.arange(len(q))
+    for off, w in ((-1, (1.0 - f) ** 3), (0, 4.0 - 6.0 * f ** 2 + 3.0 * f ** 3),
+                   (1, 1.0 + 3.0 * f + 3.0 * f ** 2 - 3.0 * f ** 3), (2, f ** 3)):
+        np.add.at(W, (rows, np.clip(i + off, 0, n - 1)), w / 6.0)
+    return W
+
+
+def _bicubic_map(ax, x, y, field, cmap, norm=None, vmin=None, vmax=None, log_x: bool = False):
+    """Colour map of field (len(y), len(x)) on increasing, possibly uneven x and y with bicubic smoothing, drawn at the
+    pixels of ax; returns the mappable for the colour bar.
+
+    pcolormesh(shading="gouraud"), used for these maps until 2026-12-23, blends the colours of neighbouring points
+    linearly: cells stayed visible where the colours change fast (symmetric log scales, shocks, steep fronts). Here the
+    colour-scale position norm(field) is smoothed with the filter of imshow's "bicubic", which the horizontal maps use: it
+    never leaves the range of the surrounding values (no artificial halos). Non-finite points stay blank.
+    log_x: ax gets a logarithmic x axis."""
+    x, y = np.asarray(x, dtype=np.float64), np.asarray(y, dtype=np.float64)
+    if norm is None:
+        norm = plt.Normalize(vmin=vmin, vmax=vmax)
+    if len(x) < 2 or len(y) < 2 or not (x[-1] > x[0] and y[-1] > y[0]):
+        return ax.pcolormesh(x, y, field, cmap=cmap, norm=norm, shading="nearest", rasterized=True)
+    f = np.asarray(field, dtype=np.float64)
+    ok = np.isfinite(f)
+    g = np.ma.filled(np.ma.masked_invalid(norm(np.clip(np.where(ok, f, norm.vmin), norm.vmin, norm.vmax))), 0.0)
+    fig = ax.figure
+    pos = ax.get_position()
+    n_x = max(int(round(pos.width * fig.get_figwidth() * fig.dpi)), 2)
+    n_y = max(int(round(pos.height * fig.get_figheight() * fig.dpi)), 2)
+    u = np.log(x) if log_x else x
+    if log_x:                                            # images need a linear axis: a fine mesh of ~2 pixel cells
+        n_x, n_y = max(n_x // 2, 2), max(n_y // 2, 2)
+    ue, ye = np.linspace(u[0], u[-1], n_x + 1), np.linspace(y[0], y[-1], n_y + 1)
+    Wx = _bicubic_weights(0.5 * (ue[1:] + ue[:-1]), u)
+    Wy = _bicubic_weights(0.5 * (ye[1:] + ye[:-1]), y)
+    img = Wy @ np.where(ok, g, 0.0) @ Wx.T
+    if not ok.all():
+        w = Wy @ ok.astype(np.float64) @ Wx.T
+        img = np.where(w > 0.5, img / np.maximum(w, 1e-12), np.nan)
+    img = np.ma.masked_invalid(img)
+    if log_x:
+        ax.set_xscale("log")
+        ax.pcolormesh(np.exp(ue), ye, img, cmap=cmap, vmin=0.0, vmax=1.0, shading="flat", rasterized=True)
+    else:
+        ax.imshow(img, origin="lower", extent=(x[0], x[-1], y[0], y[-1]), aspect="auto", cmap=cmap, vmin=0.0, vmax=1.0,
+                  interpolation="nearest")
+    sm = plt.cm.ScalarMappable(norm=norm, cmap=cmap)
+    sm.set_array([])
+    return sm
+
+
 def _colorbar(fig, im, ax, label=None, spine_c: Optional[str] = None, fg: Optional[str] = None):
     """Colour bar at a fixed position just right of ax, with the height of ax."""
     x0, y0, w, h = ax.get_position().bounds
@@ -208,6 +272,31 @@ def _log_T_ticks(vmin: float, vmax: float):
     return ticks, labels
 
 
+def _T_slice_map(ax, x_mm, z_mm, T_xz):
+    """Smooth log-scale temperature slice on the true stretched z grid; returns (mappable, T_lo, T_hi)."""
+    T_pos = np.maximum(np.asarray(T_xz, dtype=np.float64), 1.0)
+    T_lo = max(float(np.percentile(T_pos, 0.5)), 200.0)
+    T_hi = max(float(np.percentile(T_pos, 99.8)), T_lo * 1.2)
+    return _bicubic_map(ax, x_mm, z_mm, T_pos, cmap="magma", norm=LogNorm(vmin=T_lo, vmax=T_hi)), T_lo, T_hi
+
+
+def render_temperature_slice_frame(path: str, x_mm: np.ndarray, z_mm: np.ndarray, T_xz: np.ndarray,
+                                   width_px: int = 1600, height_px: int = 900) -> None:
+    """The temperature panel of frame_*.png alone (same colours), as large as fits into the image in its true
+    proportions; the rest of the image is black. No text, axes or lines."""
+    fig, dpi = _canvas(width_px, height_px, facecolor="black")
+    aspect = float(x_mm[-1] - x_mm[0]) / float(z_mm[-1] - z_mm[0])
+    w = min(int(round(height_px * aspect)), width_px)                  # whole pixels: sharp edges
+    h = min(int(round(width_px / aspect)), height_px)
+    ax = fig.add_axes([((width_px - w) // 2) / width_px, ((height_px - h) // 2) / height_px, w / width_px, h / height_px])
+    _T_slice_map(ax, x_mm, z_mm, T_xz)
+    ax.set_xlim(float(x_mm[0]), float(x_mm[-1]))
+    ax.set_ylim(float(z_mm[0]), float(z_mm[-1]))
+    ax.set_axis_off()
+    fig.savefig(path, dpi=dpi, facecolor="black")
+    plt.close(fig)
+
+
 def _render_frame(path: str, t: float, x_mm: np.ndarray, y_mm: np.ndarray, z_mm: np.ndarray, I_top: np.ndarray,
                  T_xz: np.ndarray, vx_xz: np.ndarray, vz_xz: np.ndarray, vz_surface: np.ndarray, z_surface_mm: float,
                  hist: Dict[str, List[float]], teff_nominal: float, title: str,
@@ -252,11 +341,7 @@ def _render_frame(path: str, t: float, x_mm: np.ndarray, y_mm: np.ndarray, z_mm:
     ax = a_T
     # smooth log-scale temperature on the true stretched z grid, velocity quiver arrows,
     # and the corrugated tau_Ross = 1 optical surface (when provided)
-    T_pos = np.maximum(np.asarray(T_xz, dtype=np.float64), 1.0)
-    T_lo = max(float(np.percentile(T_pos, 0.5)), 200.0)
-    T_hi = max(float(np.percentile(T_pos, 99.8)), T_lo * 1.2)
-    im = ax.pcolormesh(x_mm, z_mm, T_pos, cmap="magma", norm=LogNorm(vmin=T_lo, vmax=T_hi),
-                       shading="gouraud", rasterized=True)
+    im, T_lo, T_hi = _T_slice_map(ax, x_mm, z_mm, T_xz)
     if show_arrows:
         step_x = max(1, len(x_mm) // 16)
         step_z = max(1, len(z_mm) // 16)
@@ -716,6 +801,14 @@ EXTRA_VIDEOS = (
     ("shocks_vorticity", "shocks_vorticity", "shk"),
     ("power_spectrum", "power_spectrum", "pwr"),
     ("radiative_engine", "radiative_engine", "rad"),
+    ("convection_budget", "convection_budget", "conv"),
+    ("spectral_line", "spectral_line", "spec"),
+    ("plume_3d", "plume_3d", "plume"),
+    ("waves_stability", "waves_stability", "waves"),
+    ("granule_census", "granule_census", "gran"),
+    ("multi_wavelength", "multi_wavelength", "mwl"),
+    ("mlt_thermo", "mlt_thermo", "mlt"),
+    ("temperature_slice", "temperature_slice", "tslice"),
 )
 GLOBAL_EXTRA_KEYS = ("tomography", "cutaway3d", "hovmoller", "T_tau_phase")
 

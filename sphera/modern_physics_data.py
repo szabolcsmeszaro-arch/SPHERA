@@ -57,10 +57,14 @@ except ImportError:
 DEFAULT_PHYSICS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "physics_data"))
 
 _KORG_COMMIT = "1b6ba0c196e6e7ff97f34fbb4810f98b31157031"
+_KORG_DATA_COMMIT = "333cccbc90fb2874c3867d62007e6ddd754e0e37"
 _FAC_COMMIT = "484cfafa9aa2ed11cb6df7cf150c088a64ca62e4"
 _BARKLEM_COMMIT = "cd2f54ed46687659017b343763e95478ed93653e"
 
 _KORG_RAW = f"https://raw.githubusercontent.com/ajwheeler/Korg.jl/{_KORG_COMMIT}/"
+_TOPBASE_MG1_URL = (
+    f"https://raw.githubusercontent.com/ajwheeler/Korg_data/{_KORG_DATA_COMMIT}/bf_cross_sections/TOPBase/p12.12.dat"
+)
 _FAC_PHFIT2_URL = f"https://raw.githubusercontent.com/flexible-atomic-code/fac/{_FAC_COMMIT}/ionis/phfit2.f"
 _EXOMOL_C3_PF_URL = "https://www.exomol.com/db/C3/12C3/AtLast/12C3__AtLast.pf"
 _SYNPLE_TB09_URL = "https://raw.githubusercontent.com/callendeprieto/synple/ebdc088f030a0267369b4bd559428e3069e26a5f/data/tremblay.dat"
@@ -200,6 +204,7 @@ _REQUIRED_FILES: Dict[str, str] = {
     "McLaughlin2017Hminusbf.h5": _KORG_RAW + "data/McLaughlin2017Hminusbf.h5",
     "individual_H_cross-sections.h5": _KORG_RAW + "data/bf_cross-sections/individual_H_cross-sections.h5",
     "bf_cross-sections.h5": _KORG_RAW + "data/bf_cross-sections/bf_cross-sections.h5",
+    "topbase_mg1_p12.12.dat": _TOPBASE_MG1_URL,
     "Stehle-Hutchson-hydrogen-profiles.h5": _KORG_RAW + "data/Stehle-Hutchson-hydrogen-profiles.h5",
     "vanHoof2014-nr-gauntff.dat": _KORG_RAW + "data/vanHoof2014-nr-gauntff.dat",
     "absorption_H2_CIA.jl": _KORG_RAW + "src/ContinuumAbsorption/absorption_H2_CIA.jl",
@@ -262,6 +267,12 @@ _POLY_MAP: Dict[str, Tuple[str, float]] = {
 # retain verified MoleculeSpec.d0_ev values (HCN: 13.12 eV, CaOH: 8.59 eV); HONa (758.0 kJ/mol = 7.856 eV) matches NIST-JANAF.
 _POLY_D0_USE_SPEC: Tuple[str, ...] = ("HCN", "CaOH")
 
+# Diatomic dissociation energies D0 [eV] that replace the Barklem & Collet (2016) values (the partition functions stay):
+#   C2:  6.371 -> 6.240 (Visser+ 2019; Aquilina+ 2024).
+#   CaH: 2.281 -> 1.716. A 2Pi_1/2 (v=0) lies 556 cm^-1 above the Ca(1S) + H(2S) limit (Sun+ 2023, Phys. Rev. Research
+#        5, 043070) and 14394 cm^-1 above X (v=0) (ExoMol XAB), so D0 = 13838 cm^-1; Owens+ (2022) give ~13700 cm^-1.
+_BC_D0_OVERRIDE_EV: Dict[str, float] = {"C2": 6.240, "CaH": 1.716}
+
 # Cosine blend windows (T_lo, T_hi) [K] transitioning ExoMol polyatomic state sums smoothly
 # onto RRHO (or 2D quartic-bend for C3) slopes before energy-cutoff incompleteness sets in.
 _POLY_RRHO_BLEND_T: Dict[str, Tuple[float, float]] = {
@@ -292,12 +303,30 @@ TOPBASE_SPECS: Tuple[Tuple[int, int, str], ...] = (
     (2, 1, "He II"),
 )
 
-# Missing/unshifted ground-state edges in Korg.jl bf_cross-sections.h5 supplemented via Verner (1996) phfit2
-# strictly redward of bf_cross-sections.h5's misplaced/unshifted drop so there is zero double-counting:
-#   Mg I: ground edge 3s^2 ^1S (162.16 nm) is misplaced at 81.389 nm in bf_cross-sections.h5 -> supplement > 81.389 nm.
+# Mg I: every level header of the TOPbase file has zero binding energy, so Korg.jl's bf_cross-sections.h5 has almost all
+# Mg I edges at about half their wavelength (3P^o at 126 instead of 251 nm). The Mg I table is therefore rebuilt here from
+# the TOPbase level cross-sections (_build_mg1_ln_sigma), with each threshold shifted to the NIST level energy.
+# Keys: (2S+1, L, odd parity); values: NIST term energies [eV above the ground state] in TOPbase's level order.
+# Bound TOPbase levels without a NIST energy here keep TOPbase's own binding energy.
+_MG1_IP_EV = 7.646236
+_MG1_NIST_LEVELS_EV: Dict[Tuple[int, int, int], Tuple[float, ...]] = {
+    (1, 0, 0): (0.0, 5.3937, 6.5161, 6.9663, 7.1922, 7.3217, 7.4027, 7.4568),
+    (1, 1, 1): (4.3458, 6.1182, 6.7827, 7.0938, 7.2630, 7.3651, 7.4312, 7.4765),
+    (1, 2, 0): (5.7532, 6.5879, 6.9813, 7.1940, 7.3202, 7.4006, 7.4548, 7.4930),
+    (1, 3, 1): (6.7790, 7.0924, 7.2624, 7.3648, 7.4310, 7.4764),
+    (1, 4, 0): (7.0997, 7.2668, 7.3676, 7.4330),
+    (3, 0, 0): (5.1078, 6.4314, 6.9297, 7.1731, 7.3104, 7.3956, 7.4519, 7.4912),
+    (3, 1, 0): (7.1729,),
+    (3, 1, 1): (2.7141, 5.9324, 6.7263, 7.0694, 7.2503, 7.3575, 7.4264),
+    (3, 2, 0): (5.9459, 6.7190, 7.0632, 7.2460, 7.3546, 7.4243, 7.4717, 7.5054),
+    (3, 3, 1): (6.7790, 7.0924, 7.2624, 7.3648, 7.4310, 7.4764),
+    (3, 4, 0): (7.0997, 7.2668, 7.3676, 7.4330),
+}
+
+# Unshifted ground-state edge in Korg.jl bf_cross-sections.h5 supplemented via Verner (1996) phfit2 strictly redward of
+# bf_cross-sections.h5's drop so there is zero double-counting:
 #   Al I: ground edge 3s^2 3p ^2P^o (207.12 nm) is unshifted at 192.773 nm in bf_cross-sections.h5 -> supplement > 192.773 nm.
 _TOPBASE_VERNER_GROUND_SUPPLEMENTS: Dict[str, Tuple[int, int, int, object, float]] = {
-    "Mg I": (12, 0, 12, 1.0, 81.389),
     "Al I": (13, 0, 13, ((2.0, 0.0), (4.0, 0.013894)), 192.773),
 }
 
@@ -526,6 +555,7 @@ _EXPECTED_SHA256: Dict[str, str] = {
     "McLaughlin2017Hminusbf.h5": "8d500128f540455d5e548c83c39659ce58f3722901caf6e5b9a3eebc07e7813c",
     "individual_H_cross-sections.h5": "31f56a746c16ff6fa85e14e917913c88e150be0125ad5e206459a47a74abf774",
     "bf_cross-sections.h5": "6c123beccbcbe6f5de3a8c32200edb2b94382a80032459e53d62376f4b09e386",
+    "topbase_mg1_p12.12.dat": "20e61cf5faa63187259a954e2874d88e3877f58ee38a6ce3a2f4a2d61c4642bd",
     "Stehle-Hutchson-hydrogen-profiles.h5": "95b0de9cf662d6a6b3868827ed8d6cb8184f4cec282b6b382f5bc0b8ccce1469",
     "vanHoof2014-nr-gauntff.dat": "07312b2068393c39acac6fb7478003060210b936b0547e8569749a792b851cf7",
     "absorption_H2_CIA.jl": "1bf9e555101915838eed1210bab4cab5f75b9d3fd2bd8eab85bc2dce097c25ae",
@@ -604,7 +634,7 @@ _BARKLEM_ABO_CACHE: Dict[str, Optional[Dict[str, np.ndarray]]] = {}
 _CONT_MASTER_CACHE: Dict[str, "ModernContinuumMaster"] = {}
 _CONT_GRID_CACHE: Dict[Tuple[str, str], Tuple[np.ndarray, np.ndarray]] = {}
 _CONT_GRID_WL_CACHE: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
-_CONT_GRID_VER = "cont_v18"
+_CONT_GRID_VER = "cont_v19"
 
 
 def ensure_physics_files(
@@ -735,6 +765,7 @@ def _compute_statmech_spec_sig(molecule_specs, atomic_weights: np.ndarray) -> st
     h = hashlib.sha1()
     h.update(b"statmech_v7_stage4_nacl_kcl_koh:")
     h.update((",".join(_POLY_D0_USE_SPEC) + ":").encode("ascii"))
+    h.update((repr(sorted(_BC_D0_OVERRIDE_EV.items())) + ":").encode("ascii"))
     for s in molecule_specs:
         h.update(
             repr((
@@ -891,10 +922,6 @@ def _build_statmech_cache(cache_path: str, molecule_specs, atomic_weights: np.nd
     )
     temps_qbc, bc_Q = _parse_bc_table(os.path.join(data_dir, "BarklemCollet2016-molecular_partition.dat"))
 
-    # Apply Visser+ (2019) / Aquilina+ (2024) C2 dissociation energy correction (6.371 -> 6.240 eV)
-    if "C2" in bc_logKp:
-        bc_logKp["C2"] = bc_logKp["C2"] + (math.log10(math.e) / (k_ev_k * temps_bc)) * (6.371 - 6.240)
-
     # Mask valid T >= 10 K for interpolation (column 0 at T = 1e-5 K gives exact D0)
     mask_bc = temps_bc >= 10.0
     T_bc = temps_bc[mask_bc]
@@ -941,13 +968,12 @@ def _build_statmech_cache(cache_path: str, molecule_specs, atomic_weights: np.nd
         bc_name = "HS" if spec.name == "SH" else spec.name
         if spec.total_atoms == 2 and bc_name in bc_logKp:
             # Barklem & Collet (2016) diatomic equilibrium constant
-            d0_val = -float(bc_logKp[bc_name][0]) * k_ev_k * float(temps_bc[0]) * ln10
-            if spec.name == "C2":
-                d0_val = 6.240
+            d0_bc = -float(bc_logKp[bc_name][0]) * k_ev_k * float(temps_bc[0]) * ln10
+            d0_val = _BC_D0_OVERRIDE_EV.get(spec.name, d0_bc)
             mol_d0[mi] = d0_val
 
             lnK_src = bc_logKp[bc_name][mask_bc] * ln10
-            lnK_red_bc = lnK_src + d0_val / (k_ev_k * T_bc)
+            lnK_red_bc = lnK_src + d0_bc / (k_ev_k * T_bc)  # exp(-D0/kT) removed with the table's own D0
             lnK_red_out = _interp_lnK_red(T_bc, lnK_red_bc)
             mol_ln_kp[:, mi] = lnK_red_out - d0_val * inv_kT_ev
 
@@ -2466,6 +2492,40 @@ def get_barklem_abo_tables(data_dir: str = DEFAULT_PHYSICS_DIR) -> Optional[Dict
     return out
 
 
+def _build_mg1_ln_sigma(
+    path: str, nu_hz: np.ndarray, T_grid: np.ndarray, lnT_U: np.ndarray, U: np.ndarray
+) -> np.ndarray:
+    """Return ln(sigma [Mb]) of Mg I bound-free absorption, shape ``(len(nu_hz), len(T_grid))``.
+
+    LTE sum over the TOPbase levels per neutral Mg atom, including stimulated emission, in the layout of
+    ``bf_cross-sections.h5``. TOPbase tabulates each level from its own threshold upwards; the threshold is moved to
+    the NIST binding energy (``_MG1_NIST_LEVELS_EV``).
+    """
+    with open(path, "r", encoding="ascii") as f:
+        lines = f.read().splitlines()
+    e_ph = H_PLANCK * np.asarray(nu_hz, dtype=np.float64) / EV_TO_ERG
+    kT = K_BOLTZ * np.asarray(T_grid, dtype=np.float64) / EV_TO_ERG
+    U_T = np.maximum(np.interp(np.log(T_grid), lnT_U, U), 1.0)
+    sig = np.zeros((len(e_ph), len(kT)), dtype=np.float64)
+    i = 1  # line 0: nuclear charge and electron number
+    while True:
+        mult, L, parity, idx = (int(v) for v in lines[i].split())
+        if mult == 0:
+            break
+        n = int(lines[i + 1].split()[1])
+        tab = np.array([ln.split() for ln in lines[i + 3 : i + 3 + n]], dtype=np.float64)
+        i += 3 + n
+        e_ev = tab[:, 0] * RYD_EV
+        nist = _MG1_NIST_LEVELS_EV.get((mult, L, parity), ())
+        binding = _MG1_IP_EV - nist[idx - 1] if idx <= len(nist) else float(e_ev[0])
+        sig_level = np.interp(e_ph, e_ev - e_ev[0] + binding, tab[:, 1], left=0.0, right=0.0)
+        pop = mult * (2 * L + 1) * np.exp(-np.minimum((_MG1_IP_EV - binding) / kT, 600.0)) / U_T
+        sig += sig_level[:, None] * pop[None, :]
+    sig *= -np.expm1(-e_ph[:, None] / kT[None, :])
+    with np.errstate(divide="ignore"):
+        return np.maximum(np.log(sig), -300.0)
+
+
 class ModernContinuumMaster:
     """In-memory modern continuum cross-section evaluator (41 independent physical channels)."""
 
@@ -2504,6 +2564,15 @@ class ModernContinuumMaster:
                 raw_tb = np.asarray(cs[sp][()], dtype=np.float64).T
                 raw_tb = np.where(np.isfinite(raw_tb), np.maximum(raw_tb, -300.0), -300.0)
                 self.tb_ln_sig[sp] = np.ascontiguousarray(raw_tb)
+        # Mg I: the edges in bf_cross-sections.h5 are misplaced; rebuild the table from the TOPbase levels
+        with h5py.File(os.path.join(data_dir, "partition_funcs.h5"), "r") as pf:
+            u_mg1 = np.asarray(pf["Mg I"][()], dtype=np.float64)
+            pf_lnT = np.linspace(float(pf["logT_min"][()]), float(pf["logT_max"][()]), len(u_mg1), dtype=np.float64)
+        self.tb_ln_sig["Mg I"] = np.ascontiguousarray(
+            _build_mg1_ln_sigma(
+                os.path.join(data_dir, "topbase_mg1_p12.12.dat"), self.tb_nu, 10.0 ** self.tb_logT, pf_lnT, u_mg1
+            )
+        )
         # LTE-weighted excited-edge cross-sections scale as exp(-E_exc / kT): interpolate ln(sigma)
         # linearly in 1/T (ascending axis = reversed log10 T knots) instead of in log10 T.
         self.tb_invT_rev = np.ascontiguousarray((1.0 / (10.0 ** self.tb_logT))[::-1], dtype=np.float64)
@@ -2624,7 +2693,7 @@ class ModernContinuumMaster:
         out[CH_HEM_FF] = np.maximum(f_he, 0.0) * (wl_um * wl_um) * math.sqrt(theta_he)
 
         # Channels 8..16: NORAD / NIST-shifted TOPbase metal + He II bf (already LTE-weighted & stim-corrected),
-        # plus Verner (1996) phfit2 ground-state supplementation strictly redward of missing/unshifted edges.
+        # plus Verner (1996) phfit2 ground-state supplementation strictly redward of the unshifted Al I edge.
         logT10 = math.log10(T_c)
         lnT_c = math.log(T_c)
 

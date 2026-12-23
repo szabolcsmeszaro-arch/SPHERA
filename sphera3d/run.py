@@ -16,12 +16,14 @@ from .backend import get_backend, release_memory, sim_time_str, to_numpy, total_
 from .config import MM, RT_GEOMETRY_AUTO_LOGG, RunConfig, make_z_grid
 from .eos_table import build_eos_table
 from .hydro import NG, RHO_FLOOR_REL, Hydro3D
-from .initial import _adiabatic_extension, build_initial_stratification, top_extension, velocity_seed
+from .initial import _adiabatic_extension, adiabat_e_of_rho, build_initial_stratification, top_extension, velocity_seed
 from .opacity_bins import build_binned_opacities, build_reference_model
+from .restart import check_grid, find_continuation, save_snapshot, snapshot_params
 from .scaling import choose_model_type, resolve_setup, table_ranges
+from .teff_match import K_FIRST, TeffMatcher
 from .rt import RadiativeTransfer3D
 from .viz import (EXTRA_VIDEOS, VIDEO_PART_DIR, FrameWriter, extra_video_dirs, finish_video, input_summary,
-                  relax_video_dirs, video_streams)
+                  relax_video_dirs, render_temperature_slice_frame, video_streams)
 
 
 SIGMA_SB = 5.670374419e-5
@@ -62,15 +64,22 @@ def _clear_previous_outputs(png_dir: str, snap_dir: str) -> tuple:
         for f in glob.glob(pat):
             os.remove(f)
             n_png += 1
-    for f in glob.glob(os.path.join(snap_dir, "snap_*.npz")):
-        os.remove(f)
-        n_snap += 1
+    for pat in ("snap_*.npz", "snap_*.npz.tmp", "snap_*.npz.damaged"):      # (.tmp, .damaged: restart.py)
+        for f in glob.glob(os.path.join(snap_dir, pat)):
+            os.remove(f)
+            n_snap += 1
     return n_png, n_snap
 
 
 def _next_frame_index(png_dir: str) -> int:
-    """Index after the highest existing frame_NNNNN.png (0 if none), so a restart never overwrites a frame."""
-    idx = [int(m.group(1)) for f in os.listdir(png_dir) if (m := re.fullmatch(r"frame_(\d+)\.png", f))]
+    """Index after the highest existing frame number of any plot of the run (png/frame_NNNNN.png, png_relax<p>/,
+    png_<extra movie>/; 0 if none), so a restart never overwrites a PNG. (Until 2026-12-22 only frame_*.png counted:
+    with plots["frames"] = False a restart began at 0 again and overwrote the other plots.)"""
+    base = os.path.dirname(png_dir)
+    dirs = [png_dir, *relax_video_dirs(base, n_pages=3).values(), *extra_video_dirs(base).values()]
+    pre = "|".join(["frame", r"relax\d", *(p for _, _, p in EXTRA_VIDEOS)])
+    idx = [int(m.group(1)) for d in dirs if os.path.isdir(d) for f in os.listdir(d)
+           if (m := re.fullmatch(rf"(?:{pre})_(\d+)\.png", f))]
     return max(idx) + 1 if idx else 0
 
 
@@ -88,6 +97,8 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
 
     A fresh run (no ``restart_from``) under an existing ``run_name`` first deletes that folder's old PNG frames
     and snapshots and starts a new run.log. A restart keeps them and appends new frames after the existing ones.
+    ``cfg.continue_run`` = True restarts from the last snapshot of the run folder if it belongs to the parameters of
+    ``cfg`` (restart.py; an explicit ``restart_from`` takes precedence).
     """
     import multiprocessing as mp
 
@@ -102,6 +113,9 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
     from sphera.eos_chemistry import EOSSolver
 
     out = cfg.out_dir
+    cont_msgs = []
+    if cfg.continue_run and not restart_from:            # before anything in the run folder is touched
+        restart_from, cont_msgs = find_continuation(cfg)
     png_dir = os.path.join(out, "png")
     snap_dir = os.path.join(out, "snapshots")
     relax_dirs = relax_video_dirs(out, n_pages=3)        # one PNG directory per relaxation page (relax.py)
@@ -124,6 +138,8 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
         if any(cleared):
             print(f"[3D] Fresh run under an existing name: deleted {cleared[0]} old PNG frame(s) and "
                   f"{cleared[1]} old snapshot(s) in {out}")
+        for m in cont_msgs:
+            print("[3D] " + m)
         # free what an earlier run in this Python process (e.g. a Spyder console) still holds: the traceback of a
         # stopped run with its GPU arrays, CuPy's cached GPU / pinned memory, unreachable objects
         print(release_memory())
@@ -141,6 +157,10 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
             if cfg_user.model_type == "auto":
                 print(f"[3D] H_p = {scale['Hp_cm'] / ref.R1:.3f} R1 at the surface: the star is too extended for a "
                       "box-in-a-star model -> star-in-a-box (global) model (model_type = 'auto')")
+            if cfg_user.match_teff:
+                print("[3D] match_teff is not used by the star-in-a-box model: " + (
+                    "without s_bottom its core entropy is already adjusted until the star radiates its luminosity"
+                    if cfg_user.s_bottom is None else "s_bottom fixes the core entropy (s_bottom = None adjusts it)"))
             from .run_global import run_global
             return run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp, on_gpu, backend_desc, out,
                               png_dir, snap_dir, restart_from, t_wall0, _next_frame_index(png_dir))
@@ -192,6 +212,15 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
             if any(tuple(ranges2[k]) != tuple(ranges[k]) for k in ("opacity_logT", "opacity_logP", "planck_logT")):
                 opa, ref = _opacities(ranges2)
             ranges = ranges2
+        mono_opa = None                                       # SPHERA's opacities at the wavelengths of that figure
+        if cfg.extra_movies_stride > 0 and cfg.plot_on("multi_wavelength"):
+            from .mono_opacity import build_mono_opacities
+            try:
+                mono_opa = build_mono_opacities(cfg, abund, eos_solver, xp, on_gpu, cfg.cache_dir, opa.lT, opa.lP,
+                                                spec=spec)
+            except Exception as exc:                          # one figure must not stop the run
+                print(f"[3D] WARNING: no band opacities ({type(exc).__name__}: {exc}); the multi_wavelength figure is "
+                      "left out")
         eos_tab = build_eos_table(abund, cache_dir=cfg.cache_dir, **ranges["eos"])
         print(f"[3D] {opa.n_bin} opacity bins, wavelengths per bin {opa.info.get('wavelengths_per_bin')}; "
               f"tables: opacity log T {ranges['opacity_logT'][0]:.2f}..{ranges['opacity_logT'][1]:.2f}, "
@@ -252,6 +281,13 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
                   f"{np.sqrt(max(1 - ((R1 + z[0]) / (R1 + z[-1])) ** 2, 0)):.3f}")
         else:
             print(f"[3D] Plane-parallel radiative transfer{geo_note}: {cfg.n_mu} inclinations x {cfg.n_phi} azimuths")
+        if cfg.rt_ray_sampling == "lookup":
+            rt.set_ray_tables(opa_dev, cfg.rt_substeps)
+            print(f"[3D] Opacity and emission on the rays: table lookups at the interpolated T, P, rho, up to "
+                  f"{cfg.rt_substeps} sub-steps between two levels (rt_ray_sampling = 'lookup')")
+        else:
+            print("[3D] Opacity and emission on the rays: interpolated linearly between the columns (rt_ray_sampling = "
+                  "'linear', the scheme until 2026-12-22: Teff too low, most in giants and on coarse grids)")
         dz_d = xp.asarray(dz)[:, None, None]
         use_numba = (not on_gpu) and hydro.use_cpu_kernels and rt.use_cpu_kernels
         if not on_gpu:
@@ -267,14 +303,41 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
             print("[3D] Radiative heating: Q / (1 + dt lambda) (rad_energy_conserving = False: the flow heating is "
                   "not in the implicit step; a steady state then radiates more than the flow supplies where dt lambda > 1)")
 
+        # Teff matching (teff_match.py): corrections of the bottom entropy, also those of the session continued here
+        matcher = TeffMatcher(cfg.teff, cfg.match_teff_tol, s_used)
+        match_on = bool(cfg.match_teff)
+        if match_on and "adiabat_lrho" not in init:
+            raise ValueError("match_teff = True needs an EOS table with entropies (delete the old eos3d_*.npz in the cache "
+                             "folder)")
+        match_new = False                                # switched on for a run that was made without it
+
         hist = {"t": [], "teff": [], "vrms": [], "vz_rms_surf": [], "mass": []}
         t, step = 0.0, 0
         step0 = 0                                        # steps before this session (restart)
         if restart_from:
             with np.load(restart_from, allow_pickle=False) as sn:
+                grid_diff = check_grid(sn, z, x)
+                if grid_diff and cont_msgs and "params" not in sn.files:
+                    raise ValueError("continue_run = True, but the snapshot's grid is not that of the current parameters "
+                                     f"({grid_diff}): some parameter differs (e.g. mass, composition, box size). Nothing "
+                                     "was deleted; set it back, choose another run_name or set continue_run = False")
+                if grid_diff:
+                    print(f"[3D] WARNING: the snapshot's grid is not the current one: {grid_diff}")
                 hydro.set_state(*(xp.asarray(sn[k]) for k in ("rho", "vx", "vy", "vz", "e")))
                 t, step = float(sn["t"]), int(sn["step"])
                 hist = json.loads(str(sn["hist"]))
+                old = json.loads(str(sn["params"])) if "params" in sn.files else {}
+                match_new = match_on and not old.get("match_teff", False)
+                if "teff_match" in sn.files:    # the corrected bottom entropy, unless s_bottom was changed by hand
+                    if old.get("s_bottom") == cfg_user.s_bottom:
+                        matcher.load(str(sn["teff_match"]))
+                        if matcher.steps:
+                            s_used = matcher.s
+                            hydro.set_adiabat(*adiabat_e_of_rho(eos_tab, s_used))
+                            print(f"[3D] Bottom entropy of the snapshot: s = {s_used:.5e} erg/g/K, after "
+                                  f"{len(matcher.steps)} correction(s) of the Teff matching")
+                    if match_new:
+                        matcher.gave_up = False
                 if hydro.bottom == "open":      # the held bottom pressures (rescaled at every re-centring)
                     if "P_bot" in sn.files:
                         hydro.set_P_bot(np.asarray(sn["P_bot"], dtype=np.float64))
@@ -330,8 +393,12 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
                              videos=video_streams(cfg, out, relax_pages=3, extra=cfg.extra_movies_stride > 0))
         if writer.background:
             print(f"[3D] Drawing PNG frames in {writer.workers} background process(es)")
-        frame_subtitle = input_summary(cfg, "box-in-star", s_bottom=s_used,
-                                       s_source="set" if cfg.s_bottom is not None else "1D + MLT")
+
+        def run_subtitle():
+            return input_summary(cfg, "box-in-star", s_bottom=s_used, s_source="matched to Teff" if matcher.steps else
+                                 "set" if cfg.s_bottom is not None else "1D + MLT")
+
+        frame_subtitle = run_subtitle()
         # relaxation diagnostics (relax.py): samples, criteria, pages, report; run_until_relaxed stops on them
         from .relax import BoxSampler, RelaxTracker, render_relax_page
         relax_mode = bool(cfg.run_until_relaxed)
@@ -354,6 +421,8 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
                 if not tracker.load(sn):
                     tracker.next_sample = t
                     print("[3D] The restart snapshot has no relaxation history: relaxation sampling starts now")
+            if match_new and tracker.averaging:          # relaxed without matching: Teff is tested first
+                tracker.leave_averaging()
         # restart snapshots: snapshots_per_turnover per convective turnover (at the multiples of 1 / snapshots_per_turnover
         # of the integrated turnover number N, so their spacing in time follows the turnover time)
         k_snap = tracker.next_snapshot_mark(cfg.snapshots_per_turnover)
@@ -365,6 +434,8 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
         # first sinks while the atmosphere cools, then rises - with four shifts of -94 / +145 / +123 / +85 km and box
         # mass changes of +12 / -17 / -15 / -11% in the 64^3 Sun, instead of one -226 km shift at 20 min)
         next_recenter = t + recenter_every
+        if recenter_on:                                  # tested instead of re-centring during the averaging phase
+            tracker.avg_z_tol = recenter_tol_cm
         recenter_events = []
         if cfg.bottom_boundary == "open":
             print("[3D] Open bottom: inflows on the adiabat, total pressure held at P_bot (the column mass), zero net "
@@ -376,8 +447,14 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
                   f"({recenter_tol_cm / 1e5:.4g} km) from z = 0")
         print(f"[3D] Relaxation: sampled every {tracker.sample_every:.4g} s; test window the last "
               f"{cfg.relax_window_turnovers:g} convective turnovers (depth / v_z,rms below the surface) after the "
-              f"first {cfg.relax_skip_turnovers:g}" + ("; the run stops when all criteria are met" if relax_mode else
+              f"first {cfg.relax_skip_turnovers:g}" + ("; the run stops when all criteria are met"
+                                                       + tracker.average_note() if relax_mode else
                                                        "; report at the end"))
+
+        if match_on:
+            print(f"[3D] Teff matching: the bottom entropy is corrected until the mean Teff over the test window is within "
+                  f"{cfg.match_teff_tol:g} K of {cfg.teff:.0f} K (match_teff; each correction starts the test window again)")
+        match_step = None                                # correction due after this step: (new s, k)
 
         # temperature range covered by both the EOS and the opacity tables; radiative floor/ceiling 12% inside it
         T_tab_lo = max(10.0 ** ranges["eos"]["logT_range"][0], 10.0 ** ranges["opacity_logT"][0])
@@ -392,20 +469,32 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
 
         from .viz_extra import (
             clv_1d_reference,
+            extra_axis_limits,
             extract_extra_frame_data,
             phase_bounds_from_ref,
+            render_convection_budget_frame,
             render_cutaway_frame,
+            render_granule_census_frame,
             render_hovmoller_frame,
             render_limb_darkening_frame,
+            render_mlt_thermo_frame,
+            render_multi_wavelength_frame,
             render_phase_frame,
+            render_plume_3d_frame,
             render_power_spectrum_frame,
             render_radiative_engine_frame,
             render_shocks_vorticity_frame,
+            render_spectral_line_frame,
             render_tomography_frame,
+            render_waves_stability_frame,
         )
         extra_enabled = {key for key, _, _ in EXTRA_VIDEOS if cfg.plot_on(key)} if cfg.extra_movies_stride > 0 else set()
+        tslice_on = "temperature_slice" in extra_enabled                # drawn from the data of the main frame
+        extra_enabled.discard("temperature_slice")
         lt_grid_ph, T_bins_ph, ref_lt_ph, ref_T_ph = phase_bounds_from_ref(ref)
-        ref_clv = clv_1d_reference(ref) if "limb_darkening" in extra_enabled else None
+        extra_xlims = extra_axis_limits(scale["Hp_cm"], scale["t_u_s"], cfg.logg)
+        g_z_host = np.asarray(g_of_z(z), dtype=np.float64)
+        ref_clv = clv_1d_reference(ref, opa, substeps=cfg.rt_substeps if cfg.rt_ray_sampling == "lookup" else 0) if "limb_darkening" in extra_enabled else None
         corr_lnP_host = np.asarray(to_numpy(sampler.corr[0]), dtype=np.float64)
         corr_lnk_host = np.asarray(to_numpy(sampler.corr[1]), dtype=np.float64)
         dzc_host = np.diff(z)[:, None]
@@ -418,23 +507,33 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
             want_relax = (bool(relax_pages) and cfg.relax_frame_stride > 0
                           and frame % cfg.relax_frame_stride == 0 and bool(tracker.t))
             want_extra = (bool(extra_enabled) and frame % cfg.extra_movies_stride == 0)
-            if not (want_frame or want_relax or want_extra):
+            want_tslice = tslice_on and frame % cfg.extra_movies_stride == 0
+            if not (want_frame or want_tslice or want_relax or want_extra):
                 frame += 1
                 return
             tau_top_f = (chi[:, -1] * prims[5][-1] / (rho_[-1] * g_top)) if (want_frame or want_extra) else None
-            need_I = want_frame or bool(extra_enabled & {"cutaway3d", "limb_darkening", "power_spectrum"})
-            I_top = to_numpy(rt.vertical_intensity(chi, S, tau_top_f)) if need_I else None
+            need_I = want_frame or bool(extra_enabled & {"cutaway3d", "limb_darkening", "power_spectrum",
+                                                         "granule_census"})
+            I_top = to_numpy(rt.vertical_intensity(chi, S, tau_top_f, gas=(prims[6], prims[5], rho_))) if need_I else None
             hist_now = {k: np.array(v, dtype=np.float64) for k, v in hist.items()}   # copy for the worker
             # copies: frames are pickled for the drawing processes later, and on the CPU the primitive arrays
             # are reused by the next step
             cpy = lambda a: np.array(to_numpy(a), dtype=np.float64)   # noqa: E731
-            T_xz = cpy(prims[6][:, :, 0]) if want_frame else None
+            T_xz = cpy(prims[6][:, :, 0]) if (want_frame or want_tslice) else None
             if want_extra:
                 extra = extract_extra_frame_data(
                     xp, sampler, prims, chi, S, I_top,
                     lt_grid_ph, T_bins_ph, ref_lt_ph, ref_T_ph,
                     enabled=extra_enabled, Q_rad=Q, eos_tab=eos_tab, tau_top=tau_top_f,
                     z=z, dx=dx, dy=dy, ref_clv=ref_clv, k_surf=k_surf, need_tau_xz=want_frame,
+                    mu_curv=math.sqrt(10.0 * scale["Hp_cm"] / R1),
+                    ray=None if rt.ray is None else rt.ray.set_state(prims[6], prims[5], rho_, chi, tau_top_f),
+                    axis_limits=extra_xlims,
+                    g_z=g_z_host,
+                    dz=dz,
+                    teff_in=cfg.teff,
+                    F_top_r1=(5.670374419e-5 * float(hist_now["teff"][-1]) ** 4) if len(hist_now["teff"]) else None,
+                    mono_opa=mono_opa,
                 )
                 tau_xz = extra["tau_xz"]
             elif not want_frame:
@@ -466,6 +565,10 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
                               cpy(vz_[k_surf]), z[k_surf] / MM, hist_now, cfg.teff, run_title,
                               cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, subtitle=frame_subtitle,
                               tau_xz=tau_xz, show_arrows=cfg.show_velocity_arrows)
+            if want_tslice:
+                writer.submit_with(render_temperature_slice_frame,
+                                   os.path.join(extra_dirs["temperature_slice"], f"tslice_{frame:05d}.png"),
+                                   x_m, z_m, T_xz, cfg.frame_width, cfg.frame_height)
             if want_relax:
                 d = tracker.page_data()
                 for p in relax_pages:
@@ -514,6 +617,41 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
                                        os.path.join(extra_dirs["radiative_engine"], f"rad_{frame:05d}.png"),
                                        t_now, x_m, y_m, z_m, extra["radiative_engine"], teff_now, cfg.teff, run_title,
                                        cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle)
+                if cfg.plot_on("convection_budget") and "convection_budget" in extra:
+                    writer.submit_with(render_convection_budget_frame,
+                                       os.path.join(extra_dirs["convection_budget"], f"conv_{frame:05d}.png"),
+                                       t_now, x_m, y_m, z_m, extra["convection_budget"], teff_now, cfg.teff, run_title,
+                                       cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle)
+                if cfg.plot_on("spectral_line") and "spectral_line" in extra:
+                    writer.submit_with(render_spectral_line_frame,
+                                       os.path.join(extra_dirs["spectral_line"], f"spec_{frame:05d}.png"),
+                                       t_now, x_m, y_m, extra["spectral_line"], teff_now, cfg.teff, run_title,
+                                       cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle)
+                if cfg.plot_on("plume_3d") and "plume_3d" in extra:
+                    writer.submit_with(render_plume_3d_frame,
+                                       os.path.join(extra_dirs["plume_3d"], f"plume_{frame:05d}.png"),
+                                       t_now, x_m, y_m, z_m, extra["plume_3d"], teff_now, cfg.teff, run_title,
+                                       cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle)
+                if cfg.plot_on("waves_stability") and "waves_stability" in extra:
+                    writer.submit_with(render_waves_stability_frame,
+                                       os.path.join(extra_dirs["waves_stability"], f"waves_{frame:05d}.png"),
+                                       t_now, x_m, z_m, extra["waves_stability"], teff_now, cfg.teff, run_title,
+                                       cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle)
+                if cfg.plot_on("granule_census") and "granule_census" in extra:
+                    writer.submit_with(render_granule_census_frame,
+                                       os.path.join(extra_dirs["granule_census"], f"gran_{frame:05d}.png"),
+                                       t_now, x_m, y_m, extra["granule_census"], teff_now, cfg.teff, run_title,
+                                       cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle)
+                if cfg.plot_on("multi_wavelength") and "multi_wavelength" in extra:
+                    writer.submit_with(render_multi_wavelength_frame,
+                                       os.path.join(extra_dirs["multi_wavelength"], f"mwl_{frame:05d}.png"),
+                                       t_now, x_m, y_m, z_m, extra["multi_wavelength"], teff_now, cfg.teff, run_title,
+                                       cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle)
+                if cfg.plot_on("mlt_thermo") and "mlt_thermo" in extra:
+                    writer.submit_with(render_mlt_thermo_frame,
+                                       os.path.join(extra_dirs["mlt_thermo"], f"mlt_{frame:05d}.png"),
+                                       t_now, x_m, z_m, extra["mlt_thermo"], teff_now, cfg.teff, run_title,
+                                       cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle)
             frame += 1
 
         def radiation(prims):
@@ -526,7 +664,7 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
                 S = opa_dev.planck(xp, T)
             H_top = P[-1] / (rho[-1] * g_top)
             tau_top = chi[:, -1] * H_top
-            Q, F, _ = rt.solve(chi, S, tau_top, want_jms=False)
+            Q, F, _ = rt.solve(chi, S, tau_top, want_jms=False, gas=(T, P, rho))
             if rad_cpu is not None:                                    # the same in one pass on the CPU cores
                 return Q, F, rad_cpu.lam_rate(chi, S, T, rho, e), chi, S
             # local implicit factor: dQ/d(rho e) ~ -4 pi sum_b k_b dB_b/dT / (rho c_v). k_b: the part of the cell's
@@ -590,10 +728,14 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
             if tracker.due(t):                          # relaxation sample of the state at t (before Q is reused)
                 tracker.add(t, sampler.sample(prims, Q, F, chi, S,
                                               (max(F_mean, 0.0) * r_top_over_R1 ** 2 / SIGMA_SB) ** 0.25))
-                if relax_mode and tracker.last_eval["relaxed"]:
-                    relax_stop = True
-                    print(f"[3D] Relaxed at t = {sim_time_str(t)} after {tracker.n_turn:.2f} turnovers: all criteria "
-                          "met over the test window; the run stops after this step")
+                if relax_mode:                          # relaxed -> averaging phase -> stop (relax.py)
+                    if match_on and not tracker.averaging:   # Teff off: correct the bottom entropy first
+                        match_step = matcher.check(tracker.last_eval)
+                        if matcher.note:
+                            print("[3D] " + matcher.note)
+                    relax_stop, msg = (False, None) if match_step else tracker.check_stop(sim_time_str(t))
+                    if msg:
+                        print("[3D] " + msg)
             tracker.advance(dt)
             # implicit local radiative relaxation, energy-consistent (rad_update.py): the hydro step runs without
             # radiation, then each cell gets dt (Q - dt lam H) / (1 + dt lam) with H its heating by the flow in this
@@ -629,7 +771,32 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
             t += dt
             step += 1
 
-            if recenter_on and t >= next_recenter and not relax_stop:
+            if match_step is not None:                   # Teff matching: new bottom entropy
+                (s_new, k_s), match_step = match_step, None
+                ev = tracker.last_eval
+                try:
+                    adiabat = adiabat_e_of_rho(eos_tab, s_new)
+                except ValueError as exc:
+                    adiabat = None
+                    matcher.give_up(str(exc))
+                    print("[3D] " + matcher.note)
+                if adiabat is not None:
+                    m_old = float(xp.sum(hydro.rho[hydro.interior] * dz_d))
+                    hydro.shift_entropy(s_new - s_used, adiabat, z, 2.0 * scale["Hp_cm"])
+                    m_new = float(xp.sum(hydro.rho[hydro.interior] * dz_d))
+                    mass0 *= m_new / m_old                     # mass drift excludes the change
+                    sampler.mass0 *= m_new / m_old
+                    tracker.reset(t, "entropy change")
+                    print(f"[3D] Teff matching, correction {len(matcher.steps) + 1} at t = {sim_time_str(t)}: Teff = "
+                          f"{ev['teff_mean']:.1f} +/- {ev['teff_sem']:.1f} K, {ev['teff_mean'] - cfg.teff:+.1f} K from the "
+                          f"input; s_bottom {s_used:.5e} -> {s_new:.5e} erg/g/K ({100 * (s_new / s_used - 1):+.2f}%, "
+                          f"{'assumed' if k_s == K_FIRST else 'measured'} d ln Teff / d ln s = {k_s:.2f}), box mass "
+                          f"{100 * (m_new / m_old - 1):+.2f}%; the relaxation test window restarts now")
+                    matcher.corrected(t, s_new, k_s, ev)
+                    s_used = s_new
+                    frame_subtitle = run_subtitle()
+
+            if recenter_on and t >= next_recenter and not relax_stop and not tracker.averaging:
                 interval = recenter_every
                 next_recenter = t + interval
                 tz = np.asarray(tracker.t)
@@ -656,18 +823,17 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
                 # n_e [cm^-3] from the EOS table (for spectral synthesis codes; absent with a table built before
                 # 2026-12-21)
                 ne = eos_tab.electron_density(p[0], p[4])
-                np.savez(snap, rho=p[0], vx=p[1], vy=p[2], vz=p[3], e=p[4], T=p[6], P=p[5], t=t, step=step,
+                save_snapshot(snap, rho=p[0], vx=p[1], vy=p[2], vz=p[3], e=p[4], T=p[6], P=p[5], t=t, step=step,
                          **({} if ne is None else {"ne": ne}),
-                         z=z, x=x, y=y, hist=json.dumps(hist), P_bot=np.asarray(hydro.P_bot, dtype=np.float64),
+                         z=z, x=x, y=y, params=snapshot_params(cfg_user, "box-in-star"), hist=json.dumps(hist), P_bot=np.asarray(hydro.P_bot, dtype=np.float64),
+                         **({"teff_match": matcher.state()} if match_on or matcher.steps else {}),
                          **tracker.state())
                 k_snap = tracker.next_snapshot_mark(cfg.snapshots_per_turnover)
             if time.time() - t_print > 30.0:
                 print(f"[3D] step {step:6d}  t = {sim_time_str(t)} ({100 * t / cfg.t_end:5.1f}%)  dt = {dt:6.3f} s  "
                       f"Teff = {teff_inst:7.1f} K  "
                       f"v_rms = {vrms / 1e5:5.2f} km/s  mass drift {100 * (mass / mass0 - 1):+.3f}%  "
-                      f"wall {time.time() - t_wall0:7.0f} s  | relax: {tracker.n_turn:.2f} turnovers, "
-                      + (f"{sum(c['ok'] for c in tracker.last_eval['crit'].values())}/{len(tracker.crit)} criteria"
-                         if tracker.last_eval else "no sample yet"))
+                      f"wall {time.time() - t_wall0:7.0f} s  | relax: {tracker.progress()}")
                 t_print = time.time()
             if relax_stop:
                 break
@@ -697,14 +863,12 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
         if rho_floor_frac > 1.0e-6:
             print(f"[3D] The density floor ({RHO_FLOOR_REL:g} x the layer mean) added {rho_floor_frac:.3g} of the box "
                   "mass (cells drained by strong downflows in the thin upper layers)")
-        # relaxation report: over the Teff averaging window (fixed run length) or over the last test window
-        # (run_until_relaxed: that window then is also the Teff averaging window of the summary and the 1D files)
+        # relaxation report: over the Teff averaging window (fixed run length) or over the averaging phase /
+        # the last test window (run_until_relaxed: that window then is also the Teff averaging window of the summary
+        # and the 1D files)
         rx_ev, rx_mode = None, "fixed run length"
         if relax_mode and tracker.t:
-            rx_ev = tracker.evaluate(tracker.trailing_window())
-            rx_mode = "run until relaxed" + ("" if relax_stop else
-                                             f"; stopped at the limit of {cfg.relax_max_time_factor:g} x the automatic "
-                                             "run length")
+            rx_ev, rx_mode = tracker.final_evaluation(relax_stop, cfg.relax_max_time_factor)
             w0 = rx_ev["window"][0]
             cfg = replace(cfg, t_end=t, teff_average_fraction=min(max((t - w0) / t, 1e-6), 1.0) if t > 0 else 1.0)
         elif tracker.t:
@@ -765,6 +929,8 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
             "teff_averaging_window_s": [float(tt[sel][0]), float(tt[-1])],
             "teff_nominal_1d_K": cfg.teff,
             "rt_geometry": cfg.rt_geometry,
+            "rt_ray_sampling": cfg.rt_ray_sampling,
+            "rt_substeps": int(cfg.rt_substeps),
             "temperature_floor_K": T_floor,
             "energy_added_by_floor_fraction": floor_frac,
             "mass_added_by_density_floor_fraction": rho_floor_frac,
@@ -774,6 +940,7 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
             "s_bottom_erg_g_K": s_used,
             "s_bottom_set_by_user": cfg.s_bottom is not None,
             "s_1d_reference_erg_g_K": init["s_1d"],
+            "teff_matching": matcher.summary(teff_mean) if match_on or matcher.steps else None,
             "s_1d_adiabatic_erg_g_K": init["s_1d_adiabatic"],
             "bottom_mlt_alpha": alpha_b,
             "alpha_mlt_1d": alpha_1d,
@@ -797,7 +964,15 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
         print(f"[3D] Finished: Teff(3D) = {teff_mean:.1f} +/- {teff_std:.1f} K (mean over the last "
               f"{100 * cfg.teff_average_fraction:.0f}% of {t / t_unit_s:.4g} {t_unit}; 1D nominal {cfg.teff:.0f} K)")
         s_label = "set by s_bottom" if cfg.s_bottom is not None else "MLT continuation of the 1D model"
+        if matcher.steps:
+            s_label = f"matched to Teff in {len(matcher.steps)} correction(s)"
         print(f"[3D] Bottom entropy {s_used:.5e} erg/g/K ({s_label}; 1D model + MLT: {init['s_1d']:.5e})")
+        if match_on:
+            miss = teff_mean - cfg.teff
+            ok = abs(miss) <= cfg.match_teff_tol
+            print(f"[3D] {'' if ok else 'WARNING: '}Teff matching: the final Teff is {miss:+.1f} K from the input (tolerance "
+                  f"{cfg.match_teff_tol:g} K) with s_bottom = {s_used:.5e}" + (
+                      " (use it for further runs of this grid and physics)" if ok else ""))
         if mp4 or cfg.plot_on("frames"):
             print(f"[3D] Video: {mp4}\n[3D] Frames: {png_dir}")
         print(f"[3D] Summary: {os.path.join(out, 'summary.json')}")

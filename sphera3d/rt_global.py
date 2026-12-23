@@ -19,6 +19,11 @@ continuum too bright and heated the upper atmosphere by 5% per step into a runaw
 L = 0.81 L at t = 0 and keeps the upper atmosphere close to the 1D model's radiative equilibrium.) At the box
 boundary the incoming intensity is zero (the box is surrounded by vacuum).
 
+With rt_ray_sampling = "lookup" (default; ray_tables.py) the chi_b and S_b along a ray are not interpolated between two
+cell centres: ln T, ln P and ln rho are linear in space and the opacity tables are looked up at them, with up to
+rt_substeps (4) steps where chi_b or S_b change steeply. The cell face, where the two halves of an interval meet, is
+always one of the points, so the heating below stays conservative.
+
 Heating, conservative: q of both senses is also integrated to the cell faces (half intervals of the same scheme),
 and per ray the flux divergence of a cell is the difference of (I+ - I-) = (q+ - q-) between its two faces (S cancels
 there, so thick cells keep full precision; at the box faces I+ - I- is +-I_exit). Q = -4 pi sum_d w_d d(I+ - I-)/ds.
@@ -42,6 +47,8 @@ import math
 from typing import Any, List, Tuple
 
 import numpy as np
+
+from .ray_tables import CUDA_LOOKUP
 
 W26 = {1: 1.0 / 21.0, 2: 4.0 / 105.0, 3: 9.0 / 280.0}     # by number of non-zero components
 W14 = {1: 1.0 / 15.0, 3: 3.0 / 40.0}
@@ -183,6 +190,92 @@ extern "C" __global__ void rtg_pair(const double* chi, const double* S, const in
     atomicAdd(img + 2 * (long long)l, I_f);
     atomicAdd(img + 2 * (long long)l + 1, I_b);
 }
+""" + CUDA_LOOKUP + r"""
+__device__ __forceinline__ void cell_point(const RayTab& T, const double* LT, const double* LP, const double* LR, long long c, RayPt& o)
+{
+    o.t = LT[c]; o.p = LP[c]; o.r = LR[c];
+    ray_lookup(T, o);
+}
+
+// interval from the cell centre A to the next one B along the sweep (either sense): q <- q at B, *qF: q at the face
+// between them (I - S with the same S there for both senses), returns dtau. Where chi or S change by more than tol the
+// table is looked up at the face and in up to nsub / 2 steps on either side of it; else the single step of rtg_pair.
+__device__ __forceinline__ double face_step(const RayTab& T, const RayPt& A, const RayPt& B, double ds, double& q, double* qF)
+{
+    double E, Au, Ad, t1, t2;
+    if (fmax(fabs(B.lc - A.lc), fabs(B.ls - A.ls)) <= T.tol) {
+        taus(A.c, B.c, ds, &t2, &t1);
+        double dS = B.s - A.s;
+        *qF = q * exp(-t1) - dS * phi_f(t1) * (t1 / t2);
+        q = q * exp(-t2) - dS * phi_f(t2);
+        return t2;
+    }
+    RayPt F;
+    F.t = 0.5 * (A.t + B.t); F.p = 0.5 * (A.p + B.p); F.r = 0.5 * (A.r + B.r);
+    ray_lookup(T, F);
+    ray_compose(T, A, F, 0.0, 0.5 * ds, 0, &E, &Au, &Ad, &t1);
+    q = q * E - Au;
+    *qF = q;
+    ray_compose(T, F, B, 0.0, 0.5 * ds, 0, &E, &Au, &Ad, &t2);
+    q = q * E - Au;
+    return t1 + t2;
+}
+
+// rtg_pair with the tables looked up along the ray
+extern "C" __global__ void rtg_pair_tab(const double* LT, const double* LP, const double* LR, const double* lnk,
+                                        const double* lnB, const double* g, int nT, int nP, int nTB, int nhalf, double tol,
+                                        const int* sx, const int* sy, const int* sz, const int* len, int ddx, int ddy,
+                                        int ddz, double ds, double w, int nrays, int nb, int N, double* qa, double* qb,
+                                        double* divf, double* tmin, double* img)
+{
+    long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= (long long)nb * nrays) return;
+    int l = tid % nrays, b = tid / nrays, L = len[l];
+    long long base = (long long)b * N * N * N, step = ((long long)ddx * N + ddy) * N + ddz;
+    long long c0 = ((long long)sx[l] * N + sy[l]) * N + sz[l];
+    double* QA = qa + base; double* QB = qb + base; double* TM = tmin + base;
+    RayTab T = {lnk, lnB, g, b, nT, nP, nTB, nhalf, tol};
+    RayPt A, B;
+    // forward (+d)
+    long long c = c0;
+    cell_point(T, LT, LP, LR, c, A);
+    double tau = 0.5 * A.c * ds, q = -A.s * exp(-tau), qf;
+    TM[c] = fmin(TM[c], tau);
+    for (int k = 1; k < L; ++k) {
+        cell_point(T, LT, LP, LR, c + step, B);
+        tau += face_step(T, A, B, ds, q, &qf);
+        QA[c] = qf;                                       // q+ at the face between c and the next cell
+        c += step;
+        TM[c] = fmin(TM[c], tau);
+        A = B;
+    }
+    double I_f = A.s + q * exp(-0.5 * A.c * ds);
+    // backward (-d): QB[k] <- q+ - q- at face k+1/2
+    tau = 0.5 * A.c * ds;
+    q = -A.s * exp(-tau);
+    TM[c] = fmin(TM[c], tau);
+    for (int k = L - 2; k >= 0; --k) {
+        cell_point(T, LT, LP, LR, c - step, B);
+        tau += face_step(T, A, B, ds, q, &qf);
+        c -= step;
+        QB[c] = QA[c] - qf;
+        TM[c] = fmin(TM[c], tau);
+        A = B;
+    }
+    double I_b = A.s + q * exp(-0.5 * A.c * ds);
+    // conservative divergence, as in rtg_pair
+    double* D = divf + base;
+    double lo = -I_b;
+    c = c0;
+    for (int k = 0; k < L; ++k) {
+        double hi = (k == L - 1) ? I_f : QB[c];
+        D[c] += w * (hi - lo) / ds;
+        lo = hi;
+        c += step;
+    }
+    atomicAdd(img + 2 * (long long)l, I_f);
+    atomicAdd(img + 2 * (long long)l + 1, I_b);
+}
 """
 
 _MOD = None
@@ -222,10 +315,17 @@ class GlobalRT:
             self.rays.append(entry)
         self.z_pair = next(i for i, e in enumerate(self.rays) if e["d"] == (0, 0, 1))
         self.last_images = None
+        self.ray = None                # ray_tables.RayTables: chi and S looked up along the rays (set_ray_tables)
 
     # ------------------------------------------------------------------ solve
-    def solve(self, chi: Any, S: Any):
-        """chi, S: (n_bin, N, N, N). Returns (Q [erg/cm^3/s] (N,N,N), L_out [erg/s] (0-d array), div F / 4 pi per
+    def set_ray_tables(self, opa: Any, substeps: int = 4) -> None:
+        """Look chi and S up along the rays (ray_tables.py) with up to ``substeps`` steps between two cell centres, in
+        every solve() that gets the state of the gas. opa: the run's BinnedOpacity on this backend; None = off."""
+        from .ray_tables import RayTables
+        self.ray = None if opa is None else RayTables(self.xp, opa, substeps)
+
+    def solve(self, chi: Any, S: Any, gas: Any = None):
+        """chi, S: (n_bin, N, N, N); gas: (T, P, rho) of the cells, used if set_ray_tables() was called. Returns (Q [erg/cm^3/s] (N,N,N), L_out [erg/s] (0-d array), div F / 4 pi per
         bin, tau_min per bin). -sum(Q) dV = L_out exactly. The exit intensities (summed over bins) of every pair are
         kept in self.last_images."""
         xp = self.xp
@@ -234,11 +334,16 @@ class GlobalRT:
         N3 = N ** 3
         chi = xp.ascontiguousarray(xp.maximum(chi, 1e-300), dtype=xp.float64)
         S = xp.ascontiguousarray(S, dtype=xp.float64)
+        ray = None if self.ray is None or gas is None else self.ray.set_state(*gas)
+        nhalf = 0 if ray is None else max((ray.substeps + 1) // 2, 1)          # steps per half interval
         divf = xp.zeros((nb, N, N, N))
         tmin = xp.full((nb, N, N, N), 1.0e300)
         images = []
         if self.gpu:
-            k = _module().get_function("rtg_pair")
+            i32 = np.int32
+            k = _module().get_function("rtg_pair" if ray is None else "rtg_pair_tab")
+            lead = (chi, S) if ray is None else (ray.LT, ray.LP, ray.LR, ray.lnk, ray.lnB, ray.g, i32(ray.n[0]),
+                                                 i32(ray.n[1]), i32(ray.n[2]), i32(nhalf), np.float64(ray.tol))
             qa = xp.empty((nb, N, N, N))
             qb = xp.empty((nb, N, N, N))
             for e in self.rays:
@@ -246,7 +351,7 @@ class GlobalRT:
                 nthr = nb * e["n"]
                 sx, sy, sz, L = e["dev"]
                 k(((nthr + 127) // 128,), (128,),
-                  (chi, S, sx, sy, sz, L, np.int32(e["d"][0]), np.int32(e["d"][1]), np.int32(e["d"][2]),
+                  lead + (sx, sy, sz, L, np.int32(e["d"][0]), np.int32(e["d"][1]), np.int32(e["d"][2]),
                    np.float64(e["ds"]), np.float64(e["w"]), np.int32(e["n"]), np.int32(nb), np.int32(N),
                    qa, qb, divf, tmin, img))
                 images.append(img.reshape(e["n"], 2))
@@ -256,7 +361,7 @@ class GlobalRT:
             df = divf.reshape(nb, N3)
             tf = tmin.reshape(nb, N3)
             for e in self.rays:
-                images.append(self._pair_numpy(e, cf, sf, df, tf))
+                images.append(self._pair_numpy(e, cf, sf, df, tf, ray, nhalf))
         self.last_images = images
         lum = 0.0
         for e, img in zip(self.rays, images):
@@ -264,7 +369,7 @@ class GlobalRT:
         Q = -4.0 * math.pi * xp.sum(divf, axis=0)
         return Q, lum, divf, tmin
 
-    def _pair_numpy(self, e, cf, sf, df, tf):
+    def _pair_numpy(self, e, cf, sf, df, tf, ray=None, nhalf=0):
         """NumPy version of rtg_pair for all rays of one pair at once (rays in the columns of e['idx'])."""
         idx, valid, L = e["idx"], e["valid"], e["L"]
         ds, w = e["ds"], e["w"]
@@ -290,16 +395,35 @@ class GlobalRT:
         def phi(x):
             return np.where(x > 1e-6, -np.expm1(-x) / np.maximum(x, 1e-300), 1.0 - 0.5 * x)
 
+        # per interval k-1 -> k (stored at k): q at the face = q ef - af, q at the next centre = q e2 - a2, forward
+        # (index 0) and backward (index 1); single step, or the table looked up at the face and in steps (face_step)
+        safe = np.maximum(dt, 1e-300)
+        dS = np.zeros_like(s)
+        dS[:, 1:] = s[:, 1:] - s[:, :-1]
+        ef = [np.exp(-thf), np.exp(-thb)]
+        af = [dS * phi(thf) * (thf / safe), -dS * phi(thb) * (thb / safe)]
+        e2 = [np.exp(-dt)] * 2
+        a2 = [dS * phi(dt), -dS * phi(dt)]
+        if ray is not None:
+            pts = ray.point(*(a.reshape(-1)[idx] for a in (ray.LT, ray.LP, ray.LR)))
+            lo_, hi_ = (tuple(q[c] for q in pts[:3]) + tuple(q[:, c] for q in pts[3:]) for c in (slice(None, -1), slice(1, None)))
+            many = np.maximum(np.abs(hi_[3] - lo_[3]), np.abs(hi_[4] - lo_[4])) > ray.tol
+            F = ray.point(*(0.5 * (p + q) for p, q in zip(lo_[:3], hi_[:3])))
+            for i, (A, B) in enumerate(((lo_, hi_), (hi_, lo_))):
+                E1, u1, _, t1 = ray.compose(A, F, 0.0, 0.5 * ds, nmax=nhalf)
+                E2, u2, _, t2 = ray.compose(F, B, 0.0, 0.5 * ds, nmax=nhalf)
+                for dst, new in ((ef, E1), (af, u1), (e2, E1 * E2), (a2, u1 * E2 + u2)):
+                    dst[i] = np.concatenate([dst[i][:, :1], np.where(many, new, dst[i][:, 1:])], axis=1)
+            dt[:, 1:] = np.where(many, t1 + t2, dt[:, 1:])
+
         qf = np.empty_like(c)            # q+ at the centres
         qfF = np.zeros_like(c)           # q+ at face k-1/2 (stored at k, k >= 1)
         tauf = np.empty_like(c)
         qf[:, 0] = -s[:, 0] * np.exp(-0.5 * c[:, 0] * ds)
         tauf[:, 0] = 0.5 * c[:, 0] * ds
         for k in range(1, Lmax):
-            dS = s[:, k] - s[:, k - 1]
-            safe = np.maximum(dt[:, k], 1e-300)
-            qfF[:, k] = qf[:, k - 1] * np.exp(-thf[:, k]) - dS * phi(thf[:, k]) * (thf[:, k] / safe)
-            qf[:, k] = qf[:, k - 1] * np.exp(-dt[:, k]) - dS * phi(dt[:, k])
+            qfF[:, k] = qf[:, k - 1] * ef[0][:, k] - af[0][:, k]
+            qf[:, k] = qf[:, k - 1] * e2[0][:, k] - a2[0][:, k]
             tauf[:, k] = tauf[:, k - 1] + dt[:, k]
         last = L - 1
         ar = np.arange(nr)
@@ -312,11 +436,9 @@ class GlobalRT:
             start = (k == last)[None, :]
             inner = (k < last)[None, :]
             if k + 1 < Lmax:
-                dS = s[:, k] - s[:, k + 1]
-                safe = np.maximum(dt[:, k + 1], 1e-300)
-                qface = qcur * np.exp(-thb[:, k + 1]) - dS * phi(thb[:, k + 1]) * (thb[:, k + 1] / safe)
+                qface = qcur * ef[1][:, k + 1] - af[1][:, k + 1]
                 qdF[:, k + 1] = np.where(inner, qfF[:, k + 1] - qface, qdF[:, k + 1])
-                step_q = qcur * np.exp(-dt[:, k + 1]) - dS * phi(dt[:, k + 1])
+                step_q = qcur * e2[1][:, k + 1] - a2[1][:, k + 1]
                 step_t = tcur + dt[:, k + 1]
             else:
                 step_q, step_t = qcur, tcur

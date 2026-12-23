@@ -17,7 +17,7 @@ from typing import Optional, Tuple
 import numpy as np
 
 from .atomic_opacity import hummer_mihalas_w_numba
-from .constants import C2_CM_K, C_LIGHT, EV_TO_ERG, H_PLANCK, K_BOLTZ, RYD_EV, RYD_H_EV, SIGMA_THOMSON
+from .constants import C_LIGHT, EV_TO_ERG, H_PLANCK, K_BOLTZ, RYD_EV, RYD_H_EV, SIGMA_THOMSON
 from .eos_chemistry import EOSState, compute_atomic_partition_functions
 from .modern_physics_data import (
     CH_CIA_H2H,
@@ -99,7 +99,9 @@ def _h_minus_ff(wl_um: np.ndarray, T: float, n_h1: float, P_e: float) -> np.ndar
 #    clamped to the last-but-two node; in T: linear on 1000-2500 K, 3-point Lagrange on the equally spaced
 #    2500-15000 K nodes (base clamped so three nodes exist)
 #  - zero outside the table: lambda < 5001.40 A, lambda >= 2100572.5 A, T < 1000 K, T >= 15000 K
-#  - multiplied by the stimulated-emission factor (1 - exp(-h nu / kT)), as Turbospectrum does for this component
+#  - the table already includes stimulated emission, so no factor (1 - exp(-h nu / kT)) is applied here. Turbospectrum
+#    does apply it to this component (but not to its O-, CO- and H2O- tables from the same paper), which makes H2-
+#    too weak in the infrared (2-6x at 5-15 um and 5000 K) compared with Bell (1980, J. Phys. B 13, 1859)
 # Wavelength nodes are vacuum Angstrom (Turbospectrum converts them to air because it works in air).
 # ---------------------------------------------------------------------------
 H2M_JOHN_LAM_A = np.array(
@@ -149,7 +151,7 @@ def h2minus_ff_ln_kappa_at_T(T: float) -> Optional[np.ndarray]:
 
 
 def _h2_minus_ff(wl_um: np.ndarray, T: float, n_h2: float, P_e: float) -> np.ndarray:
-    """H2- free-free absorption [cm^-1]: John (1975) evaluated exactly as in MARCS / Turbospectrum (see above)."""
+    """H2- free-free absorption [cm^-1], stimulated emission included: John (1975) table (see above)."""
     wl_um = np.asarray(wl_um, dtype=np.float64)
     out = np.zeros_like(wl_um)
     ln_nodes = h2minus_ff_ln_kappa_at_T(T)
@@ -172,8 +174,7 @@ def _h2_minus_ff(wl_um: np.ndarray, T: float, n_h2: float, P_e: float) -> np.nda
     a2 = dxx1 * dxx3 / (dx21 * dx32)
     a3 = dxx1 * dxx2 / (dx31 * dx32)
     ln_k = a1 * ln_nodes[b] - a2 * ln_nodes[b + 1] + a3 * ln_nodes[b + 2]
-    stim = -np.expm1(-C2_CM_K / (lam_in * 1.0e-8 * T))
-    out[inside] = n_h2 * P_e * np.exp(ln_k) * stim
+    out[inside] = n_h2 * P_e * np.exp(ln_k)
     return out
 
 

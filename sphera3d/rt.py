@@ -92,6 +92,7 @@ class RadiativeTransfer3D:
         from .cpu_numba import available
         self.use_cpu_kernels = (not self._gpu) and available()
         self._cpu = None
+        self.ray = None                # ray_tables.RayTables: chi and S looked up on the rays (set_ray_tables)
 
     # ------------------------------------------------------------------ periodic plane shifts (shear)
     def _gather_plan(self, sx: np.ndarray, sy: np.ndarray):
@@ -130,45 +131,68 @@ class RadiativeTransfer3D:
                 + fxt * ((1.0 - fyt) * a2[..., x1t[:, None], y0t[None, :]] + fyt * a2[..., x1t[:, None], y1t[None, :]]))
 
     # ------------------------------------------------------------------ solver
-    def solve(self, chi: Any, S: Any, tau_top_vert: Any, want_jms: bool = True):
+    def set_ray_tables(self, opa: Any, substeps: int = 4) -> None:
+        """Look chi and S up on the rays (ray_tables.py) with up to ``substeps`` steps per level interval, in every
+        solve() that gets the state of the gas. opa: the run's BinnedOpacity on this backend; None = back to chi and S
+        interpolated linearly between the columns."""
+        from .ray_tables import RayTables
+        self.ray = None if opa is None else RayTables(self.xp, opa, substeps)
+
+    def solve(self, chi: Any, S: Any, tau_top_vert: Any, want_jms: bool = True, gas: Any = None):
         """Return (Q_rad [erg/cm^3/s] (nz,nx,ny), net emergent flux at the top [erg/cm^2/s] (nx,ny), J - S per bin).
 
         chi: (n_bin, nz, nx, ny) extinction [1/cm] = rho * kappa_b;  S: (n_bin, nz, nx, ny) = B_b(T);
         tau_top_vert: (n_bin, nx, ny) vertical optical depth of the unresolved column above the top cell.
         want_jms = False: the GPU paths return None for J - S and do not allocate it (n_bin x cells).
+        gas: (T, P, rho) of the cells, used if set_ray_tables() was called: chi and S on the rays are then looked up
+        at the interpolated gas (chi and S here still give the cells' own opacity and emission in the heating).
         """
+        ray = None
+        if self.ray is not None and gas is not None:
+            ray = self.ray.set_state(*gas, chi, tau_top_vert)
         if self.use_cpu_kernels:
             if self._cpu is None:
                 from .cpu_numba import CpuRT
                 self._cpu = CpuRT(self)
-            return self._cpu.solve(chi, S, tau_top_vert, want_jms)
+            return self._cpu.solve(chi, S, tau_top_vert, want_jms, ray)
         if self._sph is not None:
-            return self._sph.solve(chi, S, tau_top_vert, want_jms)
+            return self._sph.solve(chi, S, tau_top_vert, want_jms, ray)
         if self.use_fused:
             if self._fused is None:
                 from .gpu_rt import FusedRT
                 self._fused = FusedRT(self)
-            return self._fused.solve(chi, S, tau_top_vert, want_jms)
+            return self._fused.solve(chi, S, tau_top_vert, want_jms, ray)
         xp = self.xp
         nz = self.nz
-        chi_s = xp.stack([self._apply(chi, g) for g in self._gather])           # (n_fam, n_bin, nz, nx, ny)
-        S_s = xp.stack([self._apply(S, g) for g in self._gather])
-        tt_s = xp.stack([self._apply_top(tau_top_vert, g) for g in self._gather])  # (n_fam, n_bin, nx, ny)
-        dtau = _log_mean(xp, chi_s[:, :, :-1], chi_s[:, :, 1:]) * (self.hz / self.mu_d[..., None])  # (fam, bin, nz-1, x, y)
-        e = xp.exp(-dtau)
-        phi = xp.where(dtau > 1.0e-6, -xp.expm1(-dtau) / xp.maximum(dtau, 1.0e-300), 1.0 - 0.5 * dtau)
-        dS = S_s[:, :, 1:] - S_s[:, :, :-1]
+        if ray is not None:                                      # tables looked up on the rays (ray_tables.py)
+            L = xp.stack([ray.LT, ray.LP, ray.LR])
+            pts = [ray.point(*self._apply(L, g)) for g in self._gather]
+            S_s = xp.stack([p[5] for p in pts])                                  # (n_fam, n_bin, nz, nx, ny)
+            tt_s = xp.stack([xp.exp(p[3][:, -1]) * self._apply_top(ray.H[None], g) for p, g in zip(pts, self._gather)])
+            lo, hi = slice(None, -1), slice(1, None)
+            cut = lambda p, c: tuple(q[c] for q in p[:3]) + tuple(q[:, c] for q in p[3:])
+            iv = [ray.compose(cut(p, lo), cut(p, hi), 0.0, self.hz / float(m)) for p, m in zip(pts, self.mu)]
+            e, a_up, a_dn, dtau = (xp.stack([v[i] for v in iv]) for i in range(4))
+            del pts, iv
+        else:
+            chi_s = xp.stack([self._apply(chi, g) for g in self._gather])           # (n_fam, n_bin, nz, nx, ny)
+            S_s = xp.stack([self._apply(S, g) for g in self._gather])
+            tt_s = xp.stack([self._apply_top(tau_top_vert, g) for g in self._gather])  # (n_fam, n_bin, nx, ny)
+            dtau = _log_mean(xp, chi_s[:, :, :-1], chi_s[:, :, 1:]) * (self.hz / self.mu_d[..., None])  # (fam, bin, nz-1, x, y)
+            e = xp.exp(-dtau)
+            phi = xp.where(dtau > 1.0e-6, -xp.expm1(-dtau) / xp.maximum(dtau, 1.0e-300), 1.0 - 0.5 * dtau)
+            a_up = a_dn = (S_s[:, :, 1:] - S_s[:, :, :-1]) * phi
         q_up = xp.empty_like(S_s)
         q_dn = xp.empty_like(S_s)
         # diffusion at the bottom, dS/dtau over at least unit optical depth and I_up >= 0 (-dS/dtau alone diverged
         # where the bottom interval is optically thin: a thin bin or a shallow box; until 2026-12-21)
-        q_up[:, :, 0] = xp.maximum(-dS[:, :, 0] / xp.maximum(dtau[:, :, 0], 1.0), -S_s[:, :, 0])
+        q_up[:, :, 0] = xp.maximum(-(S_s[:, :, 1] - S_s[:, :, 0]) / xp.maximum(dtau[:, :, 0], 1.0), -S_s[:, :, 0])
         for k in range(1, nz):
-            q_up[:, :, k] = q_up[:, :, k - 1] * e[:, :, k - 1] - dS[:, :, k - 1] * phi[:, :, k - 1]
+            q_up[:, :, k] = q_up[:, :, k - 1] * e[:, :, k - 1] - a_up[:, :, k - 1]
         ext = xp.exp(-tt_s / self.mu_d)
         q_dn[:, :, nz - 1] = -S_s[:, :, nz - 1] * ext                             # I- = S_top (1 - exp(-tau_top/mu))
         for k in range(nz - 2, -1, -1):
-            q_dn[:, :, k] = q_dn[:, :, k + 1] * e[:, :, k] + dS[:, :, k] * phi[:, :, k]
+            q_dn[:, :, k] = q_dn[:, :, k + 1] * e[:, :, k] + a_dn[:, :, k]
         qsum = q_up + q_dn
         qdif = q_up - q_dn                                     # I_up - I_dn (S cancels on the shared column)
         # column derivative d(q_up - q_dn)/dz: 3-point Lagrange (2nd order on the stretched grid); at the top
@@ -203,9 +227,17 @@ class RadiativeTransfer3D:
             flux += self.w[f] * self._apply_top(flux_s[f], g)
         return Q, flux, jms
 
-    def vertical_intensity(self, chi: Any, S: Any, tau_top_vert: Any):
-        """Emergent intensity I(mu = 1) at the top summed over bins [erg/s/cm^2/sr] (nx, ny) - for images."""
+    def vertical_intensity(self, chi: Any, S: Any, tau_top_vert: Any, gas: Any = None):
+        """Emergent intensity I(mu = 1) at the top summed over bins [erg/s/cm^2/sr] (nx, ny) - for images. gas: (T, P,
+        rho), used as in solve() if set_ray_tables() was called."""
         xp = self.xp
+        if self.ray is not None and gas is not None:
+            from .backend import to_numpy
+            from .viz_extra import _oblique_intensities_dev
+            ray = self.ray.set_state(*gas, chi, tau_top_vert)
+            hz = np.asarray(to_numpy(self.hz), dtype=np.float64).reshape(-1)
+            zz = np.concatenate([[0.0], np.cumsum(hz)])            # a vertical ray: no horizontal shifts (dx, dy unused)
+            return xp.asarray(_oblique_intensities_dev(xp, chi, S, tau_top_vert, zz, 1.0, 1.0, np.ones(1), ray=ray)[0])
         if self._gpu:       # one thread per column (gpu_rt.rt_vint): no (n_bin, cells) temporaries
             from .gpu_rt import _launch, _module
             chi_c = xp.ascontiguousarray(chi, dtype=xp.float64)

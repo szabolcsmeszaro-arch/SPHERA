@@ -1038,6 +1038,16 @@ if _HAVE_NUMBA:
                 + fx * ((1.0 - fy) * a[b, k, x1, y0] + fy * a[b, k, x1, y1]))
 
     @ijit
+    def _shs_log(a, b, k, ix, iy, ox, oy, fx, fy, nx, ny):
+        """_shs in the logarithm (viz_extra._shift_log_dev)."""
+        x0, x1 = _wrap(ix, ox, nx)
+        y0, y1 = _wrap(iy, oy, ny)
+        return math.exp((1.0 - fx) * ((1.0 - fy) * math.log(max(a[b, k, x0, y0], 1.0e-300))
+                                      + fy * math.log(max(a[b, k, x0, y1], 1.0e-300)))
+                        + fx * ((1.0 - fy) * math.log(max(a[b, k, x1, y0], 1.0e-300))
+                                + fy * math.log(max(a[b, k, x1, y1], 1.0e-300))))
+
+    @ijit
     def _shs3(a, b, ix, iy, ox, oy, fx, fy, nx, ny):
         x0, x1 = _wrap(ix, ox, nx)
         y0, y1 = _wrap(iy, oy, ny)
@@ -1075,6 +1085,47 @@ if _HAVE_NUMBA:
                 for j in range(ny):
                     acc[j] += 0.5 * (chi[b, k + 1, ix, j] + chi[b, k, ix, j]) * hz[k]
                     wJ[b, k, ix, j] = math.exp(-(ttop[b, ix, j] + acc[j]) / tau_blend)
+
+    @ijit
+    def _rt_sweep_finish(b, ix, nz, ny, m, hz, q, st, tv, QU, EE, AB, qs, qd, fluxb):
+        """Second half of a plane-parallel sweep, one row: emergent flux, downward sweep (EE = exp(-dtau), AB = A_dn of
+        every interval), qs <- q_up + q_dn, qd <- d(q_up - q_dn)/dz. q: q_up at the top; st, tv: S and tau_top there."""
+        kt = nz - 1
+        for j in range(ny):
+            s_top = st[j]
+            tt = tv[j]
+            ext = math.exp(-tt / m)
+            fluxb[b, ix, j] = m * ((q[j] + s_top) - s_top * (1.0 - ext))
+            qdn = -s_top * ext
+            qup = QU[kt, j]
+            qs[b, kt, ix, j] = qup + qdn
+            QU[kt, j] = qup - qdn
+            q[j] = qdn
+        for k in range(nz - 2, -1, -1):
+            for j in range(ny):
+                qdn = q[j] * EE[k, j] + AB[k, j]
+                qup = QU[k, j]
+                qs[b, k, ix, j] = qup + qdn
+                QU[k, j] = qup - qdn
+                q[j] = qdn
+        # column derivative of q_up - q_dn: 3-point Lagrange, one-sided 3-point at the top, at the bottom that of
+        # the level above (rt.py)
+        for k in range(1, nz - 1):
+            h1 = hz[k - 1]
+            h2 = hz[k]
+            wa = -h2 / (h1 * (h1 + h2))
+            wb = (h2 - h1) / (h1 * h2)
+            wc = h1 / (h2 * (h1 + h2))
+            for j in range(ny):
+                qd[b, k, ix, j] = wa * QU[k - 1, j] + wb * QU[k, j] + wc * QU[k + 1, j]
+        a1 = hz[nz - 3]
+        a2 = hz[nz - 2]
+        ta = a2 / (a1 * (a1 + a2))
+        tb = -(a1 + a2) / (a1 * a2)
+        tc = (2.0 * a2 + a1) / (a2 * (a1 + a2))
+        for j in range(ny):
+            qd[b, nz - 1, ix, j] = ta * QU[nz - 3, j] + tb * QU[nz - 2, j] + tc * QU[nz - 1, j]
+            qd[b, 0, ix, j] = qd[b, 1, ix, j]
 
     @pjit
     def k_rt_sweep(chi, S, ttop, ox, oy, fx, fy, m, hz, z2, qs, qd, fluxb):
@@ -1122,42 +1173,9 @@ if _HAVE_NUMBA:
                     QU[k, j] = q[j]
                     cc[j] = ck
                     sc[j] = sk
-            kt = nz - 1
             for j in range(ny):
-                s_top = sc[j]
-                tt = _shs3(ttop, b, ix, j, ox[kt], oy[kt], fx[kt], fy[kt], nx, ny)
-                ext = math.exp(-tt / m)
-                fluxb[b, ix, j] = m * ((q[j] + s_top) - s_top * (1.0 - ext))
-                qdn = -s_top * ext
-                qup = QU[kt, j]
-                qs[b, kt, ix, j] = qup + qdn
-                QU[kt, j] = qup - qdn
-                q[j] = qdn
-            for k in range(nz - 2, -1, -1):
-                for j in range(ny):
-                    qdn = q[j] * EE[k, j] + AB[k, j]
-                    qup = QU[k, j]
-                    qs[b, k, ix, j] = qup + qdn
-                    QU[k, j] = qup - qdn
-                    q[j] = qdn
-            # column derivative of q_up - q_dn: 3-point Lagrange, one-sided 3-point at the top, at the bottom that of
-            # the level above (rt.py)
-            for k in range(1, nz - 1):
-                h1 = hz[k - 1]
-                h2 = hz[k]
-                wa = -h2 / (h1 * (h1 + h2))
-                wb = (h2 - h1) / (h1 * h2)
-                wc = h1 / (h2 * (h1 + h2))
-                for j in range(ny):
-                    qd[b, k, ix, j] = wa * QU[k - 1, j] + wb * QU[k, j] + wc * QU[k + 1, j]
-            a1 = hz[nz - 3]
-            a2 = hz[nz - 2]
-            ta = a2 / (a1 * (a1 + a2))
-            tb = -(a1 + a2) / (a1 * a2)
-            tc = (2.0 * a2 + a1) / (a2 * (a1 + a2))
-            for j in range(ny):
-                qd[b, nz - 1, ix, j] = ta * QU[nz - 3, j] + tb * QU[nz - 2, j] + tc * QU[nz - 1, j]
-                qd[b, 0, ix, j] = qd[b, 1, ix, j]
+                cc[j] = _shs3(ttop, b, ix, j, ox[nz - 1], oy[nz - 1], fx[nz - 1], fy[nz - 1], nx, ny)
+            _rt_sweep_finish(b, ix, nz, ny, m, hz, q, sc, cc, QU, EE, AB, qs, qd, fluxb)
 
     @pjit
     def k_rt_heat(chi, wJ, qs, qd, uox, uoy, ufx, ufy, wf, wmuf, Q, jms, want_jms):
@@ -1212,10 +1230,10 @@ if _HAVE_NUMBA:
                 ox1, oy1, fx1, fy1 = ox[mi, 1], oy[mi, 1], fx[mi, 1], fy[mi, 1]
                 h0 = hz[0]
                 for j in range(ny):
-                    cp_ = _shs(chi, b, 0, ix, j, ox0, oy0, fx0, fy0, nx, ny)
-                    sp_ = _shs(S, b, 0, ix, j, ox0, oy0, fx0, fy0, nx, ny)
-                    c1 = _shs(chi, b, 1, ix, j, ox1, oy1, fx1, fy1, nx, ny)
-                    s1 = _shs(S, b, 1, ix, j, ox1, oy1, fx1, fy1, nx, ny)
+                    cp_ = _shs_log(chi, b, 0, ix, j, ox0, oy0, fx0, fy0, nx, ny)
+                    sp_ = _shs_log(S, b, 0, ix, j, ox0, oy0, fx0, fy0, nx, ny)
+                    c1 = _shs_log(chi, b, 1, ix, j, ox1, oy1, fx1, fy1, nx, ny)
+                    s1 = _shs_log(S, b, 1, ix, j, ox1, oy1, fx1, fy1, nx, ny)
                     e, phi, dtau = _interval(cp_, c1, h0, m)
                     qq = max(-(s1 - sp_) / max(dtau, 1.0), -sp_)
                     q[j] = qq * e - (s1 - sp_) * phi
@@ -1227,8 +1245,8 @@ if _HAVE_NUMBA:
                     for j in range(ny):
                         cp_ = cc[j]
                         sp_ = sc[j]
-                        ck = _shs(chi, b, k, ix, j, oxk, oyk, fxk, fyk, nx, ny)
-                        sk = _shs(S, b, k, ix, j, oxk, oyk, fxk, fyk, nx, ny)
+                        ck = _shs_log(chi, b, k, ix, j, oxk, oyk, fxk, fyk, nx, ny)
+                        sk = _shs_log(S, b, k, ix, j, oxk, oyk, fxk, fyk, nx, ny)
                         e, phi, dtau = _interval(cp_, ck, hk, m)
                         q[j] = q[j] * e - (sk - sp_) * phi
                         cc[j] = ck
@@ -1236,14 +1254,317 @@ if _HAVE_NUMBA:
                 kt = nz - 1
                 oxt, oyt, fxt, fyt = ox[mi, kt], oy[mi, kt], fx[mi, kt], fy[mi, kt]
                 for j in range(ny):
-                    tt = _shs3(ttop, b, ix, j, oxt, oyt, fxt, fyt, nx, ny)
+                    tt = _shs_log(ttop, b, 0, ix, j, oxt, oyt, fxt, fyt, nx, ny)
                     ib = sc[j] + q[j] * math.exp(-tt / m)
                     if ib > 0.0:
                         acc[j] += ib
             for j in range(ny):
                 out[mi, ix, j] = acc[j]
 
+    @pjit
+    def k_synth_lines(B, cc, eb, vw, vz, dz, v_grid, s_weak, s_strong, I_weak, I_strong, I_c):
+        """Synthetic LTE vertical (mu = 1) weak + strong spectral lines and continuum on CPU cores
+        (matches gpu_rt 'rt_synth_lines')."""
+        nz, nx, ny = B.shape
+        nv = v_grid.shape[0]
+        for row in prange(nv * nx):
+            iv = row // nx
+            ix = row % nx
+            vv = v_grid[iv]
+            do_c = (iv == 0)
+            qw = np.zeros(ny)
+            qs = np.zeros(ny)
+            qc = np.zeros(ny)
+            cw0 = np.empty(ny)
+            cs0 = np.empty(ny)
+            for j in range(ny):
+                u0 = (vv + vz[0, ix, j]) / vw[0, ix, j]
+                p0 = math.exp(-min(u0 * u0, 40.0))
+                c0 = cc[0, ix, j]
+                eb0 = eb[0, ix, j] * p0
+                cw0[j] = c0 + s_weak * eb0
+                cs0[j] = c0 + s_strong * eb0
+            for k in range(1, nz):
+                h = dz[k - 1]
+                for j in range(ny):
+                    dB = B[k, ix, j] - B[k - 1, ix, j]
+                    c1 = cc[k, ix, j]
+                    u1 = (vv + vz[k, ix, j]) / vw[k, ix, j]
+                    p1 = math.exp(-min(u1 * u1, 40.0))
+                    eb1 = eb[k, ix, j] * p1
+                    cw1 = c1 + s_weak * eb1
+                    cs1 = c1 + s_strong * eb1
+                    dtw = 0.5 * (cw0[j] + cw1) * h
+                    if dtw > 0.5:
+                        ew = math.exp(-dtw)
+                        phiw = (1.0 - ew) / dtw
+                    else:
+                        em1 = math.expm1(-dtw)
+                        ew = 1.0 + em1
+                        phiw = (-em1 / max(dtw, 1.0e-300)) if dtw > 1.0e-6 else (1.0 - 0.5 * dtw)
+                    qw[j] = qw[j] * ew - dB * phiw
+                    dts = 0.5 * (cs0[j] + cs1) * h
+                    if dts > 0.5:
+                        es = math.exp(-dts)
+                        phis = (1.0 - es) / dts
+                    else:
+                        em1 = math.expm1(-dts)
+                        es = 1.0 + em1
+                        phis = (-em1 / max(dts, 1.0e-300)) if dts > 1.0e-6 else (1.0 - 0.5 * dts)
+                    qs[j] = qs[j] * es - dB * phis
+                    if do_c:
+                        dtc = 0.5 * (cc[k - 1, ix, j] + c1) * h
+                        if dtc > 0.5:
+                            ec = math.exp(-dtc)
+                            phic = (1.0 - ec) / dtc
+                        else:
+                            em1 = math.expm1(-dtc)
+                            ec = 1.0 + em1
+                            phic = (-em1 / max(dtc, 1.0e-300)) if dtc > 1.0e-6 else (1.0 - 0.5 * dtc)
+                        qc[j] = qc[j] * ec - dB * phic
+                    cw0[j] = cw1
+                    cs0[j] = cs1
+            kt = nz - 1
+            for j in range(ny):
+                bt = B[kt, ix, j]
+                I_weak[iv, ix, j] = max(qw[j] + bt, 0.0)
+                I_strong[iv, ix, j] = max(qs[j] + bt, 0.0)
+                if do_c:
+                    I_c[ix, j] = max(qc[j] + bt, 0.0)
+
+    @pjit
+    def k_mono_intensities(T, chi0, H_top, dz, hnu_k, b_pref, op_fac, nsub, I_out, cf_rows):
+        """Multi-wavelength vertical intensities + contribution functions with adaptive sub-stepping on CPU cores
+        (matches gpu_rt 'rt_mono_intensities')."""
+        nz, nx, ny = T.shape
+        nlam = hnu_k.shape[0]
+        for row in prange(nlam * nx):
+            il = row // nx
+            ix = row % nx
+            hnk = hnu_k[il]
+            bp = b_pref[il]
+            ofac = op_fac[il]
+            for j in range(ny):
+                t0 = max(T[0, ix, j], 500.0)
+                lt0 = math.log(t0)
+                c0 = max(chi0[0, ix, j] * ofac, 1.0e-300)
+                lc0 = math.log(c0)
+                b0 = bp / math.expm1(min(max(hnk / t0, 1.0e-4), 200.0))
+                q = 0.0
+                for k in range(1, nz):
+                    t1 = max(T[k, ix, j], 500.0)
+                    lt1 = math.log(t1)
+                    c1 = max(chi0[k, ix, j] * ofac, 1.0e-300)
+                    lc1 = math.log(c1)
+                    d = max(abs(lc1 - lc0) / 0.5, abs(lt1 - lt0) / 0.08)
+                    ns = int(min(max(math.ceil(d), 1.0), float(nsub)))
+                    hs = dz[k - 1] / ns
+                    p_lc, p_c, p_b = lc0, c0, b0
+                    for s in range(1, ns + 1):
+                        w = s / ns
+                        n_lc = (lc0 + w * (lc1 - lc0)) if s < ns else lc1
+                        n_c = math.exp(n_lc) if s < ns else c1
+                        n_t = math.exp(lt0 + w * (lt1 - lt0)) if s < ns else t1
+                        n_b = bp / math.expm1(min(max(hnk / n_t, 1.0e-4), 200.0))
+                        lr = n_lc - p_lc
+                        if abs(lr) < 1.0e-4:
+                            dt = 0.5 * (p_c + n_c) * (1.0 - lr * lr / 12.0) * hs
+                        else:
+                            dt = (n_c - p_c) / lr * hs
+                        if dt > 0.5:
+                            ex = math.exp(-dt)
+                            phi = (1.0 - ex) / dt
+                        else:
+                            em1 = math.expm1(-dt)
+                            ex = 1.0 + em1
+                            phi = (-em1 / max(dt, 1.0e-300)) if dt > 1.0e-6 else (1.0 - 0.5 * dt)
+                        q = q * ex - (n_b - p_b) * phi
+                        p_lc, p_c, p_b = n_lc, n_c, n_b
+                    lt0, lc0, c0, b0 = lt1, lc1, c1, p_b
+                ttop = c0 * H_top[ix, j]
+                I_out[il, ix, j] = max(q * math.exp(-ttop) + b0, 0.0)
+                tau = ttop
+                c_hi, lc_hi = c0, lc0
+                cf_rows[il, ix, nz - 1] += b0 * c0 * math.exp(-min(tau, 80.0))
+                for k in range(nz - 2, -1, -1):
+                    tk = max(T[k, ix, j], 500.0)
+                    ck = max(chi0[k, ix, j] * ofac, 1.0e-300)
+                    lck = math.log(ck)
+                    lr = lc_hi - lck
+                    if abs(lr) < 1.0e-4:
+                        dt = 0.5 * (ck + c_hi) * (1.0 - lr * lr / 12.0) * dz[k]
+                    else:
+                        dt = (c_hi - ck) / lr * dz[k]
+                    tau += dt
+                    if tau < 60.0:
+                        bk = bp / math.expm1(min(max(hnk / tk, 1.0e-4), 200.0))
+                        cf_rows[il, ix, k] += bk * ck * math.exp(-tau)
+                    c_hi, lc_hi = ck, lck
+
+    @jit
+    def k_raycast_volume(vol_a, vol_b, mode_int, z0_frac, n_steps,
+                         right, up, fwd, aspect, u0, du, v0, dv, bg_r, bg_g, bg_b, out_rgb):
+        """Fast compiled front-to-back trilinear volume ray-caster with early ray termination (single-threaded
+        @njit so background FrameWriter worker processes never oversubscribe CPU threads)."""
+        nz, nx, ny = vol_a.shape
+        H, W, _ = out_rgb.shape
+        hx = 0.5 * aspect[0]
+        hy = 0.5 * aspect[1]
+        hz = 0.5 * aspect[2]
+        inv_ax = 1.0 / aspect[0]
+        inv_ay = 1.0 / aspect[1]
+        inv_az = 1.0 / aspect[2]
+        fx_d = fwd[0]
+        fy_d = fwd[1]
+        fz_d = fwd[2]
+        inv_fx = (1.0 / fx_d) if abs(fx_d) > 1.0e-12 else 1.0e12
+        inv_fy = (1.0 / fy_d) if abs(fy_d) > 1.0e-12 else 1.0e12
+        inv_fz = (1.0 / fz_d) if abs(fz_d) > 1.0e-12 else 1.0e12
+        rx, ry, rz = right[0], right[1], right[2]
+        ux, uy, uz = up[0], up[1], up[2]
+        nz1 = nz - 1
+        nx1 = nx - 1
+        ny1 = ny - 1
+        inv_n = 1.0 / n_steps
+
+        for py in range(H):
+            vv = v0 + py * dv
+            for px in range(W):
+                uu = u0 + px * du
+                rox = uu * rx + vv * ux - 1.5 * fx_d
+                roy = uu * ry + vv * uy - 1.5 * fy_d
+                roz = uu * rz + vv * uz - 1.5 * fz_d
+
+                tx1 = (-hx - rox) * inv_fx
+                tx2 = (hx - rox) * inv_fx
+                ty1 = (-hy - roy) * inv_fy
+                ty2 = (hy - roy) * inv_fy
+                tz1 = (-hz - roz) * inv_fz
+                tz2 = (hz - roz) * inv_fz
+                tmin = max(min(tx1, tx2), max(min(ty1, ty2), min(tz1, tz2)))
+                tmax = min(max(tx1, tx2), min(max(ty1, ty2), max(tz1, tz2)))
+                if tmax <= tmin:
+                    out_rgb[py, px, 0] = bg_r
+                    out_rgb[py, px, 1] = bg_g
+                    out_rgb[py, px, 2] = bg_b
+                    continue
+
+                dt = (tmax - tmin) * inv_n
+                ar = 0.0
+                ag = 0.0
+                ab = 0.0
+                tr = 1.0
+                for s in range(n_steps):
+                    ts = tmin + (s + 0.5) * dt
+                    fx = (rox + ts * fx_d + hx) * inv_ax
+                    fy = (roy + ts * fy_d + hy) * inv_ay
+                    fz = (roz + ts * fz_d + hz) * inv_az
+                    gx = min(max(fx * nx1, 0.0), nx1 - 1.0e-6)
+                    gy = min(max(fy * ny1, 0.0), ny1 - 1.0e-6)
+                    gz = min(max(fz * nz1, 0.0), nz1 - 1.0e-6)
+                    ix0 = int(gx)
+                    iy0 = int(gy)
+                    iz0 = int(gz)
+                    dx_ = gx - ix0
+                    dy_ = gy - iy0
+                    dz_ = gz - iz0
+                    ox_ = 1.0 - dx_
+                    oy_ = 1.0 - dy_
+                    oz_ = 1.0 - dz_
+                    ix1 = ix0 + 1
+                    iy1 = iy0 + 1
+                    iz1 = iz0 + 1
+
+                    # Trilinear sample of vol_a and vol_b
+                    va = (oz_ * (ox_ * (oy_ * vol_a[iz0, ix0, iy0] + dy_ * vol_a[iz0, ix0, iy1])
+                                 + dx_ * (oy_ * vol_a[iz0, ix1, iy0] + dy_ * vol_a[iz0, ix1, iy1]))
+                          + dz_ * (ox_ * (oy_ * vol_a[iz1, ix0, iy0] + dy_ * vol_a[iz1, ix0, iy1])
+                                   + dx_ * (oy_ * vol_a[iz1, ix1, iy0] + dy_ * vol_a[iz1, ix1, iy1])))
+                    vb = (oz_ * (ox_ * (oy_ * vol_b[iz0, ix0, iy0] + dy_ * vol_b[iz0, ix0, iy1])
+                                 + dx_ * (oy_ * vol_b[iz0, ix1, iy0] + dy_ * vol_b[iz0, ix1, iy1]))
+                          + dz_ * (ox_ * (oy_ * vol_b[iz1, ix0, iy0] + dy_ * vol_b[iz1, ix0, iy1])
+                                   + dx_ * (oy_ * vol_b[iz1, ix1, iy0] + dy_ * vol_b[iz1, ix1, iy1])))
+
+                    if mode_int == 0:
+                        cold = min(max((-va - 0.85) / 2.2, 0.0), 1.0) * min(max((-vb - 0.3) / 4.0, 0.0), 1.0)
+                        hot = (min(max((va - 0.65) / 1.8, 0.0), 1.0) * min(max((vb - 0.5) / 4.5, 0.0), 1.0)
+                               if fz < z0_frac + 0.05 else 0.0)
+                        dzs = (fz - z0_frac) / 0.012
+                        surf = (math.exp(-dzs * dzs) * 0.08) if abs(dzs) < 3.5 else 0.0
+                        a_c = (cold ** 1.35) * 0.24 if cold > 0.0 else 0.0
+                        a_h = (hot ** 1.5) * 0.09 if hot > 0.0 else 0.0
+                        alpha = a_c + a_h + surf
+                        if alpha > 1.0e-5:
+                            if alpha > 0.95:
+                                alpha = 0.95
+                            inv_den = 1.0 / (a_c + a_h + surf)
+                            cr = (a_c * (0.10 + 0.35 * cold) + a_h * 1.00 + surf * 0.90) * inv_den
+                            cg = (a_c * (0.68 + 0.30 * cold) + a_h * 0.52 + surf * 0.75) * inv_den
+                            cb = (a_c * 1.00 + a_h * 0.14 + surf * 0.50) * inv_den
+                            w = tr * alpha
+                            ar += w * cr
+                            ag += w * cg
+                            ab += w * cb
+                            tr *= (1.0 - alpha)
+                            if tr < 0.015:
+                                break
+                    else:
+                        vort = min(max((va - 1.6) / 3.2, 0.0), 1.0)
+                        shk = min(max((vb - 1.10) / 1.4, 0.0), 1.0)
+                        a_v = (vort ** 1.45) * 0.19 if vort > 0.0 else 0.0
+                        a_s = (shk ** 1.35) * 0.28 if shk > 0.0 else 0.0
+                        alpha = a_v + a_s
+                        if alpha > 1.0e-5:
+                            if alpha > 0.95:
+                                alpha = 0.95
+                            inv_den = 1.0 / (a_v + a_s)
+                            cr = (a_v * (0.65 + 0.35 * vort) + a_s * 1.00) * inv_den
+                            cg = (a_v * (0.25 + 0.55 * vort) + a_s * (0.22 + 0.55 * shk)) * inv_den
+                            cb = (a_v * (0.98 - 0.30 * vort) + a_s * 0.18) * inv_den
+                            w = tr * alpha
+                            ar += w * cr
+                            ag += w * cg
+                            ab += w * cb
+                            tr *= (1.0 - alpha)
+                            if tr < 0.015:
+                                break
+
+                out_rgb[py, px, 0] = min(max(ar + tr * bg_r, 0.0), 1.0)
+                out_rgb[py, px, 1] = min(max(ag + tr * bg_g, 0.0), 1.0)
+                out_rgb[py, px, 2] = min(max(ab + tr * bg_b, 0.0), 1.0)
+
     # ---------------------------------------------------------------- spherical rays (rt_spherical.py)
+    @ijit
+    def _rts_derivative(b, ix, nz, ny, k0, s, IU, ID, DU, DD):
+        # dI/ds along both halves (s increasing upward): 3-point Lagrange (rt_spherical.lagrange3), one-sided
+        # 3-point at the top, at k0 that of the level above
+        if nz - k0 < 3:
+            d0 = s[k0 + 1] - s[k0]
+            for j in range(ny):
+                for kk in (k0, k0 + 1):
+                    DU[b, kk, ix, j] = (IU[k0 + 1, j] - IU[k0, j]) / d0
+                    DD[b, kk, ix, j] = (ID[k0 + 1, j] - ID[k0, j]) / d0
+        else:
+            for k in range(k0 + 1, nz - 1):
+                h1 = s[k] - s[k - 1]
+                h2 = s[k + 1] - s[k]
+                wa = -h2 / (h1 * (h1 + h2))
+                wb = (h2 - h1) / (h1 * h2)
+                wc = h1 / (h2 * (h1 + h2))
+                for j in range(ny):
+                    DU[b, k, ix, j] = wa * IU[k - 1, j] + wb * IU[k, j] + wc * IU[k + 1, j]
+                    DD[b, k, ix, j] = wa * ID[k - 1, j] + wb * ID[k, j] + wc * ID[k + 1, j]
+            a1 = s[nz - 2] - s[nz - 3]
+            a2 = s[nz - 1] - s[nz - 2]
+            ta = a2 / (a1 * (a1 + a2))
+            tb = -(a1 + a2) / (a1 * a2)
+            tc = (2.0 * a2 + a1) / (a2 * (a1 + a2))
+            for j in range(ny):
+                DU[b, nz - 1, ix, j] = ta * IU[nz - 3, j] + tb * IU[nz - 2, j] + tc * IU[nz - 1, j]
+                DD[b, nz - 1, ix, j] = ta * ID[nz - 3, j] + tb * ID[nz - 2, j] + tc * ID[nz - 1, j]
+                DU[b, k0, ix, j] = DU[b, k0 + 1, ix, j]
+                DD[b, k0, ix, j] = DD[b, k0 + 1, ix, j]
+
     @pjit
     def k_rts_sweep(chi, S, ttop, uox, uoy, ufx, ufy, dox, doy, dfx, dfy, s, k0, core, mutop,
                     QU, QD, DU, DD, FO, FI):
@@ -1317,34 +1638,7 @@ if _HAVE_NUMBA:
                     sh[j] = s_k
             for j in range(ny):
                 FO[b, ix, j] = q[j] + sh[j]
-            # dI/ds along both halves (s increasing upward): 3-point Lagrange (rt_spherical.lagrange3), one-sided
-            # 3-point at the top, at k0 that of the level above
-            if nz - k0 < 3:
-                d0 = s[k0 + 1] - s[k0]
-                for j in range(ny):
-                    for kk in (k0, k0 + 1):
-                        DU[b, kk, ix, j] = (IU[k0 + 1, j] - IU[k0, j]) / d0
-                        DD[b, kk, ix, j] = (ID[k0 + 1, j] - ID[k0, j]) / d0
-            else:
-                for k in range(k0 + 1, nz - 1):
-                    h1 = s[k] - s[k - 1]
-                    h2 = s[k + 1] - s[k]
-                    wa = -h2 / (h1 * (h1 + h2))
-                    wb = (h2 - h1) / (h1 * h2)
-                    wc = h1 / (h2 * (h1 + h2))
-                    for j in range(ny):
-                        DU[b, k, ix, j] = wa * IU[k - 1, j] + wb * IU[k, j] + wc * IU[k + 1, j]
-                        DD[b, k, ix, j] = wa * ID[k - 1, j] + wb * ID[k, j] + wc * ID[k + 1, j]
-                a1 = s[nz - 2] - s[nz - 3]
-                a2 = s[nz - 1] - s[nz - 2]
-                ta = a2 / (a1 * (a1 + a2))
-                tb = -(a1 + a2) / (a1 * a2)
-                tc = (2.0 * a2 + a1) / (a2 * (a1 + a2))
-                for j in range(ny):
-                    DU[b, nz - 1, ix, j] = ta * IU[nz - 3, j] + tb * IU[nz - 2, j] + tc * IU[nz - 1, j]
-                    DD[b, nz - 1, ix, j] = ta * ID[nz - 3, j] + tb * ID[nz - 2, j] + tc * ID[nz - 1, j]
-                    DU[b, k0, ix, j] = DU[b, k0 + 1, ix, j]
-                    DD[b, k0, ix, j] = DD[b, k0 + 1, ix, j]
+            _rts_derivative(b, ix, nz, ny, k0, s, IU, ID, DU, DD)
 
     @pjit
     def k_rts_heat(chi, wJ, QU, QD, DU, DD, xuox, xuoy, xufx, xufy, xdox, xdoy, xdfx, xdfy, w, Q, jms, want_jms):
@@ -1368,6 +1662,218 @@ if _HAVE_NUMBA:
                     if want_jms:
                         jms[b, k, ix, j] += js
                 Q[k, ix, j] += 4.0 * 3.141592653589793 * qtot
+
+    # ---------------------------------------------------------------- table lookups on the ray (ray_tables.py)
+    @njit(cache=True, fastmath=False, error_model="numpy")
+    def _ray_lookup(b, t, p, r, lnk, lnB, g):
+        """(ln chi_b, ln S_b, chi_b, S_b) at log10 T, log10 P, ln rho (RayTables.ln_chi_S)."""
+        nT, nP, nB = lnk.shape[1], lnk.shape[2], lnB.shape[1]
+        x = min(max((t - g[0]) * g[1], 0.0), nT - 1.000001)
+        y = min(max((p - g[2]) * g[3], 0.0), nP - 1.000001)
+        i = int(x)
+        j = int(y)
+        fx = x - i
+        fy = y - j
+        lc = ((1.0 - fx) * ((1.0 - fy) * lnk[b, i, j] + fy * lnk[b, i, j + 1])
+              + fx * ((1.0 - fy) * lnk[b, i + 1, j] + fy * lnk[b, i + 1, j + 1])) + r
+        x = min(max((t - g[4]) * g[5], 0.0), nB - 1.000001)
+        i = int(x)
+        fx = x - i
+        ls = (1.0 - fx) * lnB[b, i] + fx * lnB[b, i + 1]
+        return lc, ls, math.exp(lc), math.exp(ls)
+
+    @njit(cache=True, fastmath=False, error_model="numpy")
+    def _ray_compose(b, tA, pA, rA, lcA, lsA, cA, sA, tB, pB, rB, lcB, lsB, cB, sB, za, zb, tangent, lnk, lnB, g, nsub, tol):
+        """(E, A_up, A_dn, dtau) of the interval from ray point A (lower, path za) to B (upper, path zb)
+        (RayTables.compose)."""
+        d = max(abs(lcB - lcA), abs(lsB - lsA))
+        n = int(min(max(math.ceil(d / tol), 1), nsub))
+        h = (zb - za) / n
+        E = 1.0
+        up = 0.0
+        dn = 0.0
+        tt = 0.0
+        lc0, c0, s0 = lcA, cA, sA
+        for i in range(1, n + 1):
+            if i < n:
+                w = i / n
+                if tangent:                                # height ~ s^2 along a ray that turns at s = 0
+                    x = za + h * i
+                    w = (x * x - za * za) / (zb * zb - za * za)
+                lc1, _, c1, s1 = _ray_lookup(b, tA + w * (tB - tA), pA + w * (pB - pA), rA + w * (rB - rA), lnk, lnB, g)
+            else:
+                lc1, c1, s1 = lcB, cB, sB
+            lr = lc1 - lc0
+            if abs(lr) < 1.0e-4:
+                dt = 0.5 * (c0 + c1) * (1.0 - lr * lr / 12.0) * h
+            else:
+                dt = (c1 - c0) / lr * h
+            if dt > 0.5:                                   # one transcendental call, as in _interval
+                e = math.exp(-dt)
+                phi = (1.0 - e) / dt
+            else:
+                em1 = math.expm1(-dt)
+                e = 1.0 + em1
+                phi = (-em1 / max(dt, 1.0e-300)) if dt > 1.0e-6 else (1.0 - 0.5 * dt)
+            a = (s1 - s0) * phi
+            up = up * e + a
+            dn += a * E
+            E *= e
+            tt += dt
+            lc0, c0, s0 = lc1, c1, s1
+        return E, up, dn, tt
+
+    @ijit
+    def _ray_row(P, b, k, ix, LT, LP, LR, ox, oy, fx, fy, nx, ny, lnk, lnB, g):
+        """Ray points of one row at level k: P[0..6] = log10 T, log10 P, ln rho, ln chi, ln S, chi, S."""
+        x0, x1 = _wrap(ix, ox, nx)
+        gx = 1.0 - fx
+        gy = 1.0 - fy
+        for j in range(ny):
+            y0, y1 = _wrap(j, oy, ny)
+            P[0, j] = gx * (gy * LT[k, x0, y0] + fy * LT[k, x0, y1]) + fx * (gy * LT[k, x1, y0] + fy * LT[k, x1, y1])
+            P[1, j] = gx * (gy * LP[k, x0, y0] + fy * LP[k, x0, y1]) + fx * (gy * LP[k, x1, y0] + fy * LP[k, x1, y1])
+            P[2, j] = gx * (gy * LR[k, x0, y0] + fy * LR[k, x0, y1]) + fx * (gy * LR[k, x1, y0] + fy * LR[k, x1, y1])
+            P[3, j], P[4, j], P[5, j], P[6, j] = _ray_lookup(b, P[0, j], P[1, j], P[2, j], lnk, lnB, g)
+
+    @pjit
+    def k_rt_intensity_tab(LT, LP, LR, H, lnk, lnB, g, nsub, tol, ox, oy, fx, fy, mus, hz, out):
+        """Emergent intensity of n_mu inclined rays (sum_b max(I_b, 0)) with the gas interpolated to the ray and looked
+        up there (gpu_rt 'rt_intensity_tab')."""
+        nz, nx, ny = LT.shape
+        nb = lnk.shape[0]
+        nmu = mus.shape[0]
+        for row in prange(nmu * nx):
+            mi = row // nx
+            ix = row % nx
+            m = mus[mi]
+            A = np.empty((7, ny))
+            B = np.empty((7, ny))
+            q = np.empty(ny)
+            acc = np.zeros(ny)
+            for b in range(nb):
+                _ray_row(A, b, 0, ix, LT, LP, LR, ox[mi, 0], oy[mi, 0], fx[mi, 0], fy[mi, 0], nx, ny, lnk, lnB, g)
+                for k in range(1, nz):
+                    _ray_row(B, b, k, ix, LT, LP, LR, ox[mi, k], oy[mi, k], fx[mi, k], fy[mi, k], nx, ny, lnk, lnB, g)
+                    h = hz[k - 1] / m
+                    for j in range(ny):
+                        E, up, dn, tau = _ray_compose(b, A[0, j], A[1, j], A[2, j], A[3, j], A[4, j], A[5, j], A[6, j],
+                                                      B[0, j], B[1, j], B[2, j], B[3, j], B[4, j], B[5, j], B[6, j],
+                                                      0.0, h, False, lnk, lnB, g, nsub, tol)
+                        if k == 1:
+                            q[j] = max(-(B[6, j] - A[6, j]) / max(tau, 1.0), -A[6, j])
+                        q[j] = q[j] * E - up
+                    for i in range(7):
+                        for j in range(ny):
+                            A[i, j] = B[i, j]
+                kt = nz - 1
+                for j in range(ny):
+                    tt = A[5, j] * _shs3(H, 0, ix, j, ox[mi, kt], oy[mi, kt], fx[mi, kt], fy[mi, kt], nx, ny)
+                    ib = A[6, j] + q[j] * math.exp(-tt / m)
+                    if ib > 0.0:
+                        acc[j] += ib
+            for j in range(ny):
+                out[mi, ix, j] = acc[j]
+
+    @pjit
+    def k_rt_sweep_tab(LT, LP, LR, H, lnk, lnB, g, nsub, tol, ox, oy, fx, fy, m, hz, qs, qd, fluxb):
+        """k_rt_sweep with the gas interpolated to the ray and looked up there (gpu_rt 'rt_sweep_tab')."""
+        nb, nz, nx, ny = qs.shape
+        for row in prange(nb * nx):
+            b = row // nx
+            ix = row % nx
+            QU = np.empty((nz, ny))
+            EE = np.empty((nz, ny))
+            AB = np.empty((nz, ny))
+            A = np.empty((7, ny))
+            B = np.empty((7, ny))
+            q = np.empty(ny)
+            tv = np.empty(ny)
+            st = np.empty(ny)
+            _ray_row(A, b, 0, ix, LT, LP, LR, ox[0], oy[0], fx[0], fy[0], nx, ny, lnk, lnB, g)
+            for k in range(1, nz):
+                _ray_row(B, b, k, ix, LT, LP, LR, ox[k], oy[k], fx[k], fy[k], nx, ny, lnk, lnB, g)
+                h = hz[k - 1] / m
+                for j in range(ny):
+                    E, up, dn, tau = _ray_compose(b, A[0, j], A[1, j], A[2, j], A[3, j], A[4, j], A[5, j], A[6, j],
+                                                  B[0, j], B[1, j], B[2, j], B[3, j], B[4, j], B[5, j], B[6, j],
+                                                  0.0, h, False, lnk, lnB, g, nsub, tol)
+                    if k == 1:
+                        q[j] = max(-(B[6, j] - A[6, j]) / max(tau, 1.0), -A[6, j])     # bottom (rt.py)
+                        QU[0, j] = q[j]
+                    EE[k - 1, j] = E
+                    AB[k - 1, j] = dn
+                    q[j] = q[j] * E - up
+                    QU[k, j] = q[j]
+                for i in range(7):
+                    for j in range(ny):
+                        A[i, j] = B[i, j]
+            kt = nz - 1
+            for j in range(ny):
+                st[j] = A[6, j]
+                tv[j] = A[5, j] * _shs3(H, 0, ix, j, ox[kt], oy[kt], fx[kt], fy[kt], nx, ny)
+            _rt_sweep_finish(b, ix, nz, ny, m, hz, q, st, tv, QU, EE, AB, qs, qd, fluxb)
+
+    @pjit
+    def k_rts_sweep_tab(LT, LP, LR, H, lnk, lnB, g, nsub, tol, uox, uoy, ufx, ufy, dox, doy, dfx, dfy, s, k0, core, mutop,
+                        QU, QD, DU, DD, FO, FI):
+        """k_rts_sweep with the gas interpolated to the ray and looked up there (gpu_rt 'rts_sweep_tab')."""
+        nb, nz, nx, ny = QU.shape
+        kt = nz - 1
+        tangent = not core
+        for row in prange(nb * nx):
+            b = row // nx
+            ix = row % nx
+            IU = np.empty((nz, ny))
+            ID = np.empty((nz, ny))
+            A = np.empty((7, ny))
+            B = np.empty((7, ny))
+            q = np.empty(ny)
+            # downward sweep (B: upper, A: lower point)
+            _ray_row(B, b, kt, ix, LT, LP, LR, dox[kt], doy[kt], dfx[kt], dfy[kt], nx, ny, lnk, lnB, g)
+            for j in range(ny):
+                ext = math.exp(-B[5, j] * _shs3(H, 0, ix, j, dox[kt], doy[kt], dfx[kt], dfy[kt], nx, ny) / mutop)
+                q[j] = -B[6, j] * ext
+                QD[b, kt, ix, j] = q[j]
+                ID[kt, j] = q[j] + B[6, j]
+                FI[b, ix, j] = B[6, j] * (1.0 - ext)
+            for k in range(nz - 2, k0 - 1, -1):
+                _ray_row(A, b, k, ix, LT, LP, LR, dox[k], doy[k], dfx[k], dfy[k], nx, ny, lnk, lnB, g)
+                for j in range(ny):
+                    E, up, dn, tau = _ray_compose(b, A[0, j], A[1, j], A[2, j], A[3, j], A[4, j], A[5, j], A[6, j],
+                                                  B[0, j], B[1, j], B[2, j], B[3, j], B[4, j], B[5, j], B[6, j],
+                                                  s[k], s[k + 1], tangent, lnk, lnB, g, nsub, tol)
+                    q[j] = q[j] * E + dn
+                    QD[b, k, ix, j] = q[j]
+                    ID[k, j] = q[j] + A[6, j]
+                for i in range(7):
+                    for j in range(ny):
+                        B[i, j] = A[i, j]
+            # upward sweep (A: lower, B: upper point)
+            _ray_row(A, b, k0, ix, LT, LP, LR, uox[k0], uoy[k0], ufx[k0], ufy[k0], nx, ny, lnk, lnB, g)
+            if tangent:
+                for j in range(ny):
+                    q[j] = ID[k0, j] - A[6, j]                       # turning point: I_up = I_dn
+            for k in range(k0 + 1, nz):
+                _ray_row(B, b, k, ix, LT, LP, LR, uox[k], uoy[k], ufx[k], ufy[k], nx, ny, lnk, lnB, g)
+                for j in range(ny):
+                    E, up, dn, tau = _ray_compose(b, A[0, j], A[1, j], A[2, j], A[3, j], A[4, j], A[5, j], A[6, j],
+                                                  B[0, j], B[1, j], B[2, j], B[3, j], B[4, j], B[5, j], B[6, j],
+                                                  s[k - 1], s[k], tangent, lnk, lnB, g, nsub, tol)
+                    if k == k0 + 1:
+                        if core:
+                            q[j] = max(-(B[6, j] - A[6, j]) / max(tau, 1.0), -A[6, j])     # bottom (rt.py)
+                        QU[b, k0, ix, j] = q[j]
+                        IU[k0, j] = q[j] + A[6, j]
+                    q[j] = q[j] * E - up
+                    QU[b, k, ix, j] = q[j]
+                    IU[k, j] = q[j] + B[6, j]
+                for i in range(7):
+                    for j in range(ny):
+                        A[i, j] = B[i, j]
+            for j in range(ny):
+                FO[b, ix, j] = q[j] + A[6, j]
+            _rts_derivative(b, ix, nz, ny, k0, s, IU, ID, DU, DD)
 
     @pjit
     def k_rts_flux(FO, FI, xuox, xuoy, xufx, xufy, xdox, xdoy, xdfx, xdfy, wmt, flux):
@@ -1651,8 +2157,9 @@ def _shift_parts(sx, sy, nx, ny):
 
 
 def oblique_intensities(chi, S, tau_top, z: np.ndarray, dx: float, dy: float,
-                        mus: np.ndarray, phi: float = 0.35) -> np.ndarray:
-    """Bolometric emergent intensity (n_mu, nx, ny) for inclined rays on the CPU cores (Numba)."""
+                        mus: np.ndarray, phi: float = 0.35, ray=None) -> np.ndarray:
+    """Bolometric emergent intensity (n_mu, nx, ny) for inclined rays on the CPU cores (Numba). ray: RayTables with the
+    state of the gas (lookups on the ray); None = chi, S interpolated in the logarithm."""
     chi_c = np.ascontiguousarray(chi, dtype=np.float64)
     S_c = np.ascontiguousarray(S, dtype=np.float64)
     tt_c = np.ascontiguousarray(tau_top, dtype=np.float64)
@@ -1663,7 +2170,7 @@ def oblique_intensities(chi, S, tau_top, z: np.ndarray, dx: float, dy: float,
         return np.empty((0, nx, ny), dtype=np.float64)
 
     zz = np.asarray(z, dtype=np.float64)
-    zc = zz - float(zz[0])
+    zc = zz - min(max(0.0, float(zz[0])), float(zz[-1]))     # pixel = where the ray crosses z = 0 (the surface)
     hz = np.ascontiguousarray(np.diff(zz), dtype=np.float64)
     ox = np.empty((nmu, nz), dtype=np.int64)
     oy = np.empty((nmu, nz), dtype=np.int64)
@@ -1678,7 +2185,67 @@ def oblique_intensities(chi, S, tau_top, z: np.ndarray, dx: float, dy: float,
         ox[mi], oy[mi], fx[mi], fy[mi] = _shift_parts(sx, sy, nx, ny)
 
     out = np.empty((nmu, nx, ny), dtype=np.float64)
-    k_rt_oblique_intensity(chi_c, S_c, tt_c, ox, oy, fx, fy, mus_a, hz, out)
+    if ray is not None:
+        k_rt_intensity_tab(ray.LT, ray.LP, ray.LR, ray.H[None], ray.lnk, ray.lnB, ray.g, int(ray.substeps),
+                           float(ray.tol), ox, oy, fx, fy, mus_a, hz, out)
+    else:
+        k_rt_oblique_intensity(chi_c, S_c, tt_c[:, None], ox, oy, fx, fy, mus_a, hz, out)
+    return out
+
+
+def synth_diagnostic_lines(B, cc, eb, vw, vz, dz: np.ndarray, v_grid: np.ndarray,
+                           s_weak: float = 3.5, s_strong: float = 35.0):
+    """Synthesize weak + strong LTE diagnostic lines and continuum on CPU cores (Numba)."""
+    B_c = np.ascontiguousarray(B, dtype=np.float64)
+    cc_c = np.ascontiguousarray(cc, dtype=np.float64)
+    eb_c = np.ascontiguousarray(eb, dtype=np.float64)
+    vw_c = np.ascontiguousarray(vw, dtype=np.float64)
+    vz_c = np.ascontiguousarray(vz, dtype=np.float64)
+    dz_c = np.ascontiguousarray(dz, dtype=np.float64)
+    vg_c = np.ascontiguousarray(v_grid, dtype=np.float64)
+    _, nx, ny = B_c.shape
+    nv = len(vg_c)
+    I_weak = np.empty((nv, nx, ny), dtype=np.float64)
+    I_strong = np.empty((nv, nx, ny), dtype=np.float64)
+    I_c = np.empty((nx, ny), dtype=np.float64)
+    k_synth_lines(B_c, cc_c, eb_c, vw_c, vz_c, dz_c, vg_c, float(s_weak), float(s_strong),
+                  I_weak, I_strong, I_c)
+    return I_weak, I_strong, I_c
+
+
+def mono_intensities(T, chi0, H_top, dz: np.ndarray, hnu_k: np.ndarray, b_pref: np.ndarray,
+                     op_fac: np.ndarray, nsub: int = 4):
+    """Multi-wavelength vertical intensities (nlam, nx, ny) and mean contribution functions (nlam, nz) on CPU cores."""
+    T_c = np.ascontiguousarray(T, dtype=np.float64)
+    c0_c = np.ascontiguousarray(chi0, dtype=np.float64)
+    Ht_c = np.ascontiguousarray(H_top, dtype=np.float64)
+    dz_c = np.ascontiguousarray(dz, dtype=np.float64)
+    hnk_c = np.ascontiguousarray(hnu_k, dtype=np.float64)
+    bp_c = np.ascontiguousarray(b_pref, dtype=np.float64)
+    of_c = np.ascontiguousarray(op_fac, dtype=np.float64)
+    nz, nx, ny = T_c.shape
+    nlam = len(hnk_c)
+    I_out = np.empty((nlam, nx, ny), dtype=np.float64)
+    cf_rows = np.zeros((nlam, nx, nz), dtype=np.float64)
+    k_mono_intensities(T_c, c0_c, Ht_c, dz_c, hnk_c, bp_c, of_c, max(int(nsub), 1), I_out, cf_rows)
+    return I_out, np.sum(cf_rows, axis=1) / float(nx * ny)
+
+
+def raycast_volume(vol_a: np.ndarray, vol_b: np.ndarray, mode_int: int, z0_frac: float,
+                   W: int, H: int, n_steps: int, right: np.ndarray, up: np.ndarray, fwd: np.ndarray,
+                   aspect: np.ndarray, u0: float, du: float, v0: float, dv: float,
+                   bg_rgb: tuple) -> np.ndarray:
+    """Fast compiled trilinear volume ray-caster (Numba @njit with early ray termination)."""
+    va = np.ascontiguousarray(vol_a, dtype=np.float32)
+    vb = np.ascontiguousarray(vol_b, dtype=np.float32)
+    out = np.empty((int(H), int(W), 3), dtype=np.float32)
+    k_raycast_volume(va, vb, int(mode_int), float(z0_frac), int(n_steps),
+                     np.ascontiguousarray(right, dtype=np.float64),
+                     np.ascontiguousarray(up, dtype=np.float64),
+                     np.ascontiguousarray(fwd, dtype=np.float64),
+                     np.ascontiguousarray(aspect, dtype=np.float64),
+                     float(u0), float(du), float(v0), float(dv),
+                     float(bg_rgb[0]), float(bg_rgb[1]), float(bg_rgb[2]), out)
     return out
 
 
@@ -1718,8 +2285,11 @@ class CpuRT:
             self.bufs = ((shape, n), [np.empty(shape) for _ in range(n)])
         return self.bufs[1]
 
-    def solve(self, chi, S, tau_top_vert, want_jms=True):
+    def solve(self, chi, S, tau_top_vert, want_jms=True, ray=None):
+        """ray: ray_tables.RayTables with the state of the gas (lookups on the ray); None = chi, S interpolated."""
         rt = self.rt
+        tab = None if ray is None else (ray.LT, ray.LP, ray.LR, ray.H[None], ray.lnk, ray.lnB, ray.g, int(ray.substeps),
+                                        float(ray.tol))
         chi = np.ascontiguousarray(chi, dtype=np.float64)
         S = np.ascontiguousarray(S, dtype=np.float64)
         ttop = np.ascontiguousarray(tau_top_vert, dtype=np.float64)
@@ -1737,7 +2307,10 @@ class CpuRT:
         if self.sph is None:
             fluxb = np.empty((nb, nx, ny))
             for (g, u, mu, w) in self.fam:
-                k_rt_sweep(chi, S, ttop, g[0], g[1], g[2], g[3], mu, self.hz, self.z2, qs, qd, fluxb)
+                if tab is not None:
+                    k_rt_sweep_tab(*tab, g[0], g[1], g[2], g[3], mu, self.hz, qs, qd, fluxb)
+                else:
+                    k_rt_sweep(chi, S, ttop, g[0], g[1], g[2], g[3], mu, self.hz, self.z2, qs, qd, fluxb)
                 k_rt_heat(chi, wJ, qs, qd, u[0], u[1], u[2], u[3], w, w * mu, Q, jms, bool(want_jms))
                 k_rt_flux(fluxb, int(u[0][kt]), int(u[1][kt]), float(u[2][kt]), float(u[3][kt]), w, flux)
         else:
@@ -1745,8 +2318,12 @@ class CpuRT:
             FI = np.empty((nb, nx, ny))
             for F in self.fam:
                 gu, gd, xu, xd = F["gu"], F["gd"], F["xu"], F["xd"]
-                k_rts_sweep(chi, S, ttop, gu[0], gu[1], gu[2], gu[3], gd[0], gd[1], gd[2], gd[3], F["s"], F["k0"],
-                            F["core"], F["mu_top"], QU, QD, DU, DD, FO, FI)
+                if tab is not None:
+                    k_rts_sweep_tab(*tab, gu[0], gu[1], gu[2], gu[3], gd[0], gd[1], gd[2], gd[3], F["s"], F["k0"],
+                                    F["core"], F["mu_top"], QU, QD, DU, DD, FO, FI)
+                else:
+                    k_rts_sweep(chi, S, ttop, gu[0], gu[1], gu[2], gu[3], gd[0], gd[1], gd[2], gd[3], F["s"], F["k0"],
+                                F["core"], F["mu_top"], QU, QD, DU, DD, FO, FI)
                 k_rts_heat(chi, wJ, QU, QD, DU, DD, xu[0], xu[1], xu[2], xu[3], xd[0], xd[1], xd[2], xd[3], F["w"],
                            Q, jms, bool(want_jms))
                 k_rts_flux(FO, FI, int(xu[0][kt]), int(xu[1][kt]), float(xu[2][kt]), float(xu[3][kt]),

@@ -630,6 +630,86 @@ class Hydro3D:
                 P_new = xp.stack([self.eos.lookup(xp, r[k], e_n[k])[1] for k in range(nf)])
                 self.set_P_bot(self._P_bot_from_offsets(self._bottom_lnP(P_new, r[:nf], vz_n[:nf]), z, off))
 
+    def set_adiabat(self, lrho, e):
+        """New inflow adiabat e(log10 rho) (also in the GPU / Numba kernels' arguments) and the inflow e with it."""
+        xp = self.xp
+        self.ad_lr = xp.asarray(np.asarray(lrho, dtype=np.float64))
+        self.ad_e = xp.asarray(np.asarray(e, dtype=np.float64))
+        for fh in (self._fused, self._cpu):
+            if fh is not None and hasattr(fh, "ob_args"):          # (P_bot, e_in, log10 rho, e, number of points)
+                a = fh.ob_args
+                fh.ob_args = (a[0], a[1], xp.ascontiguousarray(self.ad_lr), xp.ascontiguousarray(self.ad_e),
+                              type(a[4])(int(self.ad_lr.size)))
+        self.set_P_bot(self.P_bot)
+
+    def shift_entropy(self, ds, adiabat, z_centers, ramp):
+        """Change the specific entropy of the gas below the surface by ds [erg/g/K] x w(z), w = 0 at z >= 0 rising
+        linearly to 1 at z = -ramp [cm] and below, and set the inflow adiabat = (log10 rho grid, e grid) that goes with
+        it (Teff matching, teff_match.py). Every parcel keeps its gas pressure and velocity: dh = T ds. The new density
+        changes the thickness of every layer (dP = -rho g dz with the pressures kept), so the layers are moved to
+        hydrostatic equilibrium with the surface held in place, and interpolated back to the grid (ln rho, ln T,
+        velocities, as recenter). The open bottom's P_bot follows as at a re-centring; the box mass changes."""
+        xp = self.xp
+        s = self.interior
+        z = np.asarray(z_centers, dtype=np.float64)
+        w = np.clip(-z / float(ramp), 0.0, 1.0)
+        n = int(np.count_nonzero(w > 0.0))                          # the lowest n layers change
+        if n > 0:
+            rho, vx, vy, vz, e, P, T = (a[s][:n + 1] for a in self.primitives()[:7])
+            if self.bottom == "open":
+                lp_old = self._bottom_lnP(P, rho, vz)
+                off = self._P_bot_offsets(lp_old, z)
+            Tds = (float(ds) * xp.asarray(w[:n + 1]))[:, None, None] * T
+            T1 = T
+            for _ in range(2):                                      # T ds with the mean T of the change
+                h1 = e + P / rho + 0.5 * Tds * (1.0 + T1 / T)
+                lo, hi = xp.log(rho) - 0.7, xp.log(rho) + 0.7       # P(rho, h1 - P / rho) = P: rises with rho
+                for _ in range(45):
+                    mid = 0.5 * (lo + hi)
+                    r = xp.exp(mid)
+                    low = self.eos.lookup(xp, r, h1 - P / r)[1] < P
+                    lo = xp.where(low, mid, lo)
+                    hi = xp.where(low, hi, mid)
+                r1 = xp.exp(0.5 * (lo + hi))
+                T1 = self.eos.lookup(xp, r1, h1 - P / r1)[0]
+            q = np.array([float(v) for v in xp.mean(rho, axis=(1, 2)) / xp.mean(r1, axis=(1, 2))])
+            q[n] = 1.0                                              # layer n (w = 0) stays where it is
+            zn = z[:n + 1].copy()                                   # new heights of the layers
+            for k in range(n - 1, -1, -1):
+                zn[k] = zn[k + 1] - (z[k + 1] - z[k]) * 0.5 * (q[k] + q[k + 1])
+            j = np.clip(np.searchsorted(zn, z[:n]) - 1, 0, n - 1)
+            wt = np.minimum((z[:n] - zn[j]) / (zn[j + 1] - zn[j]), 1.0)     # < 0: below the old bottom (cooler gas
+            jd = xp.asarray(j)                                              # takes less height)
+            wd = xp.asarray(np.maximum(wt, 0.0))[:, None, None]
+            nf = min(self.BOT_FIT_LAYERS, n + 1)
+            dzb = np.minimum(z[:n] - zn[0], 0.0)
+
+            def lerp(a, below=False):
+                b = (1.0 - wd) * a[jd] + wd * a[jd + 1]
+                if not below or not dzb.any():
+                    return b
+                # below the old bottom: each column's lowest cell, continued with the layer means' quadratic fit
+                fit = np.polyfit(zn[:nf] - zn[0], [float(v) for v in xp.mean(a[:nf], axis=(1, 2))], min(2, nf - 1))
+                return b + xp.asarray(np.polyval(fit, dzb) - fit[-1])[:, None, None]
+
+            r = xp.exp(lerp(xp.log(r1), True))
+            e_n = self._e_of_T(r, xp.exp(lerp(xp.log(T1), True)))
+            vx, vy, vz = lerp(vx), lerp(vy), lerp(vz)
+            c = slice(NG, NG + n)
+            self.rho[c] = r
+            self.mx[c] = r * vx
+            self.my[c] = r * vy
+            self.mz[c] = r * vz
+            self.E[c] = r * (e_n + 0.5 * (vx * vx + vy * vy + vz * vz))
+        self.set_adiabat(*adiabat)
+        if n > 0 and self.bottom == "open":
+            if zn[0] > z[0]:                # contracted: the old layers' total pressures at their new heights
+                fit = np.polyfit(zn[:len(lp_old)] - zn[0], lp_old, min(2, len(lp_old) - 1))
+                self.set_P_bot([math.exp(float(np.polyval(fit, zg - zn[0])) + o) for o, zg in zip(off, self._z_ghost(z))])
+            else:
+                p = [a[s] for a in self.primitives()[:7]]
+                self.set_P_bot(self._P_bot_from_offsets(self._bottom_lnP(p[5], p[0], p[3]), z, off))
+
     BOT_FIT_LAYERS = 5      # bottom layers of the quadratic ln P_total(z) fit used to rescale P_bot at a re-centring
 
     def _z_ghost(self, z):

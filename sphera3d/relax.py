@@ -33,7 +33,10 @@ A model is relaxed when, over a test window, nothing in it drifts any more:
   0.005-0.024; the first turnover after the start 0.03-0.05; the start-up 0.16-0.3).
 * star in a box - energy balance and size: the mean radiated luminosity equals the energy the core supplies within
   relax_flux_tol, L and R* do not drift (halves within max(2 sigma, relax_flux_tol / relax_radius_tol)).
-* mass steady: the mass in the box changes by <= relax_mass_tol over the window.
+* mass steady: no trend of the mass in the box: drift across the window within max(2 sigma, relax_mass_tol), halves
+  within max(2 sigma, relax_mass_tol / 2). (Until 2026-12-23 the last sample of the window was compared with the
+  first one. The mass of a relaxed open box wanders by about the tolerance itself - Arcturus +-0.1% - so that
+  test passed or failed by chance.)
 * long enough: the window spans >= relax_window_turnovers convective turnover times and the run before it
   >= relax_skip_turnovers (the start-up transient). Turnover time t_turn = D / v, the time of a one-way crossing
   of the convective part of the box at the rms velocity: box in a star D = depth below the surface (-z_bottom),
@@ -46,6 +49,14 @@ A model is relaxed when, over a test window, nothing in it drifts any more:
 Every criterion is reduced to a ratio value / allowed (<= 1: met), which the pages plot over time. Window: at the
 end of a normal run the Teff averaging window (last teff_average_fraction); with run_until_relaxed (and for the
 curves on the pages) the last relax_window_turnovers turnovers.
+
+Averaging phase (run_until_relaxed with average_turnovers > 0, since 2026-12-23): when all criteria are met for the first
+time the run goes on for average_turnovers turnovers, and only these are averaged (Teff, <3D> model, 1D files): the
+window that passed the test still contains the drift the tolerances allow, and the first pass can be a lucky moment. The
+box is not re-centred any more. At the end of the phase the criteria are evaluated over it, each with its limit times
+average_margin (what happens during the phase has no effect). Not met: the run goes on and the averaging window moves
+along (always the last average_turnovers turnovers; nothing starts over) until it passes, for at most average_max_extra
+more turnovers; the average is made in any case, with a warning if it did not pass.
 """
 
 import math
@@ -308,6 +319,13 @@ class RelaxTracker:
         self.tol = {k: float(getattr(cfg, "relax_" + k)) for k in (
             "teff_tol", "teff_error", "flux_tol", "structure_tol", "entropy_tol", "vrms_tol", "pmode_tol",
             "mass_tol", "radius_tol", "window_turnovers", "skip_turnovers", "trend_sigma")}
+        # averaging phase after the relaxation (run_until_relaxed; see the head of this file)
+        self.avg_turn = float(getattr(cfg, "average_turnovers", 0.0)) if cfg.run_until_relaxed else 0.0
+        self.avg_margin = float(getattr(cfg, "average_margin", 1.5))
+        self.avg_extra = float(getattr(cfg, "average_max_extra", 2.0))
+        self.avg_z_tol = None                               # [cm] allowed |mean z(tau_Ross = 1)| (box, re-centring on)
+        self.avg_t0 = self.avg_n0 = float("nan")            # start of the phase: time, turnovers
+        self.avg_moved = False                              # the first test failed: the window moves along
         self.t: List[float] = []
         self.scal: Dict[str, List[float]] = {}
         self.prof: Dict[str, List[np.ndarray]] = {}
@@ -321,6 +339,7 @@ class RelaxTracker:
         self.next_sample = 0.0
         self.last_eval = None
         self.t_reset = -math.inf                            # last re-centring of the box: test windows start after it
+        self.reset_by = "re-centring"                       # ... or "entropy change" (Teff matching, teff_match.py)
 
     # ---------------------------------------------------------------- sampling
     def due(self, t: float) -> bool:
@@ -353,13 +372,105 @@ class RelaxTracker:
             self.metrics[k].append(ev["crit"][k]["ratio"])
         self.teff_win_mean.append(ev.get("teff_mean", float("nan")))
 
+    # ---------------------------------------------------------------- averaging phase
+    @property
+    def averaging(self) -> bool:
+        """The model was relaxed and the run is in its averaging phase."""
+        return self.avg_turn > 0.0 and math.isfinite(self.avg_n0)
+
+    def averaging_done(self) -> float:
+        """Turnovers since the start of the averaging phase."""
+        return self.n_turn - self.avg_n0
+
+    def evaluate_average(self) -> dict:
+        """The criteria over the averaging window (the last average_turnovers turnovers), limits x average_margin."""
+        win = self.trailing_window(self.avg_turn)
+        ev = self.evaluate(win, need_w=self.avg_turn)
+        c = ev["crit"]["duration"]
+        if abs(c["ratio"] - 1.0) < 1e-6:                    # the window is exactly this long, up to rounding
+            c["ratio"] = 1.0
+        if self.avg_z_tol and "z_tau1" in self.scal:
+            z1 = np.asarray(self.scal["z_tau1"])[self._sel(win)]
+            z1 = float(np.nanmean(z1)) if np.isfinite(z1).any() else float("nan")
+            ev["crit"]["photosphere"] = {
+                "ratio": abs(z1) / self.avg_z_tol, "now": "", "need": "", "parts": {},
+                "text": f"mean height of tau_Ross = 1 {z1 / 1e5:+.4g} km (allowed +/- {self.avg_z_tol / 1e5:.4g} km; "
+                        "no re-centring during the averaging)"}
+        for c in ev["crit"].values():
+            c["ok"] = bool(math.isfinite(c["ratio"]) and c["ratio"] <= self.avg_margin)
+        ev["relaxed"] = all(c["ok"] for c in ev["crit"].values())
+        ev["margin"] = self.avg_margin
+        return ev
+
+    def _over(self, ev, limit: float) -> str:
+        """'label (1.7x), ...' of the criteria above limit x their allowed value."""
+        lab = dict(self.crit, photosphere="photosphere at z = 0")
+        return ", ".join(f"{lab[k]} ({c['ratio']:.2g}x)" for k, c in ev["crit"].items() if not c["ratio"] <= limit)
+
+    def check_stop(self, t_str: str):
+        """run_until_relaxed, after every sample: (stop now?, message or None)."""
+        if self.avg_turn <= 0.0:                            # no averaging phase: stop at the first pass
+            if not self.last_eval["relaxed"]:
+                return False, None
+            return True, (f"Relaxed at t = {t_str} after {self.n_turn:.2f} turnovers: all criteria met over the test "
+                          "window; the run stops after this step")
+        if not self.averaging:
+            if not self.last_eval["relaxed"]:
+                return False, None
+            self.avg_t0, self.avg_n0 = self.t[-1], self.n_turn
+            return False, (f"Relaxed at t = {t_str} after {self.n_turn:.2f} turnovers: all criteria met over the test "
+                           f"window; the averaging phase of {self.avg_turn:g} turnovers starts (no re-centring in it)")
+        done = self.averaging_done()
+        if done < self.avg_turn - 1e-9:
+            return False, None
+        ev = self.evaluate_average()
+        if ev["relaxed"]:
+            return True, (f"Averaging phase finished at t = {t_str} after {done:.2f} turnovers: still relaxed over the "
+                          f"last {self.avg_turn:g} (limits x {self.avg_margin:g}); the run stops after this step")
+        if done >= self.avg_turn + self.avg_extra - 1e-9:
+            return True, (f"WARNING: Averaging phase stopped at t = {t_str} after {done:.2f} turnovers (limit "
+                          f"average_max_extra = {self.avg_extra:g}), not relaxed over the last {self.avg_turn:g}: "
+                          + self._over(ev, self.avg_margin))
+        if self.avg_moved:
+            return False, None
+        self.avg_moved = True
+        return False, (f"Averaging phase at t = {t_str}: beyond {self.avg_margin:g} x the limit over its "
+                       f"{self.avg_turn:g} turnovers: {self._over(ev, self.avg_margin)}. The run goes on and the averaging "
+                       f"window moves along until it passes, for at most {self.avg_extra:g} more turnovers")
+
+    def final_evaluation(self, stopped: bool, max_factor: float):
+        """(evaluation over the window to be averaged, description) at the end of a run_until_relaxed run; stopped:
+        by check_stop, else at the limit of max_factor x the automatic run length."""
+        cap = "" if stopped else f"; stopped at the limit of {max_factor:g} x the automatic run length"
+        if not self.averaging:
+            return self.evaluate(self.trailing_window()), "run until relaxed" + cap
+        return self.evaluate_average(), f"run until relaxed, averaging phase of {self.averaging_done():.2f} turnovers" + cap
+
+    def average_note(self) -> str:
+        """What follows the relaxation, for the line at the start of the run."""
+        return (f" and an averaging phase of {self.avg_turn:g} more turnovers has followed (criteria at its end within "
+                f"{self.avg_margin:g} x the limits, else up to {self.avg_extra:g} more)" if self.avg_turn > 0.0 else "")
+
+    def progress(self) -> str:
+        """The relaxation state for the step lines of the log."""
+        if not self.last_eval:
+            return f"{self.n_turn:.2f} turnovers, no sample yet"
+        n_ok = sum(c["ok"] for c in self.last_eval["crit"].values())
+        avg = f", averaging {self.averaging_done():.2f}/{self.avg_turn:g}" if self.averaging else ""
+        return f"{self.n_turn:.2f} turnovers, {n_ok}/{len(self.crit)} criteria{avg}"
+
+    def leave_averaging(self) -> None:
+        """Back to the relaxation test (a finished or averaging run continued with Teff matching switched on)."""
+        self.avg_t0 = self.avg_n0 = float("nan")
+        self.avg_moved = False
+
     # ---------------------------------------------------------------- windows
-    def trailing_window(self):
-        """(t0, t1) of the last relax_window_turnovers turnovers (from the start if the run is shorter)."""
+    def trailing_window(self, turnovers: Optional[float] = None):
+        """(t0, t1) of the last turnovers (default relax_window_turnovers), from the start if the run is shorter."""
         if not self.t:
             return (0.0, 0.0)
         N = np.asarray(self.n_turn_at)
-        target = N[-1] - self.tol["window_turnovers"]
+        target = N[-1] - (self.tol["window_turnovers"] if turnovers is None else turnovers)
         t0 = self.t[0] if target <= N[0] else float(np.interp(target, N, np.asarray(self.t)))
         return (min(max(t0, self.t_reset), self.t[-1]), self.t[-1])
 
@@ -370,9 +481,11 @@ class RelaxTracker:
     def snapshot_due(self, k_snap: int, per_turnover: float) -> bool:
         return self.n_turn * float(per_turnover) >= k_snap - 1e-9
 
-    def reset(self, t: float) -> None:
-        """The box was re-centred at t: the test window may only start after it (needs a full window again)."""
+    def reset(self, t: float, by: str = "re-centring") -> None:
+        """The box was re-centred (or its entropy changed) at t: the test window may only start after it (needs a full
+        window again)."""
         self.t_reset = float(t)
+        self.reset_by = by
 
     def _sel(self, win):
         t = np.asarray(self.t)
@@ -388,7 +501,8 @@ class RelaxTracker:
         return n1 - n0, n0
 
     # ---------------------------------------------------------------- criteria
-    def evaluate(self, win) -> dict:
+    def evaluate(self, win, need_w: Optional[float] = None) -> dict:
+        """The criteria over the window win; need_w: turnovers it must span (default relax_window_turnovers)."""
         sel = self._sel(win)
         t = np.asarray(self.t)[sel]
         S = {k: np.asarray(v)[sel] for k, v in self.scal.items()}
@@ -510,15 +624,18 @@ class RelaxTracker:
             put("vrms", _steady_ratio(st_v, tol["vrms_tol"] * abs(st_v["mean"])),
                 f"v_rms {st_v['mean'] / 1e5:.3f} km/s, halves {st_v['halves'] / 1e5:+.3f} km/s",
                 f"v_rms {st_v['mean'] / 1e5:.3f} km/s, " + nn[0], nn[1])
-        if len(t) >= 2:
-            dm = float(S["mass"][-1] - S["mass"][0])
-            put("mass", abs(dm) / tol["mass_tol"], f"mass change over the window {100 * dm:+.3g}% (allowed "
-                f"{100 * tol['mass_tol']:.2g}%)", f"change over the test window {100 * dm:+.3g}%",
-                f"|change| \u2264 {100 * tol['mass_tol']:.2g}%")
+        if len(t) >= 3:
+            # relax_mass_tol is the change across the window, i.e. twice the floor of _steady_limits
+            st_m = series_stats(t, S["mass"])
+            ld, lh = _steady_limits(st_m, 0.5 * tol["mass_tol"])
+            put("mass", _steady_ratio(st_m, 0.5 * tol["mass_tol"]),
+                f"mass drift {100 * st_m['drift']:+.3g}%, halves {100 * st_m['halves']:+.3g}% (allowed {100 * ld:.2g} / "
+                f"{100 * lh:.2g}%: 2 sigma or {100 * tol['mass_tol']:.2g} / {50 * tol['mass_tol']:.2g}%)",
+                *_steady_now_need(st_m, 0.5 * tol["mass_tol"], " %", ".3f", 100.0))
         else:
             put("mass", None, "too few samples")
         n_win, n_before = self.turnovers_in(win)
-        need_w, need_s = tol["window_turnovers"], tol["skip_turnovers"]
+        need_w, need_s = tol["window_turnovers"] if need_w is None else need_w, tol["skip_turnovers"]
         # the trailing window holds at most need_w turnovers, so its own length cannot show a surplus: credit it with
         # all the turnovers since the last re-centring (or the start), which it could span. Then the ratio keeps
         # falling below 1 as the run goes on (met exactly as before: window full and enough turnovers before it)
@@ -526,12 +643,12 @@ class RelaxTracker:
         if self.t and tuple(win) == tuple(self.trailing_window()):
             n_w = self.turnovers_in((max(self.t_reset, self.t[0]), win[1]))[0]
             if math.isfinite(self.t_reset):
-                since = f"; {n_w:.2f} since the last re-centring"
+                since = f"; {n_w:.2f} since the last {self.reset_by}"
         put("duration", max(need_w / max(n_w, 1e-3), need_s / max(n_before, 1e-3) if need_s > 0 else 0.0),
             f"window {n_win:.2f} turnovers (need {need_w:g}), before it {n_before:.2f} (need {need_s:g}){since}; "
             f"t_turn = {np.nanmean(np.asarray(self.t_turn_at)[sel]) if sel.any() else nan:.4g} s",
             f"{n_win + n_before:.2f} turnovers ({n_before:.2f} before + {n_win:.2f} in the window)"
-            + (f", {n_w:.2f} since re-centring" if since else ""),
+            + (f", {n_w:.2f} since {self.reset_by}" if since else ""),
             f"\u2265 {need_s + need_w:g} ({need_s:g} before + {need_w:g} in the window)")
         return {"window": (float(win[0]), float(win[1])), "crit": crit,
                 "relaxed": all(c["ok"] for c in crit.values()), "teff_mean": Tm, "teff_sem": st_T["sem"],
@@ -542,12 +659,20 @@ class RelaxTracker:
         w0, w1 = ev["window"]
         n_ok = sum(c["ok"] for c in ev["crit"].values())
         head = (f"[3D] Relaxation ({mode}; window t = {w0:.4g} - {w1:.4g} s, {ev['n_turn_window']:.2f} turnovers; "
-                f"{n_ok}/{len(ev['crit'])} criteria met): " + ("RELAXED" if ev["relaxed"] else "NOT RELAXED"))
+                f"{n_ok}/{len(ev['crit'])} criteria met"
+                + (f" within {ev['margin']:g} x their limits" if "margin" in ev else "") + "): "
+                + ("RELAXED" if ev["relaxed"] else "NOT RELAXED"))
         lines = [head]
-        for k, label in self.crit:
+        if "margin" in ev and ev["relaxed"] and self._over(ev, 1.0):
+            lines.append(f"[3D]   Slightly above the limit (accepted, marked ~): {self._over(ev, 1.0)}")
+        elif "margin" in ev and not ev["relaxed"]:
+            lines.append("[3D]   WARNING: the model was not steady while it was averaged: " + self._over(ev, self.avg_margin))
+        for k, label in (*self.crit, ("photosphere", "photosphere at z = 0")):
+            if k not in ev["crit"]:
+                continue
             c = ev["crit"][k]
             r = c["ratio"]
-            lines.append(f"[3D]   [{'ok' if c['ok'] else '--'}] {label:38s} {('%.3g' % r) if math.isfinite(r) else '  - '}"
+            lines.append(f"[3D]   [{('ok' if r <= 1.0 else ' ~') if c['ok'] else '--'}] {label:38s} {('%.3g' % r) if math.isfinite(r) else '  - '}"
                          f" of allowed: {c['text']}")
         if not ev["relaxed"] and not ev["crit"]["duration"]["ok"] and self.t:
             tt = np.asarray(self.t_turn_at)
@@ -563,9 +688,13 @@ class RelaxTracker:
                 "turnovers_window": ev["n_turn_window"], "turnovers_before_window": ev["n_turn_before"],
                 "turnovers_total": self.n_turn,
                 "turnover_time_s_last": self.t_turn if math.isfinite(self.t_turn) else None,
-                "criteria": {k: {"met": ev["crit"][k]["ok"],
-                                 "ratio_to_allowed": ev["crit"][k]["ratio"] if math.isfinite(ev["crit"][k]["ratio"])
-                                 else None, "detail": ev["crit"][k]["text"]} for k, _ in self.crit},
+                "criteria": {k: {"met": c["ok"], "ratio_to_allowed": c["ratio"] if math.isfinite(c["ratio"]) else None,
+                                 "detail": c["text"]} for k, c in ev["crit"].items()},
+                "averaging_phase": {"start_s": self.avg_t0, "turnovers_asked": self.avg_turn,
+                                    "turnovers_run": self.averaging_done(), "window_moved": self.avg_moved,
+                                    "margin": self.avg_margin, "relaxed": ev["relaxed"],
+                                    "above_margin": self._over(ev, self.avg_margin),
+                                    "above_limit": self._over(ev, 1.0)} if "margin" in ev else None,
                 "tolerances": dict(self.tol), "samples": len(self.t)}
 
     # ---------------------------------------------------------------- restart
@@ -574,7 +703,8 @@ class RelaxTracker:
         out = {"rx_t": np.asarray(self.t), "rx_nturn": np.asarray(self.n_turn_at), "rx_tturn": np.asarray(self.t_turn_at),
                "rx_mt": np.asarray(self.metric_t), "rx_teffwin": np.asarray(self.teff_win_mean),
                "rx_state": np.asarray([self.n_turn, self.t_turn, self.next_sample]),
-               "rx_treset": np.asarray(self.t_reset),
+               "rx_treset": np.asarray(self.t_reset), "rx_reset_by": np.asarray(self.reset_by),
+               "rx_avg": np.asarray([self.avg_t0, self.avg_n0, float(self.avg_moved)]),
                "rx_scal_keys": np.asarray(list(self.scal.keys())),
                "rx_scal": np.asarray([self.scal[k] for k in self.scal]) if self.scal else np.zeros((0, 0)),
                "rx_metric_keys": np.asarray(list(self.metrics.keys())),
@@ -595,6 +725,11 @@ class RelaxTracker:
         self.n_turn, self.t_turn, self.next_sample = (float(v) for v in sn["rx_state"])
         if "rx_treset" in sn.files:
             self.t_reset = float(sn["rx_treset"])
+        if "rx_reset_by" in sn.files:
+            self.reset_by = str(sn["rx_reset_by"])
+        if "rx_avg" in sn.files:                            # (absent before 2026-12-23)
+            self.avg_t0, self.avg_n0 = (float(v) for v in sn["rx_avg"][:2])
+            self.avg_moved = bool(sn["rx_avg"][2])
         self.scal = {str(k): [float(x) for x in row] for k, row in zip(sn["rx_scal_keys"], sn["rx_scal"])}
         mk = [str(k) for k in sn["rx_metric_keys"]]
         for k, row in zip(mk, sn["rx_metrics"]):
@@ -614,7 +749,8 @@ class RelaxTracker:
              "metric_t": np.asarray(self.metric_t), "metrics": {k: np.asarray(v) for k, v in self.metrics.items()},
              "teff_win": np.asarray(self.teff_win_mean), "crit": self.crit, "tol": dict(self.tol),
              "teff_in": self.teff_in, "window": ev["window"] if ev else (0.0, 0.0),
-             "status": {k: dict(v) for k, v in ev["crit"].items()} if ev else {}, "relaxed": bool(ev and ev["relaxed"])}
+             "status": {k: dict(v) for k, v in ev["crit"].items()} if ev else {}, "relaxed": bool(ev and ev["relaxed"]),
+             "averaging": (self.averaging_done(), self.avg_turn) if self.averaging else None}
         if self.model == "box-in-star" and self.prof.get("F_rad") and ev:
             sel = self._sel(ev["window"])
             Ftop = float(np.mean(np.asarray(self.scal["F_top"])[sel]))
@@ -781,9 +917,12 @@ def _status_scorecard(ax, d):
 
     banner_fc = "#E8F8F0" if all_ok else "#FDEDEC"
     banner_ec = _RX_OK if all_ok else _RX_RED
+    status_hdr = f"RELAXED  ({n_met}/{n_tot} met)" if all_ok else f"NOT RELAXED YET  ({n_met}/{n_tot} criteria met)"
+    if d.get("averaging"):                                  # relaxed before; the averaging phase is running
+        banner_fc, banner_ec = "#E8F8F0", _RX_OK
+        status_hdr = f"AVERAGING  {d['averaging'][0]:.2f} / {d['averaging'][1]:g} turnovers  ({n_met}/{n_tot} met now)"
     ax.add_patch(FancyBboxPatch((0.0, 0.922), 1.0, 0.076, boxstyle="round,pad=0.004,rounding_size=0.014",
                                 fc=banner_fc, ec=banner_ec, lw=1.3))
-    status_hdr = f"RELAXED  ({n_met}/{n_tot} met)" if all_ok else f"NOT RELAXED YET  ({n_met}/{n_tot} criteria met)"
     ax.text(0.025, 0.960, status_hdr, color=banner_ec, fontsize=13.0, fontweight="bold", va="center")
     ax.text(0.975, 0.960,
             f"window: last {d['tol']['window_turnovers']:g} turnovers (after {d['tol']['skip_turnovers']:g})",
@@ -863,23 +1002,27 @@ def _status_scorecard(ax, d):
 
 
 def _mass_panel(ax, tt, S, d, w0, w1, t_unit, show_xlabel):
-    """Box mass change measured from the start of the test window (what the mass criterion tests), with the
-    allowed band over the window. (The mass relative to the start of the run, as plotted before, sat outside a band
-    centred on 0 after any one-off change before the window, e.g. the start-up or the settling after a re-centring.)"""
+    """Box mass relative to its mean over the test window, with the linear trend across the window that the mass
+    criterion tests and the steepest trends it allows (the shaded wedge). The mass itself may leave the wedge."""
     m = np.asarray(S["mass"], dtype=np.float64)
-    tol_m = 100.0 * d["tol"]["mass_tol"]
-    ok = np.isfinite(m)
-    if ok.sum() >= 1 and math.isfinite(w0):
-        m_ref = float(np.interp(w0, tt[ok], m[ok]))
-    else:
-        m_ref = 1.0
-    dm_pct = 100.0 * (m / m_ref - 1.0)
-    if math.isfinite(w0) and math.isfinite(w1) and w1 > w0:
-        ax.fill_between([w0, w1], -tol_m, tol_m, color=_RX_OK, alpha=0.14, lw=0,
-                        label=rf"allowed change over the test window ($\pm {tol_m:g}\%$)")
+    eps = 1e-9 * max(1.0, abs(w1)) if math.isfinite(w1) else 0.0
+    sel = np.isfinite(m) & (tt >= w0 - eps) & (tt <= w1 + eps)
+    st = series_stats(tt[sel], m[sel])
+    m_ref = st["mean"] if math.isfinite(st["mean"]) else 1.0
+    dm_pct = 100.0 * (m - m_ref)                            # (m is in units of the initial mass, like the criterion)
+    if math.isfinite(st["drift"]) and math.isfinite(st["drift_err"]) and w1 > w0:
+        lim = 100.0 * _steady_limits(st, 0.5 * d["tol"]["mass_tol"])[0]
+        drift = 100.0 * st["drift"]
+        tm = float(np.mean(tt[sel]))                        # the fit passes through the mean there
+        x = np.array([w0, tm, w1])
+        f = (x - tm) / (w1 - w0)
+        ax.fill_between(x, -lim * np.abs(f), lim * np.abs(f), color=_RX_OK, alpha=0.18, lw=0,
+                        label=rf"allowed trend ($\pm {lim:.2g}\%$ across the window)")
+        ax.plot(x, drift * f, color=_RX_FG, lw=1.4, ls="--",
+                label=f"trend ({drift:+.2g}% across the window)")
     ax.axhline(0.0, color=_RX_SPINE, lw=0.8)
     ax.plot(tt, dm_pct, color="#8D5524", lw=1.5,
-            label=f"box mass since the window start (now {_now(dm_pct):+.3g}%)")
+            label=f"box mass relative to its window mean (now {_now(dm_pct):+.2g}%)")
     if len(tt):
         ax.scatter([tt[-1]], [dm_pct[-1]], color="#8D5524", s=22, zorder=5)
     _style_time_ax(ax, "mass change [%]", w0, w1, t_unit, show_xlabel=show_xlabel)

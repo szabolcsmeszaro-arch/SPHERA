@@ -28,6 +28,7 @@ from .initial import adiabat_e_of_rho
 from .initial_global import (build_global_profile, estimate_interior, mlt_envelope_for_mass, sample_on_grid,
                              velocity_seed_global)
 from .opacity_bins import build_binned_opacities
+from .restart import save_snapshot, snapshot_params
 from .rt_global import GlobalRT
 from .scaling import resolve_global, table_ranges
 from .viz import (EXTRA_VIDEOS, GLOBAL_EXTRA_KEYS, FrameWriter, extra_video_dirs, finish_video, input_summary,
@@ -185,6 +186,13 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
           "(convection is not affected; global_radial_damping = 0 lets the star pulsate)" if t_rdamp > 0 else
           "[3D] Radial damping off: the star may pulsate radially")
     print(f"[3D] Radiative transfer: long characteristics along {cfg.global_n_rays} directions through the cell centres")
+    if cfg.rt_ray_sampling == "lookup":
+        rt.set_ray_tables(opa_dev, cfg.rt_substeps)
+        print(f"[3D] Opacity and emission along the rays: table lookups at the interpolated T, P, rho, up to "
+              f"{cfg.rt_substeps} sub-steps between two cells (rt_ray_sampling = 'lookup')")
+    else:
+        print("[3D] Opacity and emission along the rays: one step between two cells (rt_ray_sampling = 'linear', the "
+              "scheme until 2026-12-22)")
     I = hydro.interior
     c_r1 = to_numpy(smp["centres"][NGG:NGG + N]) / R1
     jmid = N // 2
@@ -290,7 +298,8 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
     k_snap = tracker.next_snapshot_mark(cfg.snapshots_per_turnover)     # restart snapshots per turnover
     print(f"[3D] Relaxation: sampled every {tracker.sample_every / t_unit_s:.4g} {t_unit}; test window the last "
           f"{cfg.relax_window_turnovers:g} convective turnovers ((R1 - core radius) / v_rms) after the first "
-          f"{cfg.relax_skip_turnovers:g}" + ("; the run stops when all criteria are met" if relax_mode else
+          f"{cfg.relax_skip_turnovers:g}" + ("; the run stops when all criteria are met"
+                                                       + tracker.average_note() if relax_mode else
                                              "; report at the end"))
 
     def heat_capacity(rho, e, T):
@@ -339,7 +348,7 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
         kap = opa_dev.kappa(xp, T, P)
         chi = kap * rho
         S = opa_dev.planck(xp, T)
-        Q, L_out, _, tmin = rt.solve(chi, S)
+        Q, L_out, _, tmin = rt.solve(chi, S, gas=(T, P, rho))
         dtau_c = chi * dx
         esc = xp.where(dtau_c > 1e-6, -xp.expm1(-dtau_c) / xp.maximum(dtau_c, 1e-300), 1.0)
         cv = heat_capacity(rho, prims[4], T)
@@ -545,10 +554,10 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
             if tracker.due(t):                        # relaxation sample (latest history entry + shell profiles)
                 sh_prof = shell_profiles(prims, Q_eff, L_out) if extra_ext is not None else None
                 tracker.add(t, global_sample(hist, prof=sh_prof))
-                if relax_mode and tracker.last_eval["relaxed"]:
-                    relax_stop = True
-                    print(f"[3D] Relaxed at t = {sim_time_str(t)} after {tracker.n_turn:.2f} turnovers: all criteria "
-                          "met over the test window; the run stops after this step")
+                if relax_mode:                          # relaxed -> averaging phase -> stop (relax.py)
+                    relax_stop, msg = tracker.check_stop(sim_time_str(t))
+                    if msg:
+                        print("[3D] " + msg)
             tracker.advance(dt)
             if t >= next_png - t_tol and next_png < cfg.t_end - t_tol:
                 submit_frame(prims, chi, coup[1], t)
@@ -564,8 +573,8 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
             if tracker.snapshot_due(k_snap, cfg.snapshots_per_turnover) or t >= cfg.t_end - t_tol or relax_stop:
                 p = [to_numpy(a) for a in hydro.interior_primitives()]
                 ne = eos_tab.electron_density(p[0], p[4])      # n_e [cm^-3] from the EOS table (spectral synthesis)
-                np.savez(os.path.join(snap_dir, f"snap_{int(round(t)):012d}s.npz"), rho=p[0], vx=p[1], vy=p[2], vz=p[3],
-                         e=p[4], T=p[6], P=p[5], t=t, step=step, x_R1=c_r1, hist=json.dumps(hist),
+                save_snapshot(os.path.join(snap_dir, f"snap_{int(round(t)):012d}s.npz"), rho=p[0], vx=p[1], vy=p[2],
+                         vz=p[3], params=snapshot_params(cfg_user, "star-in-box"), e=p[4], T=p[6], P=p[5], t=t, step=step, x_R1=c_r1, hist=json.dumps(hist),
                          **({} if ne is None else {"ne": ne}),
                          de_core=hydro.de_core, **tracker.state())
                 k_snap = tracker.next_snapshot_mark(cfg.snapshots_per_turnover)
@@ -574,10 +583,7 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
                       f"{dt:8.4g} s  L/L_1D = {hist['L_ratio'][-1]:6.3f} (core {hist['Lcore_ratio'][-1]:6.3f}, "
                       f"core shift {hist['de_core'][-1]:+.3f})  R*/R1 = {hist['R_ratio'][-1]:6.3f}  Teff = "
                       f"{hist['teff'][-1]:7.1f} K (R_c/R1 = {hist['Rc_ratio'][-1]:5.3f}, Teff_c = {hist['teff_c'][-1]:7.1f} K)  v_rms = {hist['vrms'][-1] / 1e5:5.2f} km/s  mass "
-                      f"{100 * (hist['mass'][-1] - 1):+.3f}%  wall {time.time() - t_wall0:7.0f} s  | relax: "
-                      f"{tracker.n_turn:.2f} turnovers, "
-                      + (f"{sum(c['ok'] for c in tracker.last_eval['crit'].values())}/{len(tracker.crit)} criteria"
-                         if tracker.last_eval else "no sample yet"))
+                      f"{100 * (hist['mass'][-1] - 1):+.3f}%  wall {time.time() - t_wall0:7.0f} s  | relax: {tracker.progress()}")
                 t_print = time.time()
             if relax_stop:
                 break
@@ -591,14 +597,12 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
         hist["Lrt_ratio"].append(float(ex[1]) / L_in)
         if (cfg.n_frames is not None and next_png >= cfg.t_end - t_tol) or relax_stop:
             submit_frame(prims, rad_end[5], rad_end[2][1], t)
-        # relaxation report: over the Teff averaging window (fixed run length) or over the last test window
-        # (run_until_relaxed: that window then is also the averaging window of the summary and the 1D files)
+        # relaxation report: over the Teff averaging window (fixed run length) or over the averaging phase /
+        # the last test window (run_until_relaxed: that window then is also the averaging window of the summary
+        # and the 1D files)
         rx_ev, rx_mode = None, "fixed run length"
         if relax_mode and tracker.t:
-            rx_ev = tracker.evaluate(tracker.trailing_window())
-            rx_mode = "run until relaxed" + ("" if relax_stop else
-                                             f"; stopped at the limit of {cfg.relax_max_time_factor:g} x the automatic "
-                                             "run length")
+            rx_ev, rx_mode = tracker.final_evaluation(relax_stop, cfg.relax_max_time_factor)
             w0 = rx_ev["window"][0]
             cfg = replace(cfg, t_end=t, teff_average_fraction=min(max((t - w0) / t, 1e-6), 1.0) if t > 0 else 1.0)
         elif tracker.t:
@@ -666,6 +670,8 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
         summary = {
             "run_name": cfg.run_name,
             "model_type": "star-in-box",
+            "rt_ray_sampling": cfg.rt_ray_sampling,
+            "rt_substeps": int(cfg.rt_substeps),
             "teff_3d_K": round(teff_mean, 2),
             "teff_3d_std_K": round(teff_std, 2),
             "teff_averaging_window_s": [float(tt[sel][0]), float(tt[-1])],

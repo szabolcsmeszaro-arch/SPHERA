@@ -319,23 +319,24 @@ def build_model(avg, ref, refp, cfg, abund, eos_solver, teff: float, logg: float
     # diluted F, F_conv and g_rad also for plane-parallel boxes, by up to (R1 / r_top)^2 in extended giants).
     # Gravity g(r) = g (R1 / r)^2 in either case (the box's own gravity).
     f_area = np.ones_like(area) if plane_parallel else area
-    # grey Eddington radiation pressure with the flux at r: P_rad = PRADK + int F(r) / c dtau, PRADK =
-    # (2/3) F(r_top) / c (until 2026-12-21 F / c (tau + 2/3) with the flux at R1 everywhere, too large in the
-    # outer layers of extended stars, where g_rad and g(r) already used the diluted flux and gravity)
     F_r = F * f_area
-    pradk = 2.0 / 3.0 * F_r[0] / C_LIGHT
-    P_rad = pradk + F_r[0] * tau[0] / C_LIGHT + np.concatenate(
-        [[0.0], np.cumsum(0.5 * (F_r[1:] + F_r[:-1]) * np.diff(tau))]) / C_LIGHT
     F_conv = np.clip(np.interp(lt_out, avg["lt"], avg["F_conv"], left=0.0), 0.0, None)
     if fconv_cartesian:          # box in a star: the Cartesian box's F_conv is per unit area at R1 (it does not
         F_conv = F_conv * f_area  # dilute with r): the flux at r is F_conv (R1 / r)^2, as F (R1 / r)^2
     F_conv = np.minimum(F_conv, F_r)
-    g_rad = kap * (F_r - F_conv) / C_LIGHT                      # radiative flux only (was the total F)
+    F_rad = F_r - F_conv
+    g_rad = kap * F_rad / C_LIGHT                               # radiative flux only (was the total F)
+    # grey Eddington radiation pressure, dP_rad = F_rad(r) / c dtau as g_rad: P_rad = PRADK + int F_rad / c dtau,
+    # PRADK = (2/3) F_rad(r_top) / c. Until 2026-12-22 with the total flux, ~10x too large at tau = 100 in the
+    # convective Sun (210 instead of ~22 dyn/cm^2); until 2026-12-21 also with the undiluted flux at R1
+    pradk = 2.0 / 3.0 * F_rad[0] / C_LIGHT
+    P_rad = pradk + F_rad[0] * tau[0] / C_LIGHT + np.concatenate(
+        [[0.0], np.cumsum(0.5 * (F_rad[1:] + F_rad[:-1]) * np.diff(tau))]) / C_LIGHT
     # column mass from hydrostatic equilibrium with the local gravity g(r) = g (R1 / r)^2 (column_mass): the weight
     # of the gas is held by P_gas + P_turb + (P_rad - PRADK) - the radiation pressure at the surface, PRADK, pushes
     # on nothing above it (ATLAS9 has it as a separate PRADK card; the 1D code's RHOX is int dtau / kappa). Until
-    # 2026-12-21 P_rad itself was used, which added PRADK / g(top) to every RHOX (+14% at log tau = -6 in the Sun,
-    # far more in hotter stars and supergiants), and flat steps where P_tot fell made RHOX non-increasing, which
+    # 2026-12-21 P_rad itself was used, which added PRADK / g(top) to every RHOX (+1% at log tau = -6 in a 32^3
+    # Sun, more in hotter stars and supergiants), and flat steps where P_tot fell made RHOX non-increasing, which
     # the MARCS / ATLAS9 validators reject; before that (P + P_turb) / g with the surface g
     g_r = g * area
     rhox = column_mass(tau, P + pturb + (P_rad - pradk), g_r, kap)
@@ -343,7 +344,7 @@ def build_model(avg, ref, refp, cfg, abund, eos_solver, teff: float, logg: float
         teff=float(teff), logg=float(logg), mass_msun=float(mass_msun), abund=abund, vmicro_kms=float(cfg.vmicro),
         molecules=list(cfg.molecules), log_tau_ross=lt_out, tau_ross=tau, r=r, R1=float(R1), rhox=rhox, T=T,
         P_gas=P, P_e=np.array([s.P_e for s in states]), n_e=np.array([s.n_e for s in states]), rho=rho,
-        chi_ross=kap, g_rad=g_rad, F_rad_mid=F_r - F_conv, F_conv_mid=F_conv, F_conv_layer=F_conv,
+        chi_ross=kap, g_rad=g_rad, F_rad_mid=F_rad, F_conv_mid=F_conv, F_conv_layer=F_conv,
         v_conv_layer=vconv, v_sound=np.array([s.v_sound for s in states]), pradk=float(pradk),
         P_rad=P_rad, n_iterations=0, max_flux_err_pct=0.0, max_div_err_pct=0.0, wl_nm=np.zeros(0),
         H_surf_lam=np.zeros(0), eos_states=states, converged=True,

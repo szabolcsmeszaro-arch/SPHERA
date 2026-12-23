@@ -208,7 +208,7 @@ class SphericalRT:
         self._dev = None
 
     # ------------------------------------------------------------------ CPU (NumPy)
-    def _solve_numpy(self, chi, S, ttop):
+    def _solve_numpy(self, chi, S, ttop, ray=None):
         R = self.rays
         nf, nz = self.n_fam, self.nz
         nb = chi.shape[0]
@@ -222,38 +222,68 @@ class SphericalRT:
             sxu, syu, sxd, syd = R["sxu"][f], R["syu"][f], R["sxd"][f], R["syd"][f]
             QU = np.zeros((nz,) + shape); QD = np.zeros((nz,) + shape)
             IU = np.zeros((nz,) + shape); ID = np.zeros((nz,) + shape)
-            # downward sweep (down-branch positions)
-            c_hi = _shift_sample(chi[:, nz - 1], sxd[nz - 1], syd[nz - 1])
-            s_hi = _shift_sample(S[:, nz - 1], sxd[nz - 1], syd[nz - 1])
-            ext = np.exp(-_shift_sample(ttop, sxd[nz - 1], syd[nz - 1]) / R["mu_top"][f])
-            q = -s_hi * ext
-            QD[nz - 1], ID[nz - 1] = q, q + s_hi
-            I_in = s_hi * (1.0 - ext)
-            for k in range(nz - 2, k0 - 1, -1):
-                c_lo = _shift_sample(chi[:, k], sxd[k], syd[k])
-                s_lo = _shift_sample(S[:, k], sxd[k], syd[k])
-                _, e, phi = _interval(c_lo, c_hi, s[k + 1] - s[k])
-                q = q * e + (s_hi - s_lo) * phi
-                QD[k], ID[k] = q, q + s_lo
-                c_hi, s_hi = c_lo, s_lo
-            # upward sweep (up-branch positions)
-            c_prev = _shift_sample(chi[:, k0], sxu[k0], syu[k0])
-            s_prev = _shift_sample(S[:, k0], sxu[k0], syu[k0])
-            if R["core"][f]:
-                c1 = _shift_sample(chi[:, 1], sxu[1], syu[1])
-                s1 = _shift_sample(S[:, 1], sxu[1], syu[1])
-                dtau0, _, _ = _interval(c_prev, c1, s[1] - s[0])
-                q = np.maximum(-(s1 - s_prev) / np.maximum(dtau0, 1.0), -s_prev)   # diffusion at the bottom: dS/dtau over at least unit optical depth, I_up >= 0
+            if ray is not None:                # gas interpolated to the ray, tables looked up there (ray_tables.py)
+                def pt(k, sx, sy):
+                    return ray.point(*(_shift_sample(a[k], sx[k], sy[k]) for a in (ray.LT, ray.LP, ray.LR)))
+                tangent = not bool(R["core"][f])
+                B = pt(nz - 1, sxd, syd)
+                ext = np.exp(-np.exp(B[3]) * _shift_sample(ray.H, sxd[nz - 1], syd[nz - 1]) / R["mu_top"][f])
+                q = -B[5] * ext
+                QD[nz - 1], ID[nz - 1] = q, q + B[5]
+                I_in = B[5] * (1.0 - ext)
+                for k in range(nz - 2, k0 - 1, -1):
+                    A = pt(k, sxd, syd)
+                    E, _, Ad, _ = ray.compose(A, B, s[k], s[k + 1], tangent)
+                    q = q * E + Ad
+                    QD[k], ID[k] = q, q + A[5]
+                    B = A
+                A = pt(k0, sxu, syu)
+                if tangent:
+                    q = ID[k0] - A[5]                                     # turning point: I_up = I_dn
+                for k in range(k0 + 1, nz):
+                    B = pt(k, sxu, syu)
+                    E, Au, _, tau = ray.compose(A, B, s[k - 1], s[k], tangent)
+                    if k == k0 + 1:
+                        if not tangent:
+                            q = np.maximum(-(B[5] - A[5]) / np.maximum(tau, 1.0), -A[5])   # bottom as below
+                        QU[k0], IU[k0] = q, q + A[5]
+                    q = q * E - Au
+                    QU[k], IU[k] = q, q + B[5]
+                    A = B
+                s_prev = A[5]
             else:
-                q = ID[k0] - s_prev                                       # turning point: I_up = I_dn
-            QU[k0], IU[k0] = q, q + s_prev
-            for k in range(k0 + 1, nz):
-                c_k = _shift_sample(chi[:, k], sxu[k], syu[k])
-                s_k = _shift_sample(S[:, k], sxu[k], syu[k])
-                _, e, phi = _interval(c_prev, c_k, s[k] - s[k - 1])
-                q = q * e - (s_k - s_prev) * phi
-                QU[k], IU[k] = q, q + s_k
-                c_prev, s_prev = c_k, s_k
+                # downward sweep (down-branch positions)
+                c_hi = _shift_sample(chi[:, nz - 1], sxd[nz - 1], syd[nz - 1])
+                s_hi = _shift_sample(S[:, nz - 1], sxd[nz - 1], syd[nz - 1])
+                ext = np.exp(-_shift_sample(ttop, sxd[nz - 1], syd[nz - 1]) / R["mu_top"][f])
+                q = -s_hi * ext
+                QD[nz - 1], ID[nz - 1] = q, q + s_hi
+                I_in = s_hi * (1.0 - ext)
+                for k in range(nz - 2, k0 - 1, -1):
+                    c_lo = _shift_sample(chi[:, k], sxd[k], syd[k])
+                    s_lo = _shift_sample(S[:, k], sxd[k], syd[k])
+                    _, e, phi = _interval(c_lo, c_hi, s[k + 1] - s[k])
+                    q = q * e + (s_hi - s_lo) * phi
+                    QD[k], ID[k] = q, q + s_lo
+                    c_hi, s_hi = c_lo, s_lo
+                # upward sweep (up-branch positions)
+                c_prev = _shift_sample(chi[:, k0], sxu[k0], syu[k0])
+                s_prev = _shift_sample(S[:, k0], sxu[k0], syu[k0])
+                if R["core"][f]:
+                    c1 = _shift_sample(chi[:, 1], sxu[1], syu[1])
+                    s1 = _shift_sample(S[:, 1], sxu[1], syu[1])
+                    dtau0, _, _ = _interval(c_prev, c1, s[1] - s[0])
+                    q = np.maximum(-(s1 - s_prev) / np.maximum(dtau0, 1.0), -s_prev)   # diffusion at the bottom: dS/dtau over at least unit optical depth, I_up >= 0
+                else:
+                    q = ID[k0] - s_prev                                       # turning point: I_up = I_dn
+                QU[k0], IU[k0] = q, q + s_prev
+                for k in range(k0 + 1, nz):
+                    c_k = _shift_sample(chi[:, k], sxu[k], syu[k])
+                    s_k = _shift_sample(S[:, k], sxu[k], syu[k])
+                    _, e, phi = _interval(c_prev, c_k, s[k] - s[k - 1])
+                    q = q * e - (s_k - s_prev) * phi
+                    QU[k], IU[k] = q, q + s_k
+                    c_prev, s_prev = c_k, s_k
             I_out = q + s_prev
             # dI/ds along both halves (s increasing upward)
             DU = np.zeros_like(IU); DD = np.zeros_like(ID)
@@ -304,12 +334,13 @@ class SphericalRT:
             self._dev = d
         return self._dev
 
-    def solve(self, chi, S, ttop, want_jms=True):
-        """Q, emergent flux and J - S per bin (on the GPU None with want_jms = False: saves n_bin x cells)."""
+    def solve(self, chi, S, ttop, want_jms=True, ray=None):
+        """Q, emergent flux and J - S per bin (on the GPU None with want_jms = False: saves n_bin x cells). ray:
+        ray_tables.RayTables with the state of the gas (lookups on the ray); None = chi, S interpolated to the ray."""
         if not self.gpu:
-            return self._solve_numpy(np.asarray(chi), np.asarray(S), np.asarray(ttop))
+            return self._solve_numpy(np.asarray(chi), np.asarray(S), np.asarray(ttop), ray)
         import cupy as cp
-        from .gpu_rt import WorkBuffers, _launch, _module
+        from .gpu_rt import WorkBuffers, _launch, _module, ray_args
 
         d = self._device_arrays()
         mod = _module()
@@ -362,8 +393,12 @@ class SphericalRT:
             for n, g in fam:
                 qu, qd, du, dd = (part(a, n, m, nz, nx, ny) for a in (QU, QD, DU, DD))
                 fo_b, fi_b = part(FO, n, m, nx, ny), part(FI, n, m, nx, ny)
-                _launch(mod.get_function("rts_sweep"), n * m * pl,
-                        (chi[b0:b1], S[b0:b1], ttop[b0:b1], g["gu_ox"], g["gu_oy"], g["gu_fx"], g["gu_fy"], g["gd_ox"],
+                if ray is not None:
+                    kern, lead = "rts_sweep_tab", ray_args(ray, b0)
+                else:
+                    kern, lead = "rts_sweep", (chi[b0:b1], S[b0:b1], ttop[b0:b1])
+                _launch(mod.get_function(kern), n * m * pl,
+                        lead + (g["gu_ox"], g["gu_oy"], g["gu_fx"], g["gu_fy"], g["gd_ox"],
                          g["gd_oy"], g["gd_fx"], g["gd_fy"], g["s"], g["k0"], g["core"], g["mu_top"],
                          qu, qd, du, dd, fo_b, fi_b, i32(n), i32(m), i32(nz), i32(nx), i32(ny)))
                 _launch(mod.get_function("rts_heat"), nz * pl,
