@@ -233,7 +233,7 @@ def input_summary(cfg, model: str, s_bottom: float = None, s_source: str = "", L
 def _time_axis(ax, t_unit, dark: bool = False, show_xlabel: bool = True):
     th = _DARK_THEME if dark else _LIGHT_THEME
     if show_xlabel:
-        ax.set_xlabel(f"time [{t_unit}]")
+        ax.set_xlabel(f"Time [{t_unit}]")
     ax.grid(color=th["grid_c"], lw=0.6, alpha=0.85)
     ax.margins(x=0.015)
     for sp in ("top", "right"):
@@ -365,7 +365,7 @@ def _render_frame(path: str, t: float, x_mm: np.ndarray, y_mm: np.ndarray, z_mm:
     else:
         ax.set_title(t_head + "\n" + r"(dashed: surface layer of the $v_z$ map)", fontsize=11.5, pad=7)
     ax.set_xlabel("$x$ [Mm]")
-    ax.set_ylabel(r"height $z$ [Mm]  ($0 = \tau_\mathrm{Ross}=1$ of 1D model)")
+    ax.set_ylabel(r"Height $z$ [Mm]  ($0 = \tau_\mathrm{Ross}=1$ of 1D model)")
     cb = _colorbar(fig, im, ax, "$T$ [K]  (log scale)", spine_c=th["spine_c"], fg=th["fg"])
     ticks, labels = _log_T_ticks(T_lo, T_hi)
     cb.set_ticks(ticks)
@@ -400,7 +400,7 @@ def _render_frame(path: str, t: float, x_mm: np.ndarray, y_mm: np.ndarray, z_mm:
     if len(tt):
         ax.scatter([tt[-1], tt[-1]], [vz_rms_k[-1], vrms_k[-1]], color=[th["vz_c"], th["vrms_c"]], s=26, zorder=5)
     ax.set_ylim(bottom=0.0)
-    ax.set_ylabel(r"velocity [km s$^{-1}$]")
+    ax.set_ylabel(r"Velocity [km s$^{-1}$]")
     ax.set_title("Convective velocities", fontsize=11.5, pad=7)
     _time_axis(ax, t_unit, dark=True)
     ax.legend(fontsize=LEGEND_SIZE, loc="best", frameon=True, framealpha=0.88)

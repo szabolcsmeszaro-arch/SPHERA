@@ -866,7 +866,7 @@ def _style_time_ax(ax, ylabel: str, w0: float, w1: float, t_unit: str, show_wind
         ax.axvline(w0, color=_RX_WIN, ls=":", lw=0.85, alpha=0.65, zorder=1)
     ax.set_ylabel(ylabel)
     if show_xlabel:
-        ax.set_xlabel(f"time [{t_unit}]")
+        ax.set_xlabel(f"Time [{t_unit}]")
     ax.grid(color=_RX_GRID, lw=0.6)
     ax.margins(x=0.015)
     for sp in ("top", "right"):
@@ -1025,7 +1025,7 @@ def _mass_panel(ax, tt, S, d, w0, w1, t_unit, show_xlabel):
             label=f"box mass relative to its window mean (now {_now(dm_pct):+.2g}%)")
     if len(tt):
         ax.scatter([tt[-1]], [dm_pct[-1]], color="#8D5524", s=22, zorder=5)
-    _style_time_ax(ax, "mass change [%]", w0, w1, t_unit, show_xlabel=show_xlabel)
+    _style_time_ax(ax, "Mass change [%]", w0, w1, t_unit, show_xlabel=show_xlabel)
     _legend(ax, loc="best")
 
 
@@ -1100,7 +1100,7 @@ def render_relax_page(path: str, page: int, d: dict, t: float, title: str, width
                 if len(tt):
                     ax.scatter([tt[-1], tt[-1]], [vzs[-1], vr[-1]], color=[_RX_TEAL, _RX_BLUE], s=22, zorder=5)
                 ax.set_ylim(bottom=0.0)
-                _style_time_ax(ax, r"velocity [km s$^{-1}$]", w0, w1, t_unit, show_xlabel=False)
+                _style_time_ax(ax, r"Velocity [km s$^{-1}$]", w0, w1, t_unit, show_xlabel=False)
                 _legend(ax, loc="lower right")
 
                 # (1,0) Radial mode <v_z>
@@ -1170,7 +1170,7 @@ def render_relax_page(path: str, page: int, d: dict, t: float, title: str, width
                       label=f"convective turnovers $N$ (now {_now(nt):.2f})")
             ax_n.fill_between(tt, 0.0, nt, color=_RX_AMBER, alpha=0.10)
             ax_n.set_ylim(bottom=0.0)
-            _style_time_ax(ax_n, "turnovers $N$", w0, w1, t_unit, show_xlabel=True)
+            _style_time_ax(ax_n, "Turnovers $N$", w0, w1, t_unit, show_xlabel=True)
             _legend(ax_n, loc="best")
             if d["model"] != "box-in-star":
                 ax2 = ax_n.twinx()
@@ -1219,7 +1219,7 @@ def render_relax_page(path: str, page: int, d: dict, t: float, title: str, width
                 ax.plot(zz, fp["F_kin"], color=_RX_TEAL, lw=1.4, label=r"$F_\mathrm{kin}$")
                 ax.plot(zz, tot, color=_RX_NAVY, lw=2.2, label=r"$F_\mathrm{tot}$")
                 ax.set_xlabel(r"$z$ [Mm]  (test-window average)")
-                ax.set_ylabel(r"flux / $F_\mathrm{top}$")
+                ax.set_ylabel(r"Flux / $F_\mathrm{top}$")
                 ax.grid(color=_RX_GRID, lw=0.6)
                 for sp in ("top", "right"):
                     ax.spines[sp].set_visible(False)
@@ -1250,7 +1250,7 @@ def render_relax_page(path: str, page: int, d: dict, t: float, title: str, width
                     ax.plot(mt, d["metrics"][key], color=col, lw=1.6, label=f"{lab}: {_ratio_str(d, key)}")
             ax.set_yscale("log")
             ax.set_ylim(3e-2, 1e2)
-            _style_time_ax(ax, "value / allowed  (≤ 1: met)", w0, w1, t_unit, show_xlabel=False)
+            _style_time_ax(ax, "Value / allowed  (≤ 1: met)", w0, w1, t_unit, show_xlabel=False)
             _legend(ax, fontsize=9.5, loc="best")
 
             # (2,0) Entropy drift
@@ -1285,10 +1285,10 @@ def render_relax_page(path: str, page: int, d: dict, t: float, title: str, width
                 ax.plot(tt, ds_s, color=_RX_PLUM, lw=1.6,
                         label=rf"$s_\mathrm{{deep}} - s_\mathrm{{min}}$ (now {_now(ds_s):.3f} $\times 10^{{{exp_d}}}$)")
                 ax.fill_between(tt, float(np.nanmin(ds_s)) * 0.96, ds_s, color=_RX_PLUM, alpha=0.08)
-                ylab_d = rf"entropy jump [$10^{{{exp_d}}}\ \mathrm{{erg\,g^{{-1}}\,K^{{-1}}}}$]"
+                ylab_d = rf"Entropy jump [$10^{{{exp_d}}}\ \mathrm{{erg\,g^{{-1}}\,K^{{-1}}}}$]"
             else:
                 ax.plot(tt, ds, color=_RX_PLUM, lw=1.6, label=r"$s_\mathrm{deep} - s_\mathrm{min}$")
-                ylab_d = r"entropy jump [erg g$^{-1}$ K$^{-1}$]"
+                ylab_d = r"Entropy jump [erg g$^{-1}$ K$^{-1}$]"
             _style_time_ax(ax, ylab_d, w0, w1, t_unit, show_xlabel=True)
             _legend(ax, fontsize=9.5, loc="best")
 
@@ -1297,12 +1297,12 @@ def render_relax_page(path: str, page: int, d: dict, t: float, title: str, width
             ax_l = fig.add_axes([0.90 / 16.0, 0.72 / 9.0, 6.45 / 16.0, 6.65 / 9.0])
             ax_r = fig.add_axes([7.85 / 16.0, 0.62 / 9.0, 7.75 / 16.0, 6.85 / 9.0])
             _metric_plot(ax_l, d, t_unit_s)
-            _style_time_ax(ax_l, "value / allowed  (≤ 1: met)", w0, w1, t_unit, show_xlabel=True)
+            _style_time_ax(ax_l, "Value / allowed  (≤ 1: met)", w0, w1, t_unit, show_xlabel=True)
             ax_l.set_title("Criterion trajectories over trailing test window", fontsize=12.0, fontweight="bold", pad=8)
             _legend(ax_l, fontsize=9.5, loc="best", ncol=2, compact=True)
             _status_scorecard(ax_r, d)
 
-        _title(fig, f"{title}   relaxation {page}/{n_pages}: {name}", t, t_unit_s, t_unit, teff_now, d["teff_in"],
+        _title(fig, f"{title}   Relaxation {page}/{n_pages}: {name}", t, t_unit_s, t_unit, teff_now, d["teff_in"],
                subtitle, dark=False)
         fig.savefig(path, dpi=dpi, facecolor=_RX_BG)
         plt.close(fig)

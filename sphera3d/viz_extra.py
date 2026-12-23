@@ -1687,7 +1687,7 @@ def render_tomography_frame(
             if col == n_col - 1:
                 cb2.set_label(r"$v_z$ [km s$^{-1}$]", color=th["fg"])
 
-        _title(fig, f"{title}   optical-depth tomography", t, t_unit_s, t_unit, teff_now, teff_in, subtitle, dark=True)
+        _title(fig, f"{title}   Optical-depth tomography", t, t_unit_s, t_unit, teff_now, teff_in, subtitle, dark=True)
         fig.savefig(path, dpi=dpi, facecolor=th["bg"])
         plt.close(fig)
 
@@ -1883,7 +1883,7 @@ def render_hovmoller_frame(
         im1 = _bicubic_map(ax, tt, z_mm, F_conv.T, cmap="inferno", vmin=-0.1, vmax=1.25)
         ax.plot(tt, z_tau1_mm, color=th["tau_c"], lw=1.4, label=r"mean $\tau_\mathrm{Ross}=1$ height")
         ax.axhline(0.0, color="white", ls="--", lw=0.6, alpha=0.45)
-        ax.set_ylabel("height $z$ [Mm]")
+        ax.set_ylabel("Height $z$ [Mm]")
         ax.set_title(rf"Convective enthalpy flux $F_\mathrm{{enth}}(t, z) / F_\mathrm{{top}}$  ({len(tt)} samples)",
                      fontsize=12, fontweight="bold", pad=4)
         ax.legend(fontsize=10, loc="upper right", framealpha=0.85)
@@ -1897,7 +1897,7 @@ def render_hovmoller_frame(
                            norm=TwoSlopeNorm(vmin=-0.4, vcenter=0.0, vmax=0.4))
         ax.plot(tt, z_tau1_mm, color=th["tau_c"], lw=1.2, alpha=0.85)
         ax.axhline(0.0, color="white", ls="--", lw=0.6, alpha=0.45)
-        ax.set_ylabel("height $z$ [Mm]")
+        ax.set_ylabel("Height $z$ [Mm]")
         ax.set_title(r"Total flux imbalance $(F_\mathrm{rad}+F_\mathrm{enth}+F_\mathrm{kin})/F_\mathrm{top} - 1$  (waves & relaxation)",
                      fontsize=12, fontweight="bold", pad=4)
         bx0, by0, bw, bh = ax.get_position().bounds
@@ -1912,7 +1912,7 @@ def render_hovmoller_frame(
                                vmin=-vlim, vmax=vlim)
             ax.plot(tt, z_tau1_mm, color=th["tau_c"], lw=1.1, alpha=0.75)
             ax.axhline(0.0, color="white", ls="--", lw=0.6, alpha=0.45)
-            ax.set_ylabel("height $z$ [Mm]")
+            ax.set_ylabel("Height $z$ [Mm]")
             ax.set_title(r"Mean vertical velocity $\langle \rho v_z\rangle/\langle\rho\rangle(t, z)$  (radial $p$-mode oscillations)",
                          fontsize=12, fontweight="bold", pad=4)
             bx0, by0, bw, bh = ax.get_position().bounds
@@ -1929,9 +1929,9 @@ def render_hovmoller_frame(
             if idx_a < n_rows - 1:
                 plt.setp(a.get_xticklabels(), visible=False)
             else:
-                a.set_xlabel(f"time [{t_unit}]")
+                a.set_xlabel(f"Time [{t_unit}]")
 
-        _title(fig, f"{title}   time–height wave & flux evolution", t, t_unit_s, t_unit, teff_now, teff_in,
+        _title(fig, f"{title}   Time–height wave & flux evolution", t, t_unit_s, t_unit, teff_now, teff_in,
                subtitle, dark=True)
         fig.savefig(path, dpi=dpi, facecolor=th["bg"])
         plt.close(fig)
@@ -1994,7 +1994,7 @@ def render_phase_frame(
         cax = fig.add_axes([14.42 / 16.0, 2.55 / 9.0, 0.24 / 16.0, 4.92 / 9.0])
         cb = fig.colorbar(im, cax=cax)
         cb.outline.set_edgecolor(th["spine_c"])
-        cb.set_label("relative ray density  (peak = 1)" if radial else "relative column density  (peak = 1)",
+        cb.set_label("Relative ray density  (peak = 1)" if radial else "Relative column density  (peak = 1)",
                      color=th["fg"])
 
         # Bottom strip: upflow/outflow - downflow/inflow contrast & horizontal/angular rms
@@ -2456,7 +2456,7 @@ def render_tomography_global_frame(
             if col == n_col - 1:
                 cb2.set_label(r"$v_r$ [km s$^{-1}$]", color=th["fg"])
 
-        _title(fig, f"{title}   spherical tomography", t, t_unit_s, t_unit, teff_now, teff_in,
+        _title(fig, f"{title}   Spherical tomography", t, t_unit_s, t_unit, teff_now, teff_in,
                subtitle, dark=True)
         fig.savefig(path, dpi=dpi, facecolor=th["bg"])
         plt.close(fig)
@@ -2707,7 +2707,7 @@ def render_hovmoller_global_frame(
         ax = axes[0]
         im1 = _bicubic_map(ax, tt, r_R1, L_conv.T, cmap="inferno", vmin=-0.1, vmax=1.25)
         _guides(ax, with_labels=True)
-        ax.set_ylabel("radius $r$ [$R_1$]")
+        ax.set_ylabel("Radius $r$ [$R_1$]")
         ax.set_title(rf"Convective enthalpy luminosity $L_\mathrm{{enth}}(t, r) / L_\mathrm{{1D}}$  ({len(tt)} samples)",
                      fontsize=12, fontweight="bold", pad=4)
         ax.legend(fontsize=9.5, loc="upper right", ncol=3, framealpha=0.85)
@@ -2720,7 +2720,7 @@ def render_hovmoller_global_frame(
         im2 = _bicubic_map(ax, tt, r_R1, L_err.T, cmap="RdBu_r",
                            norm=TwoSlopeNorm(vmin=-0.5, vcenter=0.0, vmax=0.5))
         _guides(ax, with_labels=False)
-        ax.set_ylabel("radius $r$ [$R_1$]")
+        ax.set_ylabel("Radius $r$ [$R_1$]")
         ax.set_title(r"Total luminosity imbalance $(L_\mathrm{rad}+L_\mathrm{enth}+L_\mathrm{kin})/L_\mathrm{1D} - 1$  (waves & relaxation)",
                      fontsize=12, fontweight="bold", pad=4)
         bx0, by0, bw, bh = ax.get_position().bounds
@@ -2734,7 +2734,7 @@ def render_hovmoller_global_frame(
             im3 = _bicubic_map(ax, tt, r_R1, vr_m.T, cmap="coolwarm",
                                vmin=-vlim, vmax=vlim)
             _guides(ax, with_labels=False)
-            ax.set_ylabel("radius $r$ [$R_1$]")
+            ax.set_ylabel("Radius $r$ [$R_1$]")
             ax.set_title(r"Shell radial velocity $\langle \rho v_r\rangle/\langle\rho\rangle(t, r)$  (pulsations & expansion)",
                          fontsize=12, fontweight="bold", pad=4)
             bx0, by0, bw, bh = ax.get_position().bounds
@@ -2751,9 +2751,9 @@ def render_hovmoller_global_frame(
             if idx_a < n_rows - 1:
                 plt.setp(a.get_xticklabels(), visible=False)
             else:
-                a.set_xlabel(f"time [{t_unit}]")
+                a.set_xlabel(f"Time [{t_unit}]")
 
-        _title(fig, f"{title}   time–radius evolution", t, t_unit_s, t_unit, teff_now, teff_in,
+        _title(fig, f"{title}   Time–radius evolution", t, t_unit_s, t_unit, teff_now, teff_in,
                subtitle, dark=True)
         fig.savefig(path, dpi=dpi, facecolor=th["bg"])
         plt.close(fig)
@@ -2830,7 +2830,7 @@ def render_limb_darkening_frame(
             ax_clv.axvspan(float(np.min(mus_c)), min(float(mu_curv), 1.0), color=th["sub_fg"], alpha=0.18, lw=0,
                            label="stellar curvature neglected")
         ax_clv.invert_xaxis()
-        ax_clv.set_xlabel(r"viewing angle $\mu = \cos\theta$  (center $\rightarrow$ limb)")
+        ax_clv.set_xlabel(r"Viewing angle $\mu = \cos\theta$  (center $\rightarrow$ limb)")
         ax_clv.set_ylabel(r"$I(\mu) / I(\mu=1)$")
         ax_clv.set_title("Bolometric Center-to-Limb Darkening", fontsize=11.8, fontweight="bold", pad=6)
         ax_clv.grid(color=th["grid_c"], lw=0.6, alpha=0.6)
@@ -2845,7 +2845,7 @@ def render_limb_darkening_frame(
         ax_c.fill_between(mus_c, 0.0, contrasts, color=th["tau_c"], alpha=0.14)
         ax_c.invert_xaxis()
         ax_c.set_ylim(bottom=0.0)
-        ax_c.set_xlabel(r"viewing angle $\mu = \cos\theta$  (center $\rightarrow$ limb)")
+        ax_c.set_xlabel(r"Viewing angle $\mu = \cos\theta$  (center $\rightarrow$ limb)")
         ax_c.set_ylabel(r"RMS intensity contrast $\delta I_\mathrm{rms}$ [%]")
         ax_c.set_title("Center-to-Limb Granulation Contrast (3D corrugated limb effect)",
                        fontsize=11.8, fontweight="bold", pad=6)
@@ -2854,7 +2854,7 @@ def render_limb_darkening_frame(
             ax_c.spines[sp].set_visible(False)
         ax_c.legend(fontsize=9.8, loc="best", framealpha=0.88)
 
-        _title(fig, f"{title}   center-to-limb darkening", t, t_unit_s, t_unit, teff_now, teff_in, subtitle, dark=True)
+        _title(fig, f"{title}   Center-to-limb darkening", t, t_unit_s, t_unit, teff_now, teff_in, subtitle, dark=True)
         fig.savefig(path, dpi=dpi, facecolor=th["bg"])
         plt.close(fig)
 
@@ -2906,7 +2906,7 @@ def render_shocks_vorticity_frame(
             ax.contour(x_mm, z_mm, m_xz, levels=[1.0], colors=[th["tau_c"]], linewidths=1.35)
         if np.any(np.isfinite(z_tau1_xz)):
             ax.plot(x_mm, z_tau1_xz, color="white", ls="--", lw=1.1, alpha=0.85)
-        ax.set_ylabel("height $z$ [Mm]")
+        ax.set_ylabel("Height $z$ [Mm]")
         ax.set_xlabel("$x$ [Mm]")
         ax.set_title(r"Mach number $\mathrm{Ma} = |\mathbf{v}|/c_s$, $y=0$  (cyan: $\mathrm{Ma}=1$; dashed: $\tau=1$)",
                      fontsize=10.8, fontweight="bold", pad=5)
@@ -2949,7 +2949,7 @@ def render_shocks_vorticity_frame(
         ax.axvline(1.0, color=th["tau_c"], ls=":", lw=1.3, label="sonic (Ma = 1)")
         ax.axhline(0.0, color="white", ls="--", lw=0.7, alpha=0.5)
         ax.set_xlim(0.0, ma_lim)
-        ax.set_xlabel("Mach number"); ax.set_ylabel("height $z$ [Mm]")
+        ax.set_xlabel("Mach number"); ax.set_ylabel("Height $z$ [Mm]")
         ax.set_title("Mach Number vs. Height", fontsize=11.0, fontweight="bold", pad=5)
         ax.grid(color=th["grid_c"], lw=0.5, alpha=0.6)
         for sp in ("top", "right"):
@@ -2963,14 +2963,14 @@ def render_shocks_vorticity_frame(
         ax.plot(100.0 * pt_iso, z_mm, color=th["vz_c"], ls="--", lw=1.6, label=r"isotropic $\langle\rho v^2\rangle/3\langle P\rangle$")
         ax.axhline(0.0, color="white", ls="--", lw=0.7, alpha=0.5)
         ax.set_xlim(0.0, pt_lim)
-        ax.set_xlabel(r"$P_\mathrm{turb} / P_\mathrm{gas}$ [%]"); ax.set_ylabel("height $z$ [Mm]")
+        ax.set_xlabel(r"$P_\mathrm{turb} / P_\mathrm{gas}$ [%]"); ax.set_ylabel("Height $z$ [Mm]")
         ax.set_title("Turbulent Pressure Support", fontsize=11.0, fontweight="bold", pad=5)
         ax.grid(color=th["grid_c"], lw=0.5, alpha=0.6)
         for sp in ("top", "right"):
             ax.spines[sp].set_visible(False)
         ax.legend(fontsize=9.0, loc="lower right", framealpha=0.88)
 
-        _title(fig, f"{title}   shocks, Mach & vorticity", t, t_unit_s, t_unit, teff_now, teff_in, subtitle, dark=True)
+        _title(fig, f"{title}   Shocks, Mach & vorticity", t, t_unit_s, t_unit, teff_now, teff_in, subtitle, dark=True)
         fig.savefig(path, dpi=dpi, facecolor=th["bg"])
         plt.close(fig)
 
@@ -3021,8 +3021,8 @@ def render_power_spectrum_frame(
                           label=r"Kolmogorov $k^{-5/3}$")
             ax.axvline(k_pk, color=th["tau_c"], ls=":", lw=1.3, label=rf"peak granule $\Lambda \approx {lam_pk:.3g}$ Mm")
         ax.xaxis.set_minor_formatter(NullFormatter())
-        ax.set_xlabel(r"horizontal wavenumber $k = 2\pi / \Lambda$ [Mm$^{-1}$]")
-        ax.set_ylabel("normalized power $P(k)$")
+        ax.set_xlabel(r"Horizontal wavenumber $k = 2\pi / \Lambda$ [Mm$^{-1}$]")
+        ax.set_ylabel("Normalized power $P(k)$")
         ax.set_title("Photospheric Granulation & Kinetic Energy Power Spectra", fontsize=11.3, fontweight="bold", pad=6)
         ax.grid(color=th["grid_c"], which="major", lw=0.55, alpha=0.6)
         for sp in ("top", "right"):
@@ -3034,12 +3034,12 @@ def render_power_spectrum_frame(
         im = _bicubic_map(ax, lam_mm[::-1], z_mm, E_kz[:, ::-1], cmap="magma", vmin=0.0, vmax=1.0, log_x=True)
         ax.xaxis.set_minor_formatter(NullFormatter())
         ax.axhline(0.0, color=th["tau_c"], ls="--", lw=1.0, alpha=0.85)
-        ax.set_xlabel(r"horizontal wavelength $\Lambda = 2\pi/k$ [Mm]")
-        ax.set_ylabel("height $z$ [Mm]")
+        ax.set_xlabel(r"Horizontal wavelength $\Lambda = 2\pi/k$ [Mm]")
+        ax.set_ylabel("Height $z$ [Mm]")
         ax.set_title(r"Convective Scale vs. Depth  ($k\,E_k(k, z)$, normalized per layer)",
                      fontsize=11.3, fontweight="bold", pad=6)
         cb = fig.colorbar(im, cax=fig.add_axes([14.80 / 16.0, 4.52 / 9.0, 0.18 / 16.0, 2.86 / 9.0]))
-        cb.outline.set_edgecolor(th["spine_c"]); cb.set_label(r"norm. $k E_k$", color=th["fg"])
+        cb.outline.set_edgecolor(th["spine_c"]); cb.set_label(r"Norm. $k E_k$", color=th["fg"])
 
         # Bottom-left: Upflow / downflow area filling factor vs z
         ax = fig.add_axes([0.96 / 16.0, 0.68 / 9.0, 6.40 / 16.0, 2.78 / 9.0])
@@ -3049,7 +3049,7 @@ def render_power_spectrum_frame(
         ax.axvline(50.0, color=th["sub_fg"], ls=":", lw=1.0)
         ax.axhline(0.0, color=th["tau_c"], ls="--", lw=1.0, alpha=0.85)
         ax.set_xlim(15.0, 88.0)
-        ax.set_xlabel("upflow area fraction [%]"); ax.set_ylabel("height $z$ [Mm]")
+        ax.set_xlabel("Upflow area fraction [%]"); ax.set_ylabel("Height $z$ [Mm]")
         ax.set_title("Convective Upflow / Downflow Area Filling Factor", fontsize=11.3, fontweight="bold", pad=6)
         ax.grid(color=th["grid_c"], lw=0.5, alpha=0.6)
         for sp in ("top", "right"):
@@ -3078,13 +3078,13 @@ def render_power_spectrum_frame(
             ax.set_xlim(float(xe[0]), float(xe[-1]))
             ax.set_ylim(float(ye[0]), float(ye[-1]))
             cb = fig.colorbar(im, cax=fig.add_axes([14.80 / 16.0, 0.68 / 9.0, 0.18 / 16.0, 2.78 / 9.0]))
-            cb.outline.set_edgecolor(th["spine_c"]); cb.set_label("rel. density", color=th["fg"])
-        ax.set_xlabel(r"vertical velocity $v_z$ at $\tau_\mathrm{Ross}=1$ [km s$^{-1}$]")
+            cb.outline.set_edgecolor(th["spine_c"]); cb.set_label("Rel. density", color=th["fg"])
+        ax.set_xlabel(r"Vertical velocity $v_z$ at $\tau_\mathrm{Ross}=1$ [km s$^{-1}$]")
         ax.set_ylabel(r"$I(\mu=1) / \langle I\rangle$")
         ax.set_title("Brightness–Velocity Joint PDF (Origin of Convective Blueshift)",
                      fontsize=11.0, fontweight="bold", pad=6)
 
-        _title(fig, f"{title}   granulation scales & spectra", t, t_unit_s, t_unit, teff_now, teff_in, subtitle, dark=True)
+        _title(fig, f"{title}   Granulation scales & spectra", t, t_unit_s, t_unit, teff_now, teff_in, subtitle, dark=True)
         fig.savefig(path, dpi=dpi, facecolor=th["bg"])
         plt.close(fig)
 
@@ -3128,7 +3128,7 @@ def render_radiative_engine_frame(
                           norm=SymLogNorm(linthresh=qlim * 0.02, vmin=-qlim, vmax=qlim))
         if np.any(np.isfinite(z_tau1_xz)):
             ax.plot(x_mm, z_tau1_xz, color=th["tau_c"], ls="--", lw=1.1, alpha=0.9)
-        ax.set_ylabel("height $z$ [Mm]")
+        ax.set_ylabel("Height $z$ [Mm]")
         ax.set_xlabel("$x$ [Mm]")
         ax.set_title(r"Radiative heating/cooling $Q_\mathrm{rad}/\rho$, $y=0$  (blue = cooling, red = heating)",
                      fontsize=10.6, fontweight="bold", pad=5)
@@ -3184,11 +3184,11 @@ def render_radiative_engine_frame(
             ax.plot(x_mm, z_tau1_xz, color=th["tau_c"], ls="--", lw=1.2, alpha=0.95)
         ax.set_xlim(float(x_mm[0]), float(x_mm[-1]))
         ax.set_ylim(float(z_mm[0]), float(z_mm[-1]))
-        ax.set_xlabel("$x$ [Mm]"); ax.set_ylabel("height $z$ [Mm]")
+        ax.set_xlabel("$x$ [Mm]"); ax.set_ylabel("Height $z$ [Mm]")
         ax.set_title(r"Electron number density $\log_{10}\,n_e$, $y=0$  (H-ionization front beneath $\tau_\mathrm{Ross}=1$)",
                      fontsize=11.0, fontweight="bold", pad=5)
 
-        _title(fig, f"{title}   radiative engine & ionization", t, t_unit_s, t_unit, teff_now, teff_in, subtitle, dark=True)
+        _title(fig, f"{title}   Radiative engine & ionization", t, t_unit_s, t_unit, teff_now, teff_in, subtitle, dark=True)
         fig.savefig(path, dpi=dpi, facecolor=th["bg"])
         plt.close(fig)
 
@@ -3235,7 +3235,7 @@ def render_convection_budget_frame(
                           norm=SymLogNorm(linthresh=0.15, vmin=-flim, vmax=flim))
         if np.any(np.isfinite(z_tau1_xz)):
             ax.plot(x_mm, z_tau1_xz, color=th["tau_c"], ls="--", lw=1.25, alpha=0.95)
-        ax.set_ylabel("height $z$ [Mm]")
+        ax.set_ylabel("Height $z$ [Mm]")
         ax.set_xlabel("$x$ [Mm]")
         ax.set_title(r"Enthalpy Flux $\rho v_z (h - \langle h\rangle)/F_*$, $y=0$  (blue above $\tau=1$: overshoot)",
                      fontsize=10.3, fontweight="bold", pad=5)
@@ -3280,7 +3280,7 @@ def render_convection_budget_frame(
         ax.axvline(0.0, color=th["tau_c"], ls="--", lw=1.0, alpha=0.75)
         ax.set_xlim(float(z_mm[0]), float(z_mm[-1]))
         ax.set_ylim(float(conv.get("flux_lo") or -0.8), float(conv.get("flux_hi") or 2.0))
-        ax.set_xlabel("height $z$ [Mm]"); ax.set_ylabel(r"normalized flux $F / (\sigma T_\mathrm{eff,in}^4)$")
+        ax.set_xlabel("Height $z$ [Mm]"); ax.set_ylabel(r"Normalized flux $F / (\sigma T_\mathrm{eff,in}^4)$")
         ax.set_title("Horizontally Averaged Vertical Energy-Flux Budget & Overshoot Layer",
                      fontsize=11.0, fontweight="bold", pad=5)
         ax.grid(color=th["grid_c"], lw=0.55, alpha=0.6)
@@ -3288,7 +3288,7 @@ def render_convection_budget_frame(
             ax.spines[sp].set_visible(False)
         ax.legend(fontsize=8.6, ncol=3, loc="upper right", framealpha=0.88)
 
-        _title(fig, f"{title}   convective energy transport & buoyancy", t, t_unit_s, t_unit, teff_now, teff_in,
+        _title(fig, f"{title}   Convective energy transport & buoyancy", t, t_unit_s, t_unit, teff_now, teff_in,
                subtitle, dark=True)
         fig.savefig(path, dpi=dpi, facecolor=th["bg"])
         plt.close(fig)
@@ -3337,7 +3337,7 @@ def render_spectral_line_frame(
         ax.axvline(0.0, color=th["sub_fg"], ls=":", lw=1.0)
         ax.set_xlim(-v_lim, v_lim); ax.set_ylim(0.04, 1.06)
         ax.set_xlabel(r"Doppler velocity $\Delta v$ [km s$^{-1}$]  ($<0$ blueshift, $>0$ redshift)")
-        ax.set_ylabel(r"normalized intensity $I / I_c$")
+        ax.set_ylabel(r"Normalized intensity $I / I_c$")
         ax.set_title("Disk-Center Synthetic Spectral Line Profiles (3D vs. 1D Static)", fontsize=11.0, fontweight="bold", pad=6)
         ax.grid(color=th["grid_c"], lw=0.55, alpha=0.6)
         for sp in ("top", "right"):
@@ -3352,8 +3352,8 @@ def render_spectral_line_frame(
             ax.plot(vb_w, fb_w, "s-", color=th["accent_c"], lw=2.1, ms=3.6, label="weak line bisector")
         ax.axvline(0.0, color="#FFFFFF", ls="--", lw=1.1, alpha=0.7, label="rest wavelength ($v=0$)")
         ax.set_xlim(bis_lo, bis_hi); ax.set_ylim(0.18, 0.98)
-        ax.set_xlabel(r"bisector velocity [km s$^{-1}$]  ($<0$ convective blueshift)")
-        ax.set_ylabel(r"normalized intensity $I / I_c$")
+        ax.set_xlabel(r"Bisector velocity [km s$^{-1}$]  ($<0$ convective blueshift)")
+        ax.set_ylabel(r"Normalized intensity $I / I_c$")
         ax.set_title("Line Bisectors: 3D Convective Blueshift & C-Shape Asymmetry", fontsize=11.0, fontweight="bold", pad=6)
         ax.grid(color=th["grid_c"], lw=0.55, alpha=0.6)
         for sp in ("top", "right"):
@@ -3379,14 +3379,14 @@ def render_spectral_line_frame(
         ax.axvline(0.0, color=th["sub_fg"], ls=":", lw=1.0)
         ax.set_xlim(-v_lim, v_lim); ax.set_ylim(0.04, 1.06)
         ax.set_xlabel(r"Doppler velocity $\Delta v$ [km s$^{-1}$]")
-        ax.set_ylabel(r"normalized intensity $I / I_c$")
+        ax.set_ylabel(r"Normalized intensity $I / I_c$")
         ax.set_title("Origin of Line Asymmetry: Granule Cores vs. Intergranular Lanes", fontsize=11.0, fontweight="bold", pad=5)
         ax.grid(color=th["grid_c"], lw=0.55, alpha=0.6)
         for sp in ("top", "right"):
             ax.spines[sp].set_visible(False)
         ax.legend(fontsize=8.8, loc="lower right", framealpha=0.90)
 
-        _title(fig, f"{title}   synthetic 3D spectral line & bisector", t, t_unit_s, t_unit, teff_now, teff_in,
+        _title(fig, f"{title}   Synthetic 3D spectral line & bisector", t, t_unit_s, t_unit, teff_now, teff_in,
                subtitle, dark=True)
         fig.savefig(path, dpi=dpi, facecolor=th["bg"])
         plt.close(fig)
@@ -3518,7 +3518,7 @@ def render_waves_stability_frame(
         im = _bicubic_map(ax, x_mm, z_mm, dp_xz, cmap="RdBu_r", vmin=-dplim, vmax=dplim)
         if np.any(np.isfinite(z_tau1_xz)):
             ax.plot(x_mm, z_tau1_xz, color=th["tau_c"], ls="--", lw=1.25, alpha=0.95)
-        ax.set_ylabel("height $z$ [Mm]")
+        ax.set_ylabel("Height $z$ [Mm]")
         ax.set_xlabel("$x$ [Mm]")
         ax.set_title(r"Pressure Perturbations $\delta P / \langle P\rangle$, $y=0$  (acoustic waves & ram cushions)",
                      fontsize=10.3, fontweight="bold", pad=5)
@@ -3546,7 +3546,7 @@ def render_waves_stability_frame(
         ax.fill_betweenx(z_mm, r_TT1, 0.0, where=(r_TT1 < 0.0) & (z_mm > 0.0),
                          color="#58A6FF", alpha=0.22, label="reverse granulation ($r < 0$)")
         ax.set_xlim(-1.0, 1.0)
-        ax.set_xlabel("Pearson correlation coefficient $r$"); ax.set_ylabel("height $z$ [Mm]")
+        ax.set_xlabel("Pearson correlation coefficient $r$"); ax.set_ylabel("Height $z$ [Mm]")
         ax.set_title("Granulation Inversion & Convective Overshoot Signature", fontsize=11.0, fontweight="bold", pad=5)
         ax.grid(color=th["grid_c"], lw=0.55, alpha=0.6)
         for sp in ("top", "right"):
@@ -3566,14 +3566,14 @@ def render_waves_stability_frame(
         ax.axvline(0.0, color="#FFFFFF", ls="-", lw=0.9, alpha=0.55)
         ax.axhline(0.0, color=th["tau_c"], ls=":", lw=1.0, alpha=0.8)
         ax.set_xlim(-nu_lim, nu_lim)
-        ax.set_xlabel(rf"characteristic frequency $\nu$ [${nu_unit}$]"); ax.set_ylabel("height $z$ [Mm]")
+        ax.set_xlabel(rf"Characteristic frequency $\nu$ [${nu_unit}$]"); ax.set_ylabel("Height $z$ [Mm]")
         ax.set_title("Asteroseismic Propagation Cavities & Convective Stability", fontsize=11.0, fontweight="bold", pad=5)
         ax.grid(color=th["grid_c"], lw=0.55, alpha=0.6)
         for sp in ("top", "right"):
             ax.spines[sp].set_visible(False)
         ax.legend(fontsize=8.7, loc="lower right", framealpha=0.88)
 
-        _title(fig, f"{title}   acoustic waves, reverse granulation & stability", t, t_unit_s, t_unit, teff_now, teff_in,
+        _title(fig, f"{title}   Acoustic waves, reverse granulation & stability", t, t_unit_s, t_unit, teff_now, teff_in,
                subtitle, dark=True)
         fig.savefig(path, dpi=dpi, facecolor=th["bg"])
         plt.close(fig)
@@ -3666,8 +3666,8 @@ def render_granule_census_frame(
         ax.axvline(hp10, color=th["tau_c"], ls="--", lw=1.8,
                    label=rf"Freytag scaling $10\,H_p \approx {hp_fmt}$ Mm")
         ax.set_xlim(0.0, d_lim)
-        ax.set_xlabel(r"equivalent granule diameter $D = 2\sqrt{A/\pi}$ [Mm]")
-        ax.set_ylabel("number of granules")
+        ax.set_xlabel(r"Equivalent granule diameter $D = 2\sqrt{A/\pi}$ [Mm]")
+        ax.set_ylabel("Number of granules")
         ax.set_title("Granule Size Distribution vs. Pressure Scale Height", fontsize=11.0, fontweight="bold", pad=5)
         ax.grid(color=th["grid_c"], lw=0.55, alpha=0.6)
         for sp in ("top", "right"):
@@ -3682,8 +3682,8 @@ def render_granule_census_frame(
         ax.axvline(hp10, color=th["tau_c"], ls="--", lw=1.2, alpha=0.7)
         ax.set_xlim(0.0, d_lim)
         ax.set_ylim(0.85, 1.35)
-        ax.set_xlabel("equivalent granule diameter $D$ [Mm]")
-        ax.set_ylabel(r"mean granule intensity $\langle I\rangle_\mathrm{cell} / \langle I\rangle$")
+        ax.set_xlabel("Equivalent granule diameter $D$ [Mm]")
+        ax.set_ylabel(r"Mean granule intensity $\langle I\rangle_\mathrm{cell} / \langle I\rangle$")
         ax.set_title(r"Granule Size–Brightness–Upflow Scaling (colored by $\langle v_z\rangle$)",
                      fontsize=10.8, fontweight="bold", pad=5)
         ax.grid(color=th["grid_c"], lw=0.55, alpha=0.6)
@@ -3692,7 +3692,7 @@ def render_granule_census_frame(
         cb = fig.colorbar(sc, cax=fig.add_axes([14.42 / 16.0, 0.66 / 9.0, 0.17 / 16.0, 2.86 / 9.0]))
         cb.outline.set_edgecolor(th["spine_c"]); cb.set_label(r"$\langle v_z\rangle$ [km s$^{-1}$]", color=th["fg"])
 
-        _title(fig, f"{title}   granule morphology & horizontal divergence", t, t_unit_s, t_unit, teff_now, teff_in,
+        _title(fig, f"{title}   Granule morphology & horizontal divergence", t, t_unit_s, t_unit, teff_now, teff_in,
                subtitle, dark=True)
         fig.savefig(path, dpi=dpi, facecolor=th["bg"])
         plt.close(fig)
@@ -3806,8 +3806,8 @@ def render_multi_wavelength_frame(
         ax.set_xticks(ticks); ax.set_xticklabels([str(k) for k in ticks])
         ax.minorticks_off()
         ax.set_ylim(0.0, c_lim)
-        ax.set_xlabel(r"wavelength $\lambda$ [nm]")
-        ax.set_ylabel(r"granulation contrast $\delta I_\mathrm{rms}$ [%]")
+        ax.set_xlabel(r"Wavelength $\lambda$ [nm]")
+        ax.set_ylabel(r"Granulation contrast $\delta I_\mathrm{rms}$ [%]")
         ax.set_title("Granulation Intensity Contrast vs. Wavelength (UV to CO Band)", fontsize=10.8, fontweight="bold", pad=5)
         ax.grid(color=th["grid_c"], lw=0.55, alpha=0.6)
         for sp in ("top", "right"):
@@ -3827,8 +3827,8 @@ def render_multi_wavelength_frame(
         z_span = 5.5 * hp_mm
         ax.set_ylim(max(float(z_mm[0]), -z_span), min(float(z_mm[-1]), z_span))
         ax.set_xlim(0.0, 1.08)
-        ax.set_xlabel("normalized intensity contribution function $C_I(z)$")
-        ax.set_ylabel("height $z$ [Mm]")
+        ax.set_xlabel("Normalized intensity contribution function $C_I(z)$")
+        ax.set_ylabel("Height $z$ [Mm]")
         ax.set_title(r"Photospheric Formation Height by Wavelength (Deepest at 1.64 $\mu$m)",
                      fontsize=10.5, fontweight="bold", pad=5)
         ax.grid(color=th["grid_c"], lw=0.55, alpha=0.6)
@@ -3836,7 +3836,7 @@ def render_multi_wavelength_frame(
             ax.spines[sp].set_visible(False)
         ax.legend(fontsize=8.8, loc="upper right", framealpha=0.90)
 
-        _title(fig, f"{title}   multi-wavelength surface & formation heights", t, t_unit_s, t_unit, teff_now, teff_in,
+        _title(fig, f"{title}   Multi-wavelength surface & formation heights", t, t_unit_s, t_unit, teff_now, teff_in,
                subtitle, dark=True)
         fig.savefig(path, dpi=dpi, facecolor=th["bg"])
         plt.close(fig)
@@ -3878,7 +3878,7 @@ def render_mlt_thermo_frame(
         im = _bicubic_map(ax, x_mm, z_mm, g1_xz, cmap="magma", vmin=1.12, vmax=1.67)
         if np.any(np.isfinite(z_tau1_xz)):
             ax.plot(x_mm, z_tau1_xz, color=th["tau_c"], ls="--", lw=1.25, alpha=0.95)
-        ax.set_ylabel("height $z$ [Mm]")
+        ax.set_ylabel("Height $z$ [Mm]")
         ax.set_xlabel("$x$ [Mm]")
         ax.set_title(r"Adiabatic Index $\Gamma_1(x, z)$, $y=0$  (dark dip: corrugated H-ionization zone)",
                      fontsize=10.3, fontweight="bold", pad=5)
@@ -3893,8 +3893,8 @@ def render_mlt_thermo_frame(
                          label=r"superadiabatic ($\nabla > \nabla_\mathrm{ad}$)")
         ax.axhline(0.0, color="#FFFFFF", ls=":", lw=0.9, alpha=0.6)
         ax.set_xlim(-0.1, 1.2)
-        ax.set_xlabel(r"temperature gradient $\nabla$")
-        ax.set_ylabel("height $z$ [Mm]")
+        ax.set_xlabel(r"Temperature gradient $\nabla$")
+        ax.set_ylabel("Height $z$ [Mm]")
         ax.set_title("Superadiabatic Layer & Schwarzschild Instability Boundary", fontsize=10.8, fontweight="bold", pad=5)
         ax.grid(color=th["grid_c"], lw=0.55, alpha=0.6)
         for sp in ("top", "right"):
@@ -3908,8 +3908,8 @@ def render_mlt_thermo_frame(
         ax.axvline(4.0 / 3.0, color="#F85149", ls="--", lw=1.0, alpha=0.65, label=r"dynamical limit ($4/3$)")
         ax.axhline(0.0, color=th["tau_c"], ls=":", lw=1.0, alpha=0.8)
         ax.set_xlim(1.08, 1.72)
-        ax.set_xlabel(r"mean adiabatic index $\langle\Gamma_1\rangle$")
-        ax.set_ylabel("height $z$ [Mm]")
+        ax.set_xlabel(r"Mean adiabatic index $\langle\Gamma_1\rangle$")
+        ax.set_ylabel("Height $z$ [Mm]")
         ax.set_title(r"Equation-of-State Ionization Zone ($\Gamma_1$ vs. Height)", fontsize=10.8, fontweight="bold", pad=5)
         ax.grid(color=th["grid_c"], lw=0.55, alpha=0.6)
         for sp in ("top", "right"):
@@ -3924,8 +3924,8 @@ def render_mlt_thermo_frame(
         ax.plot(cs_1d, z_mm, color=th["accent_c"], lw=1.8, ls=":", label=r"sound speed $c_s$")
         ax.axhline(0.0, color=th["tau_c"], ls=":", lw=1.0, alpha=0.8)
         ax.set_xlim(0.0, cs_lim)
-        ax.set_xlabel(r"characteristic speed [km s$^{-1}$]")
-        ax.set_ylabel("height $z$ [Mm]")
+        ax.set_xlabel(r"Characteristic speed [km s$^{-1}$]")
+        ax.set_ylabel("Height $z$ [Mm]")
         ax.set_title("Convective Velocity Asymmetry: Broad Upflows vs. Fast Downdrafts",
                      fontsize=10.6, fontweight="bold", pad=5)
         ax.grid(color=th["grid_c"], lw=0.55, alpha=0.6)
@@ -3933,7 +3933,7 @@ def render_mlt_thermo_frame(
             ax.spines[sp].set_visible(False)
         ax.legend(fontsize=8.8, loc="upper right", framealpha=0.90)
 
-        _title(fig, f"{title}   thermodynamics, superadiabaticity & velocity split", t, t_unit_s, t_unit, teff_now, teff_in,
+        _title(fig, f"{title}   Thermodynamics, superadiabaticity & velocity split", t, t_unit_s, t_unit, teff_now, teff_in,
                subtitle, dark=True)
         fig.savefig(path, dpi=dpi, facecolor=th["bg"])
         plt.close(fig)
