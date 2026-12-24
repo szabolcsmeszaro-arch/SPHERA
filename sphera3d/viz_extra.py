@@ -38,6 +38,7 @@ from .viz import (  # noqa: E402
     _canvas,
     _log_T_ticks,
     _rc_theme,
+    _save_png,
     _title,
 )
 
@@ -871,6 +872,37 @@ def _oblique_intensity_dev(xp, chi, S, tau_top, z: np.ndarray, dx: float, dy: fl
                                     phi=phi)[0]
 
 
+def _granule_cells(I_rel: np.ndarray, vz_tau1: np.ndarray) -> Tuple[np.ndarray, int]:
+    """Granule segmentation of the periodic intensity map I_rel (nx, ny): every bright pixel belongs to the nearest
+    intensity maximum. Returns (cell number of every pixel, 0 = lane; number of cells).
+
+    One seed pixel per maximum. Until 2026-12-24 every pixel of a flat maximum was a seed, and in the uniform image of
+    the first frame that is every pixel: nx^2 ny^2 distances (~10 GB at 128^2, ~55 GB at 196^2, ~150 GB at 256^2)."""
+    from scipy.ndimage import gaussian_filter, label, maximum_filter
+
+    nx, ny = I_rel.shape
+    I_sm = gaussian_filter(I_rel, sigma=max(nx / 42.0, 1.8), mode="wrap")
+    if float(np.ptp(I_sm)) < 1.0e-6:                       # uniform surface (start of a run): no granules
+        return np.zeros((nx, ny), dtype=np.int32), 0
+    vz_sm = gaussian_filter(vz_tau1, sigma=max(nx / 42.0, 1.5), mode="wrap")
+    gran_mask = (I_sm > 0.93) | ((I_sm > 0.85) & (vz_sm > 0.4))
+    seed_sz = max(int(round(nx / 7.0)) | 1, 7)
+    loc_max = (I_sm == maximum_filter(I_sm, size=seed_sz, mode="wrap")) & gran_mask
+    seeds, n_seeds = label(loc_max)
+    if n_seeds == 0:
+        return label(gran_mask)
+    first = np.unique(seeds, return_index=True)[1][1:]     # first pixel of maximum 1, 2, ...
+    sy, sx = np.unravel_index(first, seeds.shape)
+    gy, gx = np.where(gran_mask)
+    dx_p = np.abs(gx[:, None] - sx[None, :])
+    dx_p = np.minimum(dx_p, ny - dx_p)
+    dy_p = np.abs(gy[:, None] - sy[None, :])
+    dy_p = np.minimum(dy_p, nx - dy_p)
+    seg = np.zeros((nx, ny), dtype=np.int32)
+    seg[gy, gx] = np.argmin(dx_p * dx_p + dy_p * dy_p, axis=1) + 1
+    return seg, n_seeds
+
+
 def extract_extra_frame_data(
     xp,
     sampler,
@@ -1426,32 +1458,13 @@ def extract_extra_frame_data(
 
     # 12. Granule morphology segmentation, equivalent-diameter census & horizontal divergence
     if "granule_census" in en and lt3d is not None and I_top is not None and dx > 0.0 and dy > 0.0:
-        from scipy.ndimage import gaussian_filter, label, maximum_filter
-
         I_rel_g = np.asarray(I_top, dtype=np.float64) / max(float(np.mean(I_top)), 1e-300)
         if vz_tau1 is None:
             vz_tau1 = np.asarray(to_numpy(_slice_on_tau_dev(xp, lt3d, vz, 0.0)), dtype=np.float64) / 1e5
         vx_t1 = np.asarray(to_numpy(_slice_on_tau_dev(xp, lt3d, vx, 0.0)), dtype=np.float64) / 1e5
         vy_t1 = np.asarray(to_numpy(_slice_on_tau_dev(xp, lt3d, vy, 0.0)), dtype=np.float64) / 1e5
 
-        I_sm = gaussian_filter(I_rel_g, sigma=max(nx / 42.0, 1.8), mode="wrap")
-        vz_sm = gaussian_filter(vz_tau1, sigma=max(nx / 42.0, 1.5), mode="wrap")
-        gran_mask = (I_sm > 0.93) | ((I_sm > 0.85) & (vz_sm > 0.4))
-        seed_sz = max(int(round(nx / 7.0)) | 1, 7)
-        loc_max = (I_sm == maximum_filter(I_sm, size=seed_sz, mode="wrap")) & gran_mask
-        seeds, n_seeds = label(loc_max)
-        sy, sx = np.where(seeds > 0)
-        if len(sx) > 0:
-            gy, gx = np.where(gran_mask)
-            dx_p = np.abs(gx[:, None] - sx[None, :])
-            dx_p = np.minimum(dx_p, ny - dx_p)
-            dy_p = np.abs(gy[:, None] - sy[None, :])
-            dy_p = np.minimum(dy_p, nx - dy_p)
-            nearest = np.argmin(dx_p * dx_p + dy_p * dy_p, axis=1) + 1
-            seg = np.zeros((nx, ny), dtype=np.int32)
-            seg[gy, gx] = nearest
-        else:
-            seg, n_seeds = label(gran_mask)
+        seg, n_seeds = _granule_cells(I_rel_g, vz_tau1)
 
         px_area_mm2 = (dx / MM) * (dy / MM)
         min_pix = max(6, int((nx * ny) // 1400))
@@ -1688,7 +1701,7 @@ def render_tomography_frame(
                 cb2.set_label(r"$v_z$ [km s$^{-1}$]", color=th["fg"])
 
         _title(fig, f"{title}   Optical-depth tomography", t, t_unit_s, t_unit, teff_now, teff_in, subtitle, dark=True)
-        fig.savefig(path, dpi=dpi, facecolor=th["bg"])
+        _save_png(fig, path, dpi=dpi, facecolor=th["bg"])
         plt.close(fig)
 
 
@@ -1833,7 +1846,7 @@ def render_cutaway_frame(
         cb2.set_label(r"$T(\tau_\mathrm{Ross}=1)$ [K]", color=th["fg"], labelpad=3)
 
         _title(fig, f"{title}   3D cutaway & optical surface", t, t_unit_s, t_unit, teff_now, teff_in, subtitle, dark=True)
-        fig.savefig(path, dpi=dpi, facecolor=th["bg"])
+        _save_png(fig, path, dpi=dpi, facecolor=th["bg"])
         plt.close(fig)
 
 
@@ -1933,7 +1946,7 @@ def render_hovmoller_frame(
 
         _title(fig, f"{title}   Time–height wave & flux evolution", t, t_unit_s, t_unit, teff_now, teff_in,
                subtitle, dark=True)
-        fig.savefig(path, dpi=dpi, facecolor=th["bg"])
+        _save_png(fig, path, dpi=dpi, facecolor=th["bg"])
         plt.close(fig)
 
 
@@ -2034,7 +2047,7 @@ def render_phase_frame(
 
         _title(fig, f"{title}   T–log τ phase-space density", t, t_unit_s, t_unit, teff_now, teff_in,
                subtitle, dark=True)
-        fig.savefig(path, dpi=dpi, facecolor=th["bg"])
+        _save_png(fig, path, dpi=dpi, facecolor=th["bg"])
         plt.close(fig)
 
 
@@ -2458,7 +2471,7 @@ def render_tomography_global_frame(
 
         _title(fig, f"{title}   Spherical tomography", t, t_unit_s, t_unit, teff_now, teff_in,
                subtitle, dark=True)
-        fig.savefig(path, dpi=dpi, facecolor=th["bg"])
+        _save_png(fig, path, dpi=dpi, facecolor=th["bg"])
         plt.close(fig)
 
 
@@ -2650,7 +2663,7 @@ def render_cutaway_global_frame(
 
         _title(fig, f"{title}   3D cutaway & optical surface", t, t_unit_s, t_unit, teff_now, teff_in,
                subtitle, dark=True)
-        fig.savefig(path, dpi=dpi, facecolor=th["bg"])
+        _save_png(fig, path, dpi=dpi, facecolor=th["bg"])
         plt.close(fig)
 
 
@@ -2755,7 +2768,7 @@ def render_hovmoller_global_frame(
 
         _title(fig, f"{title}   Time–radius evolution", t, t_unit_s, t_unit, teff_now, teff_in,
                subtitle, dark=True)
-        fig.savefig(path, dpi=dpi, facecolor=th["bg"])
+        _save_png(fig, path, dpi=dpi, facecolor=th["bg"])
         plt.close(fig)
 
 
@@ -2855,7 +2868,7 @@ def render_limb_darkening_frame(
         ax_c.legend(fontsize=9.8, loc="best", framealpha=0.88)
 
         _title(fig, f"{title}   Center-to-limb darkening", t, t_unit_s, t_unit, teff_now, teff_in, subtitle, dark=True)
-        fig.savefig(path, dpi=dpi, facecolor=th["bg"])
+        _save_png(fig, path, dpi=dpi, facecolor=th["bg"])
         plt.close(fig)
 
 
@@ -2971,7 +2984,7 @@ def render_shocks_vorticity_frame(
         ax.legend(fontsize=9.0, loc="lower right", framealpha=0.88)
 
         _title(fig, f"{title}   Shocks, Mach & vorticity", t, t_unit_s, t_unit, teff_now, teff_in, subtitle, dark=True)
-        fig.savefig(path, dpi=dpi, facecolor=th["bg"])
+        _save_png(fig, path, dpi=dpi, facecolor=th["bg"])
         plt.close(fig)
 
 
@@ -3085,7 +3098,7 @@ def render_power_spectrum_frame(
                      fontsize=11.0, fontweight="bold", pad=6)
 
         _title(fig, f"{title}   Granulation scales & spectra", t, t_unit_s, t_unit, teff_now, teff_in, subtitle, dark=True)
-        fig.savefig(path, dpi=dpi, facecolor=th["bg"])
+        _save_png(fig, path, dpi=dpi, facecolor=th["bg"])
         plt.close(fig)
 
 
@@ -3189,7 +3202,7 @@ def render_radiative_engine_frame(
                      fontsize=11.0, fontweight="bold", pad=5)
 
         _title(fig, f"{title}   Radiative engine & ionization", t, t_unit_s, t_unit, teff_now, teff_in, subtitle, dark=True)
-        fig.savefig(path, dpi=dpi, facecolor=th["bg"])
+        _save_png(fig, path, dpi=dpi, facecolor=th["bg"])
         plt.close(fig)
 
 
@@ -3290,7 +3303,7 @@ def render_convection_budget_frame(
 
         _title(fig, f"{title}   Convective energy transport & buoyancy", t, t_unit_s, t_unit, teff_now, teff_in,
                subtitle, dark=True)
-        fig.savefig(path, dpi=dpi, facecolor=th["bg"])
+        _save_png(fig, path, dpi=dpi, facecolor=th["bg"])
         plt.close(fig)
 
 
@@ -3388,7 +3401,7 @@ def render_spectral_line_frame(
 
         _title(fig, f"{title}   Synthetic 3D spectral line & bisector", t, t_unit_s, t_unit, teff_now, teff_in,
                subtitle, dark=True)
-        fig.savefig(path, dpi=dpi, facecolor=th["bg"])
+        _save_png(fig, path, dpi=dpi, facecolor=th["bg"])
         plt.close(fig)
 
 
@@ -3474,7 +3487,7 @@ def render_plume_3d_frame(
 
         _title(fig, f"{title}   3D volumetric plumes, vortices & shocks", t, t_unit_s, t_unit, teff_now, teff_in,
                subtitle, dark=True)
-        fig.savefig(path, dpi=dpi, facecolor=th["bg"])
+        _save_png(fig, path, dpi=dpi, facecolor=th["bg"])
         plt.close(fig)
 
 
@@ -3575,7 +3588,7 @@ def render_waves_stability_frame(
 
         _title(fig, f"{title}   Acoustic waves, reverse granulation & stability", t, t_unit_s, t_unit, teff_now, teff_in,
                subtitle, dark=True)
-        fig.savefig(path, dpi=dpi, facecolor=th["bg"])
+        _save_png(fig, path, dpi=dpi, facecolor=th["bg"])
         plt.close(fig)
 
 
@@ -3694,7 +3707,7 @@ def render_granule_census_frame(
 
         _title(fig, f"{title}   Granule morphology & horizontal divergence", t, t_unit_s, t_unit, teff_now, teff_in,
                subtitle, dark=True)
-        fig.savefig(path, dpi=dpi, facecolor=th["bg"])
+        _save_png(fig, path, dpi=dpi, facecolor=th["bg"])
         plt.close(fig)
 
 
@@ -3838,7 +3851,7 @@ def render_multi_wavelength_frame(
 
         _title(fig, f"{title}   Multi-wavelength surface & formation heights", t, t_unit_s, t_unit, teff_now, teff_in,
                subtitle, dark=True)
-        fig.savefig(path, dpi=dpi, facecolor=th["bg"])
+        _save_png(fig, path, dpi=dpi, facecolor=th["bg"])
         plt.close(fig)
 
 
@@ -3935,5 +3948,5 @@ def render_mlt_thermo_frame(
 
         _title(fig, f"{title}   Thermodynamics, superadiabaticity & velocity split", t, t_unit_s, t_unit, teff_now, teff_in,
                subtitle, dark=True)
-        fig.savefig(path, dpi=dpi, facecolor=th["bg"])
+        _save_png(fig, path, dpi=dpi, facecolor=th["bg"])
         plt.close(fig)

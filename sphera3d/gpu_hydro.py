@@ -98,11 +98,26 @@ extern "C" __global__ void hyd_open_flux(const double* R, const double* VZ, doub
     MF[c] = R[ib] * vb * (vb > 0.0 ? damp : 1.0);
 }
 
+// (rho, e) at the pressure Pw of gas (r0, e0, p0) compressed at constant entropy (hydro._isentropic_rho)
+__device__ double isentropic_rho(double Pw, double r0, double e0, double p0, double g1, double* eg, EOS_ARGS)
+{
+    double q = 1.0 / fmin(fmax(g1, 1.05), 2.0);
+    double a = p0 / r0;
+    double r = r0 * pow(Pw / p0, q);
+    for (int it = 0; it < 8; ++it) {
+        double e = e0 + 0.5 * (a + Pw / r) * log(r / r0), p;
+        eos_pg(r, e, EOS_PASS, &p, 0);
+        r = r * pow(Pw / p, q);
+    }
+    *eg = e0 + 0.5 * (a + Pw / r) * log(r / r0);
+    return r;
+}
+
 // open bottom, pass 2 (after the layer sums of MF: sums[0] = sum of the positive MF, sums[1] = minus the sum of the
 // negative), one thread per column: the ghost mass flux mg = MF x the scale of its direction (both directions
 // scaled to the smaller total: zero net flux, no column changes direction, nothing amplified; hydro.open_flux_scale),
 // and the ghost layers: total pressure P + mg^2 / rho_g = P_bot (2 passes), inflows on the adiabat and at rest
-// horizontally, outflows with the bottom cell's e, v_x, v_y; v_z = mg / rho_g
+// horizontally, outflows on the bottom cell's own adiabat with its v_x, v_y; v_z = mg / rho_g
 extern "C" __global__ void hyd_open_bottom(double* R, double* VX, double* VY, double* VZ, double* EE, const double* MF,
                                            const double* sums, const double* Pbot, const double* ein,
                                            const double* adl, const double* ade, int nad, int nx, int ny, EOS_ARGS)
@@ -118,16 +133,20 @@ extern "C" __global__ void hyd_open_bottom(double* R, double* VX, double* VY, do
     double mt = fmin(mp, mn);
     double f = MF[c] > 0.0 ? (ok ? mt / mp : 0.0) : (ok ? mt / mn : 0.0);
     double mg = MF[c] * f;
+    double pb, g1b;
+    eos_pg(rb, eb, EOS_PASS, &pb, &g1b);
+    double ro = rb, eo = eb, po = pb, Pw = pb;           // outflow state one level up (its adiabat is followed down)
     for (int m = 1; m <= NG; ++m) {
         long long i = (long long)(NG - m) * pl + c;
         double Pb = Pbot[NG - m];
         double eg = eb, rg = rb;
         for (int pass = 0; pass < 2; ++pass) {
-            double Pw = fmax(Pb - mg * mg / rg, 0.5 * Pb);
-            if (!inflow) { eg = eb; rg = hse_rho(Pw, 0.0, eb, rg, EOS_PASS); }
+            Pw = fmax(Pb - mg * mg / rg, 0.5 * Pb);
+            if (!inflow) rg = isentropic_rho(Pw, ro, eo, po, g1b, &eg, EOS_PASS);
             else if (nad > 0) rg = adiabat_rho(Pw, rg, adl, ade, nad, &eg, EOS_PASS);
             else { eg = ein[NG - m]; rg = hse_rho(Pw, 0.0, eg, rg, EOS_PASS); }
         }
+        ro = rg; eo = eg; po = Pw;
         R[i] = rg; EE[i] = eg;
         VX[i] = inflow ? 0.0 : VX[ib];
         VY[i] = inflow ? 0.0 : VY[ib];

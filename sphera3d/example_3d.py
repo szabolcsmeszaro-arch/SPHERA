@@ -33,9 +33,9 @@ from sphera3d import MM, RunConfig, run_3d  # noqa: E402
 def main() -> None:
     """Configure the star, the box and the output, and run one 3D model."""
     # Stellar parameters (they also set the 1D SPHERA reference model used for the opacity binning and start)
-    teff = 4286                  # Effective temperature [K]
-    logg = 1.66                    # Surface gravity log10(g [cm/s^2]) at tau_Ross = 1
-    m_h = -0.52                     # Overall metallicity [M/H] [dex]
+    teff = 3000                  # Effective temperature [K]
+    logg = 5.5                    # Surface gravity log10(g [cm/s^2]) at tau_Ross = 1
+    m_h = 0.0                     # Overall metallicity [M/H] [dex]
     alpha_m = 0.0                  # Alpha-element enhancement [alpha/M] [dex]
     c_m = 0.0                      # Carbon abundance offset [C/M] [dex]
     o_m = None                     # Optional oxygen [O/M] [dex] (None = follows [alpha/M])
@@ -95,7 +95,7 @@ def main() -> None:
     # log tau_Ross = -8 of the 1D model (continued above its top), so the 3D model covers log tau -6.9
     # (the run prints H_p and the resulting box; Arcturus: ~2600 Mm wide). Very extended stars (H_p not small
     # compared with the radius, e.g. logg < ~0.5) get a box limited to 0.5 R wide and 0.25 R deep, with a warning.
-    nx, ny, nz = 128, 128, 128        # Number of cells in x, y, z. nz > 64: the extra vertical cells first refine the
+    nx, ny, nz = 64, 64, 64        # Number of cells in x, y, z. nz > 64: the extra vertical cells first refine the
                                    # layers above the surface at the same surface cell (time step; ~1.5x cost at
                                    # nz 96: the Sun's cells at +5 H_p 0.52 -> 0.16 H_p, uniform 0.094 H_p at nz 128),
                                    # then the whole grid
@@ -137,7 +137,8 @@ def main() -> None:
     bottom_boundary = "open"       # "open" (default: inflows on the adiabat, total pressure held, zero net mass flux;
                                    # no heating layer) or "closed" (wall + heating layer)
     perturbation_kms = 3.0         # rms of the random initial vertical-velocity seed [km/s] (larger: convection starts
-                                   # sooner, so the start-up dip of Teff is shallower and shorter)
+                                   # sooner, so the start-up dip of Teff is shallower and shorter); in cool dwarfs
+                                   # it is limited automatically to the (slower) speed of the star's own convection
     seed = 12345                   # Random seed of the initial perturbation
 
     # Bottom entropy: the specific entropy [erg/g/K] of the deep adiabat fed in at the bottom of the box.
@@ -196,7 +197,7 @@ def main() -> None:
     relax_teff_tol = 0.002         # Teff steady: no trend beyond 2 sigma or this x Teff
     relax_flux_tol = 0.05          # Total energy flux constant with depth within this fraction
     relax_frame_stride = 1         # Relaxation pages with every n-th frame (0 = none)
-    run_name = "Arcturus"            # Output folder name: <output_dir>/<run_name>/
+    run_name = "Red dwarf"            # Output folder name: <output_dir>/<run_name>/
     continue_run = False           # True:  continue the run in this folder from its last snapshot, if that was made with
                                    #        the parameters set here (star, composition, opacities, box, grid, radiative
                                    #        transfer, hydro scheme; run length, relaxation test, frames and plots may
@@ -221,7 +222,7 @@ def main() -> None:
     plots = {
         "frames": True,              # png/frame_*.png + <run_name>.mp4: surface intensity, T slice, Teff history
         "relax1": False,              # png_relax1/relax1_*.png + _relax1.mp4: relaxation page 1, time series
-        "relax2": False,              # png_relax2/relax2_*.png + _relax2.mp4: page 2, flux, structure, entropy (star in
+        "relax2": True,              # png_relax2/relax2_*.png + _relax2.mp4: page 2, flux, structure, entropy (star in
                                      # a box: the relaxation criteria)
         "relax3": True,              # png_relax3/relax3_*.png + _relax3.mp4: page 3, the relaxation criteria (box in a
                                      # star only)

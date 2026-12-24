@@ -209,6 +209,11 @@ extern "C" __global__ void w5_flux_z(const double* R, const double* VX, const do
         return;
     }
     w5_state_z(W, g, dz, k, N, pl, c, +1, ef, WL, CP, DP, CM, DM);
+    if (k == NG - 1) {          // open bottom: the ghost's gas on its adiabat at the face pressure (hydro_weno.py)
+        double rf = R[i] * pow(WL[4] / P[i], P[i] / (C2[i] * R[i]));
+        WL[5] = EE[i] + 0.5 * (P[i] / R[i] + WL[4] / rf) * log(rf / R[i]);
+        WL[0] = rf;
+    }
     double out[5];
     w5_face(WL, WR, cface(C2[i], WL, P[i] / R[i]), cface(C2[i + pl], WR, P[i + pl] / R[i + pl]), 2, out);
     for (int n = 0; n < 5; ++n) F[n * ntot + i] = out[n];

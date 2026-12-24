@@ -257,8 +257,12 @@ class Hydro3D:
         * inflows (v_z > 0 in the bottom cell) on the inflow adiabat at that pressure: P(rho, e_ad(rho)) = P_want
           solved for rho by Newton's method in log rho (_adiabat_rho; before 2026-12-21 two fixed-point passes
           rho <- HSE(P_want, e), e <- e_ad(rho), which contract only by Gamma - 1 ~ 2/3 per pass and left the
-          inflow off the adiabat, the more so after a re-centring changed P_bot), at rest horizontally; outflows keep
-          the bottom cell's e, v_x, v_y;
+          inflow off the adiabat, the more so after a re-centring changed P_bot), at rest horizontally; outflows on
+          their own adiabat: the bottom cell's gas compressed at constant entropy (_isentropic_rho: de = P / rho^2 drho)
+          to the ghost pressure, with its v_x, v_y. (Until 2026-12-24 the ghosts of outflows kept the bottom cell's e:
+          gas of much lower entropy than the outflow. The reconstructed energy at the bottom face was then too low,
+          the outflows took too little energy out of the box, and the bottom layer overheated: ~100 times the star's
+          flux in a red dwarf (3000 K, log g 5.5), whose slow, dense convection needs only tiny enthalpy differences.);
         * mass flux continued, not velocity: m = (rho v_z) of the bottom cell (x OPEN_INFLOW_DAMP for inflows); the
           inflows and the outflows are then scaled separately to the mean of their totals, so the net mass flux
           through the bottom is zero and every column keeps its direction (subtracting the layer mean, as before
@@ -270,6 +274,8 @@ class Hydro3D:
         kb = NG
         rb, vb, eb = rho[kb], vz[kb], e[kb]
         inflow = vb > 0.0
+        _, pb, g1b = self.eos.lookup(xp, rb, eb)
+        r_o, e_o, p_o = rb, eb, pb                      # outflow state one level up (the adiabat is followed down)
         mflux = rb * vb * xp.where(inflow, OPEN_INFLOW_DAMP, 1.0)
         mg = mflux * open_flux_scale(xp, mflux)
         for m in range(1, NG + 1):
@@ -281,7 +287,7 @@ class Hydro3D:
             r_g = rb
             for _ in range(2):
                 P_want = xp.maximum(Pb - mg * mg / r_g, 0.5 * Pb)
-                r_out = self._hse_rho(P_want, 0.0, eb, r_g)
+                r_out, e_out = self._isentropic_rho(P_want, r_o, e_o, p_o, g1b)
                 if self.ad_lr is not None:
                     r_in, e_inf = self._adiabat_rho(P_want, r_g)
                 else:
@@ -289,10 +295,26 @@ class Hydro3D:
                     r_in = self._hse_rho(P_want, 0.0, e_inf, r_g)
                 r_g = xp.where(inflow, r_in, r_out)
             rho[k] = r_g
-            e[k] = xp.where(inflow, e_inf, eb)
+            e[k] = xp.where(inflow, e_inf, e_out)
+            r_o, e_o, p_o = r_out, e_out, P_want
             vz[k] = mg / r_g
             vx[k] = xp.where(inflow, 0.0, vx[kb])
             vy[k] = xp.where(inflow, 0.0, vy[kb])
+
+    ISENTROPIC_ITER = 8
+
+    def _isentropic_rho(self, P_want, r0, e0, p0, g1):
+        """(rho, e) at the pressure P_want of gas (r0, e0, p0) compressed at constant entropy: de = P / rho^2 drho
+        integrated by the trapezoidal rule in ln rho, rho <- rho (P_want / P)^(1 / Gamma_1) until P(rho, e) = P_want.
+        Same operations as the GPU / Numba kernels (isentropic_rho)."""
+        xp = self.xp
+        q = 1.0 / xp.clip(g1, 1.05, 2.0)
+        a = p0 / r0
+        r = r0 * (P_want / p0) ** q
+        for _ in range(self.ISENTROPIC_ITER):
+            e = e0 + 0.5 * (a + P_want / r) * xp.log(r / r0)
+            r = r * (P_want / self.eos.lookup(xp, r, e)[1]) ** q
+        return r, e0 + 0.5 * (a + P_want / r) * xp.log(r / r0)
 
     ADIABAT_NEWTON_ITER = 6
     ADIABAT_DLR = 1.0e-3            # step of the numerical derivative d ln P / d log10 rho along the adiabat

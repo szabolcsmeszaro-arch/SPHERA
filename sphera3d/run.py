@@ -16,7 +16,7 @@ from .backend import get_backend, release_memory, sim_time_str, to_numpy, total_
 from .config import MM, RT_GEOMETRY_AUTO_LOGG, RunConfig, make_z_grid
 from .eos_table import build_eos_table
 from .hydro import NG, RHO_FLOOR_REL, Hydro3D
-from .initial import _adiabatic_extension, adiabat_e_of_rho, build_initial_stratification, top_extension, velocity_seed
+from .initial import _adiabatic_extension, adiabat_e_of_rho, build_initial_stratification, seed_velocity_limit, top_extension, velocity_seed
 from .opacity_bins import build_binned_opacities, build_reference_model
 from .restart import check_grid, find_continuation, save_snapshot, snapshot_params
 from .scaling import choose_model_type, resolve_setup, table_ranges
@@ -354,8 +354,14 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
             shape3 = (cfg.nz, cfg.nx, cfg.ny)
             rho0 = np.broadcast_to(init["rho"][sl][:, None, None], shape3)
             e0 = np.broadcast_to(init["e"][sl][:, None, None], shape3)
+            v_lim = seed_velocity_limit(cfg.teff, init["rho"][sl])      # no faster than the star's convection
             vz0 = velocity_seed(cfg.nx, cfg.ny, cfg.nz, z, cfg.perturbation_kms * 1e5, cfg.seed,
-                                z_full=sint["seed_z_full"], z_zero=sint["seed_z_zero"])
+                                z_full=sint["seed_z_full"], z_zero=sint["seed_z_zero"], v_max=v_lim)
+            v_surf = float(np.interp(0.0, z, v_lim)) / 1e5
+            if float(v_lim[0]) / 1e5 < cfg.perturbation_kms:
+                print(f"[3D] Starting velocities: rms {min(cfg.perturbation_kms, v_surf):.3g} km/s near the surface, "
+                      f"{float(v_lim[0]) / 1e5:.3g} km/s at the bottom (perturbation_kms = {cfg.perturbation_kms:g}, "
+                      "limited to the speed of the star's convection)")
             zeros = np.zeros(shape3)
             hydro.set_state(xp.asarray(rho0), xp.asarray(zeros), xp.asarray(zeros), xp.asarray(vz0), xp.asarray(e0))
             Hp = scale["Hp_cm"]

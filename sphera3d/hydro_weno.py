@@ -247,6 +247,17 @@ def _euler_stage(h, dt, Q_rad):
         WLz.append(L)
         WRz.append(R)
     W1L = [rho, vx, vy, vz, P_top1, e]                            # first-order states (hydrostatic pressure)
+    if h.bottom == "open":
+        # upper face of the last ghost cell (inflows; no five-cell stencil): the ghost's gas on its own adiabat at the
+        # face pressure. (Until 2026-12-24 the ghost centre's rho and e with the face pressure: enthalpy too high by
+        # P / rho (d ln rho)^2 / 2, half a cell of depth, up to ~20 times the flux of a red dwarf.)
+        kf = NG - 1
+        r_f = rho[kf] * (P_top1[kf] / P[kf]) ** (1.0 / g1[kf])
+        e_f = e[kf] + 0.5 * (pr[kf] + P_top1[kf] / r_f) * xp.log(r_f / rho[kf])
+        W1L[0], W1L[5] = rho.copy(), e.copy()
+        for n, v in ((0, r_f), (5, e_f)):
+            W1L[n][kf] = v
+            WLz[n][kf] = v
     W1R = [rho, vx, vy, vz, P + half, e]
     WLz = _fallback(xp, WLz, W1L, ef, rho, P)
     WRz = _fallback(xp, WRz, W1R, ef, rho, P)

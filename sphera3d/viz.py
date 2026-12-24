@@ -1,6 +1,7 @@
 """PNG frames of the 3D model's evolution and their assembly into an MP4 video."""
 
 import glob
+import io
 import os
 import queue
 import re
@@ -73,6 +74,20 @@ def _canvas(width_px: int, height_px: int, facecolor: Optional[str] = None):
     kw = {"facecolor": facecolor} if facecolor is not None else {}
     fig = plt.figure(figsize=(width_px / dpi, height_px / dpi), dpi=dpi, **kw)
     return fig, dpi
+
+
+def _save_png(fig, path: str, dpi: float, facecolor: str) -> None:
+    """fig.savefig as a PNG without the transparency channel (RGB; the figures are opaque, so nothing is lost: ~6%
+    smaller files, written faster). matplotlib itself always writes RGBA."""
+    from PIL import Image
+
+    buf = io.BytesIO()
+    fig.savefig(buf, format="rgba", dpi=dpi, facecolor=facecolor)            # the pixels savefig would write as PNG
+    w, h = (int(v) for v in fig.get_size_inches() * dpi)                     # truncated, as matplotlib's canvas
+    if buf.getbuffer().nbytes != 4 * w * h:
+        w, h = (int(round(v)) for v in fig.get_size_inches() * dpi)
+    Image.frombuffer("RGBA", (w, h), buf.getvalue(), "raw", "RGBA", 0, 1).convert("RGB").save(
+        path, format="PNG", dpi=(dpi, dpi))
 
 
 def _axes(fig, left: float, bottom: float, width: float, height: float):
@@ -293,7 +308,7 @@ def render_temperature_slice_frame(path: str, x_mm: np.ndarray, z_mm: np.ndarray
     ax.set_xlim(float(x_mm[0]), float(x_mm[-1]))
     ax.set_ylim(float(z_mm[0]), float(z_mm[-1]))
     ax.set_axis_off()
-    fig.savefig(path, dpi=dpi, facecolor="black")
+    _save_png(fig, path, dpi=dpi, facecolor="black")
     plt.close(fig)
 
 
@@ -407,7 +422,7 @@ def _render_frame(path: str, t: float, x_mm: np.ndarray, y_mm: np.ndarray, z_mm:
 
     _title(fig, title, t, t_unit_s, t_unit, float(teff_arr[-1]) if len(teff_arr) else float("nan"),
            teff_nominal, subtitle, dark=True)
-    fig.savefig(path, dpi=dpi, facecolor=th["bg"])
+    _save_png(fig, path, dpi=dpi, facecolor=th["bg"])
     plt.close(fig)
 
 
@@ -493,7 +508,7 @@ def _render_frame_global(path: str, t: float, c_r1: np.ndarray, I_z: np.ndarray,
 
     _title(fig, title, t, t_unit_s, t_unit, float(teff_arr[-1]) if len(teff_arr) else float("nan"),
            teff_nominal, subtitle, dark=True)
-    fig.savefig(path, dpi=dpi, facecolor=th["bg"])
+    _save_png(fig, path, dpi=dpi, facecolor=th["bg"])
     plt.close(fig)
 
 

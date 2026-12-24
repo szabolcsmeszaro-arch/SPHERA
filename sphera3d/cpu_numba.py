@@ -221,6 +221,18 @@ if _HAVE_NUMBA:
             lr = min(max(lr + min(max(-(math.log(P0) - lPw) / d, -0.3), 0.3), a_lo), a_hi)
         return 10.0 ** lr, _interp1(lr, adl, ade)
 
+    @ijit
+    def _isentropic_rho(Pw, r0, e0, p0, g1, tlP, x0, dxi, y0, dyi, e_off, nxe, nye):
+        """(rho, e) at the pressure Pw of gas (r0, e0, p0) compressed at constant entropy (Hydro3D._isentropic_rho,
+        same operations)."""
+        q = 1.0 / min(max(g1, 1.05), 2.0)
+        a = p0 / r0
+        r = r0 * (Pw / p0) ** q
+        for _ in range(8):
+            e = e0 + 0.5 * (a + Pw / r) * math.log(r / r0)
+            r = r * (Pw / _eos_p(r, e, tlP, x0, dxi, y0, dyi, e_off, nxe, nye)) ** q
+        return r, e0 + 0.5 * (a + Pw / r) * math.log(r / r0)
+
     @pjit
     def k_open_flux(W, MF, damp, nx, ny):
         """Open bottom, pass 1 (gpu_hydro 'hyd_open_flux'): the columns' continued mass flux MF (x damp for
@@ -232,11 +244,11 @@ if _HAVE_NUMBA:
             MF[c] = W[0, ib] * vb * (damp if vb > 0.0 else 1.0)
 
     @pjit
-    def k_open_bottom(W, MF, mp, mn, Pbot, ein, adl, ade, nad, nx, ny, tlP, x0, dxi, y0, dyi, e_off, nxe, nye):
+    def k_open_bottom(W, MF, mp, mn, Pbot, ein, adl, ade, nad, nx, ny, tlP, tG, x0, dxi, y0, dyi, e_off, nxe, nye):
         """Open bottom, pass 2 (gpu_hydro 'hyd_open_bottom' = hydro.open_bottom_ghosts): ghost mass flux mg = MF x
         the scale of its direction (both scaled to the smaller of the totals mp, mn: zero net flux, nothing
         amplified), ghost density and e (total pressure P + mg^2 / rho_g = P_bot, 2 passes; inflows on the
-        adiabat), v_x, v_y, v_z = mg / rho_g."""
+        adiabat, outflows on the bottom cell's own adiabat), v_x, v_y, v_z = mg / rho_g."""
         pl = nx * ny
         ok = (mp > 0.0) and (mn > 0.0)
         mt = min(mp, mn)
@@ -249,6 +261,10 @@ if _HAVE_NUMBA:
             eb = W[5, ib]
             inflow = vb > 0.0
             mg = MF[c] * (fa if MF[c] > 0.0 else fb)
+            pb, g1b = _eos_pg(rb, eb, tlP, tG, x0, dxi, y0, dyi, e_off, nxe, nye)
+            ro = rb
+            eo = eb
+            po = pb
             for m in range(1, NG + 1):
                 i = (NG - m) * pl + c
                 Pb = Pbot[NG - m]
@@ -257,13 +273,15 @@ if _HAVE_NUMBA:
                 for _ in range(2):
                     Pw = max(Pb - mg * mg / rg, 0.5 * Pb)
                     if not inflow:
-                        eg = eb
-                        rg = _hse_rho(Pw, 0.0, eb, rg, tlP, x0, dxi, y0, dyi, e_off, nxe, nye)
+                        rg, eg = _isentropic_rho(Pw, ro, eo, po, g1b, tlP, x0, dxi, y0, dyi, e_off, nxe, nye)
                     elif nad > 0:
                         rg, eg = _adiabat_rho(Pw, rg, adl, ade, tlP, x0, dxi, y0, dyi, e_off, nxe, nye)
                     else:
                         eg = ein[NG - m]
                         rg = _hse_rho(Pw, 0.0, eg, rg, tlP, x0, dxi, y0, dyi, e_off, nxe, nye)
+                ro = rg
+                eo = eg
+                po = Pw
                 W[0, i] = rg
                 W[5, i] = eg
                 W[1, i] = 0.0 if inflow else W[1, ib]
@@ -701,6 +719,10 @@ if _HAVE_NUMBA:
                     F[4, i] = 0.0
                     continue
                 _w5_state_z(W, g, dz, k, N, pl, c, 1, ef, WL, CP, DP, CM, DM)
+                if k == NG - 1:                    # open bottom: the ghost's gas on its adiabat at the face pressure
+                    rf = W[0, i] * (WL[4] / W[4, i]) ** (W[4, i] / (C2[i] * W[0, i]))       # (hydro_weno.py)
+                    WL[5] = W[5, i] + 0.5 * (W[4, i] / W[0, i] + WL[4] / rf) * math.log(rf / W[0, i])
+                    WL[0] = rf
                 o0, o1, o2, o3, o4 = _face(WL, WR, _cface(C2[i], WL, W[4, i] / W[0, i]),
                                            _cface(C2[i + pl], WR, W[4, i + pl] / W[0, i + pl]), 2, True)
                 F[0, i] = o0
@@ -2001,7 +2023,7 @@ class CpuHydro:
         if h.bottom == "open":                  # open bottom (= hydro.open_bottom_ghosts, gpu_hydro 'hyd_open_bottom')
             k_open_flux(self.W, self.MF, self.ob_damp, h.nx, h.ny)
             k_open_bottom(self.W, self.MF, float(np.sum(np.maximum(self.MF, 0.0))), float(-np.sum(np.minimum(self.MF, 0.0))),
-                          *self.ob_args, h.nx, h.ny, self.tlP, *self.ea)
+                          *self.ob_args, h.nx, h.ny, self.tlP, self.tG, *self.ea)
         k_eos_pc2(self.W, self.C2, self.tlP, self.tG, *self.ea)
 
     def step(self, dt, Q_rad):

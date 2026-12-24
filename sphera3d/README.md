@@ -132,6 +132,8 @@ Every run writes into `<out_root>/<run_name>/` (default `sphera3d/runs/<run_name
 | `summary.json` | Machine-readable run summary ($T_\mathrm{eff}$, fluxes, scaling, re-centring log, relaxation status, paths, full config) |
 | `run.log` | Complete mirrored stdout log |
 
+All PNG images are plain RGB without a transparency channel (since 2026-12-24; before RGBA): the same pixels in ~6% smaller files. Runs that mix both kinds (continued runs) can be made into one video.
+
 ### Shared Cache (`sphera3d/cache/`)
 
 Expensive microphysics tables are built once and shared across all runs with matching stellar parameters, abundances, molecules, and bin definitions:
@@ -254,7 +256,8 @@ where $E = \rho(e + \tfrac{1}{2}|\mathbf{v}|^2)$.
 * **Top ($z_\mathrm{top}$):** Open for outflows ($v_z > 0$: velocities copied) and closed/reflecting for inflows ($v_z \le 0$: $v_z$ mirrored; cf. Chen et al. 2023), with ghost densities set in discrete hydrostatic equilibrium at the top cell's $e$.
 * **Bottom, `"open"` (default):** Inflow/outflow boundary with no artificial heating layer:
   * **Inflows ($v_z > 0$):** Enter on the prescribed deep adiabat $s = s_\mathrm{bottom}$ with $v_x = v_y = 0$; $(\rho_g, e_g)$ is solved directly on the tabulated adiabat via 6 Newton iterations so that total pressure $P_g + m_g^2/\rho_g = P_\mathrm{bot}$ matches the held boundary total pressure.
-  * **Outflows ($v_z \le 0$):** Leave freely, keeping the bottom cell's $(e, v_x, v_y)$ and setting $\rho_g$ in discrete equilibrium with $P_\mathrm{bot} - m_g^2/\rho_g$.
+  * **Outflows ($v_z \le 0$):** Leave freely with the bottom cell's $(v_x, v_y)$, on their own adiabat: $(\rho_g, e_g)$ is the bottom cell's gas compressed at constant entropy ($de = P/\rho^2\,d\rho$) to $P_\mathrm{bot} - m_g^2/\rho_g$. (Until 2026-12-24 $e_g$ was the bottom cell's $e$: outflows took too little energy out of the box, which overheated the bottom of dense, slowly convecting stars, e.g. ~100 $\sigma T_\mathrm{eff}^4$ in a 3000 K, $\log g = 5.5$ dwarf; the Sun hardly changes.)
+  * **Boundary face (`"weno5"`):** The inflowing gas is taken from the ghost centre to the face along its adiabat (not with the ghost centre's $\rho$ and $e$), so gas of one entropy flowing in and out carries no net enthalpy.
   * **Zero net mass flux:** Vertical mass flux $m = \rho v_z$ is continued into the ghosts (damped by `OPEN_INFLOW_DAMP = 0.9` on inflows), and the total upward and downward fluxes are each scaled to the **smaller** of the two totals (`open_flux_scale`), guaranteeing exact zero net mass flux without flipping column directions or amplifying weak inflows.
   * Implemented identically in fused CUDA (`gpu_hydro.py`), multi-threaded Numba (`cpu_numba.py`), and array (`hydro.py`) paths.
 * **Bottom, `"closed"`:** Solid reflective wall (zero mass/energy flux, reflective wall pressure $p - \rho c u + \rho u^2\mathbf{1}_{u<0}$) plus a bottom heating layer of thickness `bottom_relax_depth` (default $0.4\text{ Mm}$ scaled) that relaxes $e$ toward the deep adiabat on timescale `bottom_relax_time` (default $60\text{ s}$ scaled).
@@ -269,6 +272,8 @@ In a surface convection box, the emergent bolometric flux (and hence $T_\mathrm{
 
 * **`s_bottom = None` (default):** The 1D SPHERA reference model (which ends at $\log_{10}\tau_\mathrm{Ross} = 2$) is continued downward to $z_\mathrm{bottom}$ using SPHERA's Henyey mixing-length theory (`initial.mlt_extension`) with Rosseland opacity from the opacity bins and mixing length $\alpha_\mathrm{MLT}$. By default `alpha_mlt = "magic2015"` (the Stagger 3D-calibrated $s_\mathrm{bot}$ formula of Magic, Weiss & Asplund 2015: $\alpha \approx 1.975$ for the Sun, $1.85$ for Arcturus; `"magic2015_ds"` or a numeric float are also supported, and `bottom_mlt_alpha` can override the continuation independently). The resulting deep entropy at $z_\mathrm{bottom}$ becomes the inflow adiabat.
 * **`s_bottom = <float>` [erg g⁻¹ K⁻¹]:** Explicitly sets the inflow adiabat entropy. The emergent $T_\mathrm{eff}$ is then a pure 3D prediction for $(s_\mathrm{bottom}, \log g, \text{composition})$. (If the resulting $T_\mathrm{eff}$ differs significantly from the nominal `teff`, re-run with `teff` updated so the opacity bins match.) For a solar box, $T_\mathrm{eff}$ shifts by roughly $\pm 100\text{ K}$ per $\pm 1\%$ in $s_\mathrm{bottom}$.
+
+**Starting model on the grid.** The start is in the *discrete* hydrostatic equilibrium of the cells, whose pressure at depth exceeds the 1D model's at the same height. Below the photosphere the cells therefore take the 1D model + continuation as $T(P)$, not $T(z)$, which keeps its entropy: the default inflow entropy does not depend on the grid. (Until 2026-12-24 it was $T(z)$, which lowered the inflow entropy on coarse grids; a 3000 K, $\log g = 5.5$ dwarf: 9.018e8 erg/g/K on every grid now, before 9.015e8 / 9.007e8 / 8.973e8 with 192 / 96 / 48 levels, against an entropy jump of ~3e6.)
 
 **Matching $T_\mathrm{eff}$ (`match_teff = True`, default off; `teff_match.py`).** Corrects the bottom entropy, starting from `s_bottom` or its default, until the mean 3D $T_\mathrm{eff}$ is within `match_teff_tol` (10 K) of the input `teff`. Box-in-a-star only; needs `run_until_relaxed = True`:
 
@@ -473,7 +478,7 @@ All parameters live on `sphera3d.RunConfig` (`sphera3d/config.py`). Defaults bel
 | `recenter_photosphere` | `True` | Periodically shift box vertically to keep $\langle z(\tau_\mathrm{Ross}=1)\rangle \approx 0$ |
 | `recenter_tol`, `recenter_every` | `0.5`, `None` | Re-centring trigger [$H_p$] and check interval [s] (`None` = `t_run / 12`) |
 | `radial_damping_time` | `None` | Damping time [s] for $\langle v_z \rangle$ (`None` = `300 s` scaled; `0` = off) |
-| `perturbation_kms`, `seed` | `2.0`, `12345` | Initial random vertical velocity perturbation [km s⁻¹] and RNG seed |
+| `perturbation_kms`, `seed` | `2.0`, `12345` | Initial random vertical velocity perturbation (rms) [km s⁻¹] and RNG seed. Box-in-a-star: limited in every layer to $1.6\,(\sigma T_\mathrm{eff}^4/\rho)^{1/3}$, the speed of the star's own convection (cool dwarfs: well below 1 km s⁻¹; no effect on the Sun with the default value, or on giants) |
 
 ### Global Star-in-a-Box Parameters
 

@@ -1049,7 +1049,7 @@ def render_relax_page(path: str, page: int, d: dict, t: float, title: str, width
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    from .viz import _canvas, _rc_theme, _title
+    from .viz import _canvas, _rc_theme, _save_png, _title
 
     with plt.rc_context(_rc_theme(dark=False, font_size=11.0)):
         fig, dpi = _canvas(width, height, facecolor=_RX_BG)
@@ -1304,5 +1304,5 @@ def render_relax_page(path: str, page: int, d: dict, t: float, title: str, width
 
         _title(fig, f"{title}   Relaxation {page}/{n_pages}: {name}", t, t_unit_s, t_unit, teff_now, d["teff_in"],
                subtitle, dark=False)
-        fig.savefig(path, dpi=dpi, facecolor=_RX_BG)
+        _save_png(fig, path, dpi=dpi, facecolor=_RX_BG)
         plt.close(fig)

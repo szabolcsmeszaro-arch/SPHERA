@@ -219,7 +219,8 @@ class RunConfig:
     # steady state; False = the former Q / (1 + dt lambda), whose steady state radiates (1 + dt lambda) x more than the
     # flow supplies where the gas radiates faster than the time step (dt lambda > 1, e.g. giant photospheres)
     rad_energy_conserving: bool = True
-    perturbation_kms: float = 2.0   # rms of the random initial vertical-velocity seed [km/s] (1.0 before 2026-12-20)
+    perturbation_kms: float = 2.0   # rms of the random initial vertical-velocity seed [km/s] (1.0 before 2026-12-20);
+                                    # box: per layer at most 1.6 (sigma Teff^4 / rho)^(1/3) (initial.seed_velocity_limit)
     seed: int = 12345
 
     # ---- run control and output

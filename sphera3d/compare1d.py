@@ -138,6 +138,7 @@ def plot_structure_comparison(path: str, cfg, ref, avg: dict, eos, teff_3d: floa
     # pressure); until 2026-12-21 (P + P_turb) / g(r) with the local g, ~15-30% too small in extended stars, where g
     # falls outwards
     from .export1d import column_mass
+    from .viz import _save_png
     rhox3 = column_mass(10.0 ** lt3, P3 + np.asarray(avg["P_turb"], dtype=np.float64), g3,
                         np.asarray(avg["kap"], dtype=np.float64))
 
@@ -310,7 +311,7 @@ def plot_structure_comparison(path: str, cfg, ref, avg: dict, eos, teff_3d: floa
             fig.text(0.5, 0.912 - k * 0.027, s, ha="center", va="top", fontsize=10.0, color="#4A5568")
 
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        fig.savefig(path, dpi=150, facecolor="#FFFFFF")
+        _save_png(fig, path, dpi=150, facecolor="#FFFFFF")
         plt.close(fig)
     return path
 

@@ -5,7 +5,11 @@ The interior below the 1D model (which ends at log tau_Ross = 2) is by default i
 (mlt_extension: the superadiabatic layers below the photosphere down to the deep adiabat, for dwarfs and giants
 alike), whose entropy at the bottom of the box is the inflow entropy kept by the bottom heating layer. With
 ``s_bottom`` it is the adiabat of the chosen specific entropy [erg/g/K] (from the EOS table's entropy), joined to the
-1D model at the 1D model's deepest point."""
+1D model at the 1D model's deepest point.
+
+Below the photosphere the model is taken as a function of pressure, T(P), not of height: the pressure of the discrete
+equilibrium of coarse cells exceeds the 1D model's at the same height, and gas at the 1D model's T(z) but a higher
+pressure has a lower entropy (_curve_e_of_P)."""
 
 import math
 from typing import Dict, Optional
@@ -118,6 +122,20 @@ def top_extension(ref, g_of_z, z_top: float, n: int = 200):
     return z, np.full(len(z), T0), P, P * (r0 / P0)
 
 
+def _curve_e_of_P(eos_solver, T_deep_first, lP_deep_first, dlP: float = 0.005):
+    """(log10 P, e) along the T(P) relation of the 1D model + its continuation (points given bottom first), on a fine
+    log P grid with e from the SPHERA EOS: monotone cubic interpolation of ln T in log10 P (linear interpolation
+    between the 1D model's levels would change the entropy by several 1e5 erg/g/K)."""
+    from scipy.interpolate import PchipInterpolator
+
+    lP, lT = np.asarray(lP_deep_first, dtype=np.float64)[::-1], np.log(np.asarray(T_deep_first, dtype=np.float64))[::-1]
+    keep = np.concatenate([[True], lP[1:] > np.maximum.accumulate(lP)[:-1] + 1.0e-9])      # strictly increasing
+    lP, lT = lP[keep], lT[keep]
+    x = np.linspace(lP[0], lP[-1], max(int(math.ceil((lP[-1] - lP[0]) / dlP)), 1) + 1)
+    sts = eos_solver.solve_batch(np.exp(PchipInterpolator(lP, lT)(x)), 10.0 ** x, with_thermo=False, raise_on_fail=False)
+    return x, np.array([s.u_spec for s in sts])
+
+
 def build_initial_stratification(ref, eos_solver, eos_tab, z_centers, dz_cells, g_of_z,
                                  s_bottom: Optional[float] = None, ext_step: float = 5.0e5,
                                  mlt_opa=None, alpha_mlt: Optional[float] = None) -> Dict[str, np.ndarray]:
@@ -149,7 +167,8 @@ def build_initial_stratification(ref, eos_solver, eos_tab, z_centers, dz_cells, 
     T_t = np.interp(zg, z_all, T_all)
     lP_t = np.interp(zg, z_all, lP_all)
 
-    # target T(z); e from the SPHERA EOS at (T, P_target); then rho from discrete HSE with the *table* pressure
+    # target T(z); e from the SPHERA EOS at (T, P_target); then rho from discrete HSE with the *table* pressure; below
+    # the anchor e is that of the same model at the discrete pressure, e(P), which keeps its entropy (see above)
     sts = eos_solver.solve_batch(T_t, 10.0 ** lP_t, with_thermo=False, raise_on_fail=False)
     e = np.array([s.u_spec for s in sts])
     rho0 = np.array([s.rho for s in sts])
@@ -181,12 +200,12 @@ def build_initial_stratification(ref, eos_solver, eos_tab, z_centers, dz_cells, 
         _, pp, _ = eos_tab.lookup(np, np.array([r]), np.array([ee]))
         return float(pp[0])
 
-    def solve_rho(target_fn, e_k, r_guess):
+    def solve_rho(target_fn, e_k, r_guess, on_adiabat=False):
         """Bisection in log rho on f(r) = p_tab(r, e(r)) - target_fn(r) (monotonic increasing); e_k is a number or
-        a function of rho (on the chosen adiabat)."""
+        a function of rho (``on_adiabat``: the chosen adiabat)."""
         e_fn = e_k if callable(e_k) else (lambda r: e_k)
         lo, hi = np.log10(r_guess) - 2.0, np.log10(r_guess) + 2.0
-        if callable(e_k):          # on the adiabat: stay inside its density range (e_adiabat raises outside it; the
+        if on_adiabat:             # on the adiabat: stay inside its density range (e_adiabat raises outside it; the
             lo, hi = max(lo, float(lr_ad[0])), min(hi, float(lr_ad[-1]))   # bracket probed beyond, until 2026-12-21)
         for _ in range(80):
             mid = 0.5 * (lo + hi)
@@ -203,16 +222,21 @@ def build_initial_stratification(ref, eos_solver, eos_tab, z_centers, dz_cells, 
     # log tau_Ross -8 the deep layers started ~15% too dense, on a lower adiabat, and the Sun came out 260 K cool.)
     k0 = int(np.argmin(np.abs(zg[NG:]))) + NG
     P_anchor = 10.0 ** lP_t[k0]
+    below = z_all <= zg[k0] + 2.0 * dzg[k0]
+    lP_c, e_c = _curve_e_of_P(eos_solver, T_all[below], lP_all[below])
+    # (e at the anchor: that of the curve, as below it)
+    e[k0] = float(np.interp(lP_t[k0], lP_c, e_c))
     rho[k0] = solve_rho(lambda r: P_anchor, e[k0], rho0[k0])
     P[k0] = p_tab(rho[k0], e[k0])
     for k in range(k0 - 1, -1, -1):                    # P_k - P_{k+1} = (rho_k g_k dz_k + rho_{k+1} g_{k+1} dz_{k+1}) / 2
         Pk1, rk1, gk1, gk, dk, dk1 = P[k + 1], rho[k + 1], g[k + 1], g[k], dzg[k], dzg[k + 1]
         target = lambda r: Pk1 + 0.5 * (r * gk * dk + rk1 * gk1 * dk1)
         if deep[k]:
-            rho[k] = solve_rho(target, e_adiabat, rho0[k])
+            rho[k] = solve_rho(target, e_adiabat, rho0[k], on_adiabat=True)
             e[k] = e_adiabat(rho[k])
-        else:
-            rho[k] = solve_rho(target, e[k], rho0[k])
+        else:                                          # e of the 1D model (+ continuation) at the pressure target(r)
+            rho[k] = solve_rho(target, lambda r: float(np.interp(math.log10(target(r)), lP_c, e_c)), rho0[k])
+            e[k] = float(np.interp(math.log10(target(rho[k])), lP_c, e_c))
         P[k] = p_tab(rho[k], e[k])
     for k in range(k0 + 1, n):                         # upwards: P_k = P_{k-1} - (rho_{k-1} g dz + rho_k g dz) / 2
         Pk1, rk1, gk1, gk, dk, dk1 = P[k - 1], rho[k - 1], g[k - 1], g[k], dzg[k], dzg[k - 1]
@@ -231,9 +255,21 @@ def build_initial_stratification(ref, eos_solver, eos_tab, z_centers, dz_cells, 
     return out
 
 
-def velocity_seed(nx, ny, nz, z_centers, amp_cms, seed, k_max=4, z_full=-0.2e8, z_zero=0.1e8):
+SEED_V_FACTOR = 1.6     # velocity seed: rms at most this x the convective velocity scale (F / rho)^(1/3) of the layer
+
+
+def seed_velocity_limit(teff: float, rho) -> np.ndarray:
+    """Largest rms [cm/s] of the velocity seed in layers of density rho: SEED_V_FACTOR (sigma Teff^4 / rho)^(1/3), the
+    speed at which convection carries the star's flux. The dense gas of cool dwarfs convects slowly (3000 K, log g 5.5:
+    0.6 km/s at the surface, 0.07 km/s at the bottom of the box): a solar seed of 2-3 km/s was supersonic there, its
+    shocks destroyed the model within a second, and its kinetic energy would have taken days to radiate away."""
+    return SEED_V_FACTOR * (5.670374419e-5 * float(teff) ** 4 / np.asarray(rho, dtype=np.float64)) ** (1.0 / 3.0)
+
+
+def velocity_seed(nx, ny, nz, z_centers, amp_cms, seed, k_max=4, z_full=-0.2e8, z_zero=0.1e8, v_max=None):
     """Smooth random vertical velocity (low horizontal wavenumbers): full amplitude below z_full (the Sun:
-    -0.2 Mm), tapering linearly to zero at z_zero (+0.1 Mm; none in the upper photosphere)."""
+    -0.2 Mm), tapering linearly to zero at z_zero (+0.1 Mm; none in the upper photosphere). v_max: optional largest rms
+    per layer [cm/s], shape (nz,) (seed_velocity_limit)."""
     rng = np.random.default_rng(seed)
     noise = rng.standard_normal((nz, nx, ny))
     f = np.fft.fftn(noise, axes=(1, 2))
@@ -243,6 +279,7 @@ def velocity_seed(nx, ny, nz, z_centers, amp_cms, seed, k_max=4, z_full=-0.2e8, 
     smooth = np.real(np.fft.ifftn(f * mask[None], axes=(1, 2)))
     smooth /= max(np.std(smooth), 1e-30)
     env = np.clip((z_zero - z_centers) / (z_zero - z_full), 0.0, 1.0)
-    vz = amp_cms * smooth * env[:, None, None]
+    amp = np.full(nz, float(amp_cms)) if v_max is None else np.minimum(float(amp_cms), np.asarray(v_max))
+    vz = smooth * (amp * env)[:, None, None]
     vz -= vz.mean(axis=(1, 2), keepdims=True)
     return vz
