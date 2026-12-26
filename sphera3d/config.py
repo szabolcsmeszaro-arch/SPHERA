@@ -24,6 +24,7 @@ MM = 1.0e8  # 1 Mm in cm
 #   convection_budget    png_convection_budget/conv_*.png and <run>_convection_budget.mp4 (enthalpy/kin flux & buoyancy; box)
 #   spectral_line        png_spectral_line/spec_*.png and <run>_spectral_line.mp4 (3D synthetic line, bisector & Doppler; box)
 #   plume_3d             png_plume_3d/plume_*.png and <run>_plume_3d.mp4 (3D volumetric plumes, vortices & shocks; box)
+#   isotherms_3d         png_isotherms_3d/iso_*.png and <run>_isotherms_3d.mp4 (3D isotherm surfaces, 8 temps; box)
 #   waves_stability      png_waves_stability/waves_*.png and <run>_waves_stability.mp4 (waves, rev. gran. & N^2; box)
 #   granule_census       png_granule_census/gran_*.png and <run>_granule_census.mp4 (granule segmentation & div_h; box)
 #   multi_wavelength     png_multi_wavelength/mwl_*.png and <run>_multi_wavelength.mp4 (UV, RGB, H-band & CO; box)
@@ -33,7 +34,7 @@ MM = 1.0e8  # 1 Mm in cm
 #   structure_1d_vs_3d   <run>_structure_1d_vs_3d.png (end of run: the 1D model with the <3D> average drawn over it)
 PLOT_NAMES = ("frames", "relax1", "relax2", "relax3", "tomography", "cutaway3d", "hovmoller", "T_tau_phase",
               "limb_darkening", "shocks_vorticity", "power_spectrum", "radiative_engine",
-              "convection_budget", "spectral_line", "plume_3d", "waves_stability",
+              "convection_budget", "spectral_line", "plume_3d", "isotherms_3d", "waves_stability",
               "granule_census", "multi_wavelength", "mlt_thermo",
               "temperature_slice", "structure_1d_vs_3d")
 
@@ -68,7 +69,7 @@ class RunConfig:
     alpha_m: float = 0.0
     c_m: float = 0.0
     o_m: Optional[float] = None
-    vmicro: float = 1.5             # [km/s], only used for the line opacities of the reference/binning
+    vmicro: float = 1.5             # [km/s], line opacities of the 1D reference model and the binning (atoms and all molecules)
     mass_msun: float = 1.0          # sets R1 = sqrt(G M / g) and the radial gravity g(r) = G M / r^2
     c12_c13: float = 89.0
     o16_o18: float = 500.0
@@ -166,13 +167,17 @@ class RunConfig:
     # given structure - Teff ~50 K too low in a 64^3 Sun, ~275 K in a 64^3 Arcturus)
     rt_ray_sampling: str = "lookup"
     rt_substeps: int = 4
+    # arithmetic inside the radiative transfer on the GPU (box in a star): "single" = 32 bit: the same kernels, ~10x faster
+    # radiative transfer on gaming GPUs and half its GPU memory, Teff differs by < 0.01 K; "double" = 64 bit (all runs until
+    # 2026-12-24). Everything else, the CPU and the star in a box always compute in 64 bit.
+    rt_precision: str = "single"
     rt_geometry_auto: bool = False  # set by __post_init__: True when rt_geometry = "auto" chose the geometry
 
     # ---- hydrodynamics
     # "muscl": MUSCL-Hancock + HLLC (second order in space and time; the original scheme).
     # "weno5": WENO5-Z reconstruction + low-dissipation HLLC-LM fluxes + SSP-RK3 time integration (fifth order in
-    #          space, third in time; less numerical diffusion, ~2-3x the hydro cost per step). Box in a star only:
-    #          the star-in-a-box model always uses "muscl".
+    #          space, third in time; less numerical diffusion, ~2-3x the hydro cost per step).
+    # Both for the box in a star and the star in a box (there "weno5" since 2026-12-26; before, it always used "muscl").
     hydro_scheme: str = "muscl"
     cfl: float = 0.40
     # "open" (default; MURaM / CO5BOLD-type: total pressure P_gas + rho v_z^2 held at P_bot, the column mass,
@@ -225,7 +230,8 @@ class RunConfig:
 
     # ---- run control and output
     # times [s]: None = automatic: the solar value (in brackets) scaled with the star's dynamical time
-    # t_u = H_p / sqrt(P / rho) at the surface (the Sun: 23 s), so every run covers the same number of t_u
+    # t_u = H_p / sqrt(P / rho) at the surface (the Sun: 23 s); box in a star: t_end (with the frame interval) longer where
+    # the convection is slow (cool dwarfs), so that a run covers at least as many turnovers as the Sun's (scaling.py)
     t_end: Optional[float] = None           # [3600 s] simulated time
     # PNG frames: n_frames frames evenly spaced in time, the first at t = 0 and the last at the end of the run
     # (a restart continues the same schedule). None = use png_every instead.
@@ -389,12 +395,19 @@ class RunConfig:
             raise ValueError("rt_ray_sampling must be 'lookup' or 'linear'")
         if int(self.rt_substeps) < 1:
             raise ValueError("rt_substeps must be >= 1 (1 = no sub-steps)")
+        if self.rt_precision not in ("single", "double"):
+            raise ValueError("rt_precision must be 'single' or 'double'")
         if self.rt_geometry not in ("auto", "plane-parallel", "spherical"):
             raise ValueError("rt_geometry must be 'auto', 'plane-parallel' or 'spherical'")
         if self.rt_geometry == "auto":
             # resolved here, so the rest of the code (and dataclasses.replace copies) see the actual geometry
             self.rt_geometry = "plane-parallel" if float(self.logg) >= RT_GEOMETRY_AUTO_LOGG else "spherical"
             self.rt_geometry_auto = True
+        if int(self.n_mu) < 2:
+            raise ValueError("n_mu must be >= 2 (a single inclination gives a flux ~13% too low)")
+        if self.rt_geometry == "spherical" and int(self.n_tangent) < 1:
+            raise ValueError("n_tangent must be >= 1 with rt_geometry 'spherical' (without tangent rays the radiation near "
+                             "the horizon is missing: Teff up to several 100 K wrong)")
         if self.rt_geometry == "spherical" and int(self.n_phi) % 2:
             raise ValueError(f"rt_geometry 'spherical'{' (automatic for log g < 4.0)' if self.rt_geometry_auto else ''}"
                              f" needs an even n_phi (n_phi = {self.n_phi})")

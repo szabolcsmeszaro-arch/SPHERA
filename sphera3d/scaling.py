@@ -6,8 +6,11 @@ t_u = H_p / sqrt(P / rho) = sqrt(P / rho) / g (times). Relative to the Sun:
 
     f_L = H_p / H_p,sun          f_t = t_u / t_u,sun
 
-so the box always spans the same number of scale heights (40 H_p wide, 17.3 H_p deep) and a run covers the same
-number of dynamical times. The top of the box is automatically where the 1D reference model, continued above its
+so the box always spans the same number of scale heights (40 H_p wide, 17.3 H_p deep) and a run covers at least the
+same number of dynamical times. Convection does not follow t_u in cool dwarfs: its speed is ~ (F / rho)^(1/3), and
+their dense surface moves ~6 times more slowly relative to the sound speed than the Sun's. The automatic run length is
+therefore also at least SUN_TURNOVERS estimated convective turnovers of the box, as many as the Sun's 3600 s have
+(convective_run_length; until 2026-12-25 only t_u: a 3000 K, log g 5.5 dwarf got 174 s = 0.3 turnovers). The top of the box is automatically where the 1D reference model, continued above its
 top (log tau_Ross = -6.9) as an isothermal atmosphere, reaches log tau_Ross = TOP_LOG_TAU = -8: the 3D upper
 photosphere is hotter and denser than the 1D model at the same height (its tau is ~1-2 dex larger there), and this
 margin lets the 3D model cover the whole depth range of the MARCS/ATLAS9 files of its average (to log tau -6.9).
@@ -40,6 +43,13 @@ MM = 1.0e8
 # (Teff 5777 K, log g 4.44, 1 Msun, solar composition, vmicro 1.5 km/s, R = 20000), computed with surface_scales().
 HP_SUN_REF = 15042441.504467744        # [cm]
 TU_SUN_REF = 23.370024391162243       # [s]
+
+# convective turnover: depth / v_z,rms with v_z,rms = V_CONV_FRACTION x the rms of (sigma Teff^4 / rho)^(1/3) over the
+# depth of the box (developed convection in the 64^3 models: Arcturus 0.49, a 3000 K, log g 5.5 dwarf 0.60)
+V_CONV_FRACTION = 0.55
+SUN_TURNOVERS = 2.37                   # estimated turnovers of the solar box in its 3600 s
+V_CT_SUN_REF = 0.952                   # (sigma Teff^4 / rho)^(1/3) / sqrt(P / rho) at tau_Ross = 1 of the Sun
+SIGMA_SB = 5.670374419e-5
 
 # solar set-up values that scale with H_p [cm]
 SOLAR_LENGTHS = {
@@ -103,6 +113,45 @@ def surface_scales(ref) -> Tuple[float, float, float]:
     o = np.argsort(ref.z)
     p_over_rho = float(np.interp(0.0, np.asarray(ref.z)[o], (np.asarray(ref.P_gas) / np.asarray(ref.rho))[o]))
     return p_over_rho / g, math.sqrt(p_over_rho) / g, g
+
+
+def convection_speed_ratio(ref) -> float:
+    """(sigma Teff^4 / rho)^(1/3) / sqrt(P / rho) at tau_Ross = 1 relative to the Sun: how fast the convection is
+    compared with the sound speed (1 = Sun, giants above, ~0.17 for a 3000 K, log g 5.5 dwarf)."""
+    o = np.argsort(ref.z)
+    z = np.asarray(ref.z, dtype=np.float64)[o]
+    rho, P = (float(np.interp(0.0, z, np.asarray(a, dtype=np.float64)[o])) for a in (ref.rho, ref.P_gas))
+    return (SIGMA_SB * float(ref.teff) ** 4 / rho) ** (1.0 / 3.0) / math.sqrt(P / rho) / V_CT_SUN_REF
+
+
+def turnover_time_estimate(ref, z_ext, rho_ext, z_bottom: float) -> float:
+    """Estimated convective turnover time depth / v_z,rms [s] of a box from z_bottom to the surface, for the density of
+    the 1D reference model and its continuation (z_ext, rho_ext) below it."""
+    z = np.concatenate([np.asarray(z_ext, dtype=np.float64), np.asarray(ref.z, dtype=np.float64)])
+    r = np.concatenate([np.asarray(rho_ext, dtype=np.float64), np.asarray(ref.rho, dtype=np.float64)])
+    z, i = np.unique(z, return_index=True)
+    rq = np.exp(np.interp(np.linspace(z_bottom, 0.0, 2001), z, np.log(r[i])))
+    v = math.sqrt(float(np.mean((SIGMA_SB * float(ref.teff) ** 4 / rq) ** (2.0 / 3.0))))
+    return -float(z_bottom) / (V_CONV_FRACTION * v)
+
+
+def convective_run_length(cfg, cfg_user, info, t_turn: float):
+    """(cfg, message or None): the automatic run length, frame interval and limit of run_until_relaxed of resolve_setup
+    lengthened to SUN_TURNOVERS turnovers of t_turn seconds, if they are shorter (by more than 10%, so the Sun keeps
+    its 3600 s). A t_end set in RunConfig is not changed."""
+    info["t_turn_est_s"] = float(t_turn)
+    relax = bool(getattr(cfg, "run_until_relaxed", False))
+    fr = 1.0 if relax else float(getattr(cfg, "run_time_factor", 1.0))
+    f = SUN_TURNOVERS * t_turn * fr / info["t_run"]
+    if (cfg_user.t_end is not None and not relax) or f <= 1.1:
+        return cfg, None
+    info["t_run"] *= f
+    upd = {"t_end": cfg.t_end * f}
+    if getattr(cfg, "n_frames", None) is not None or cfg_user.png_every is None:
+        upd["png_every"] = cfg.png_every * f
+    return dataclasses.replace(cfg, **upd), (
+        f"Slow convection (turnover ~{t_turn:.4g} s = {t_turn / info['t_u_s']:.0f} dynamical times): automatic run length "
+        f"{f:.3g} x longer, {info['t_run']:.4g} s, for as many turnovers as the Sun")
 
 
 def _auto_dz_ratio_top(z_top: float, z_top_ref: float, width: float) -> float:

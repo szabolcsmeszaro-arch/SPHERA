@@ -104,11 +104,13 @@ from .solar_abundances import (
 from .constants import PLANE_PARALLEL_LOGG_MIN
 from .convection_hse import ALPHA_MLT, magic2015_alpha_mlt, resolve_alpha_mlt, resolve_geometry
 from .marcs_io import parse_and_validate_marcs, write_marcs_model
+from .version import PHYSICS_VERSION
 from .runner import (
     SPHERA_HOME,
     calculate_model_atmosphere,
     clear_reused_tables,
     default_output_stem,
+    output_physics_version,
     resolve_output_dir,
 )
 from .solver import AtmosphereModel, solve_model_atmosphere
@@ -133,6 +135,8 @@ __all__ = [
     "PLANE_PARALLEL_LOGG_MIN",
     "calculate_model_atmosphere",
     "default_output_stem",
+    "output_physics_version",
+    "PHYSICS_VERSION",
     "resolve_output_dir",
     "SPHERA_HOME",
     "clear_reused_tables",

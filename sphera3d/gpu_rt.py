@@ -11,9 +11,17 @@ at 64^3 the GPU then mostly waits for kernel launches. Here the whole solve is 4
   D  rt_flux    one thread per top column: un-shears and sums the emergent flux of all families.
 
 The formulas and their order of evaluation follow rt.py exactly; results agree with the array version to
-rounding (~1e-15 relative)."""
+rounding (~1e-15 relative).
+
+Single precision (rt_precision = "single", the default since 2026-12-24): the solvers of the box in a star (A - D and
+their spherical versions) can run in 32-bit arithmetic, which gaming GPUs do up to 64x faster than 64-bit; the kernels
+are the same source, rewritten by single_precision(). chi, S, Q and the fluxes are 64-bit outside the solvers, and the
+image and line kernels always are 64-bit. q = I - S is integrated instead of I, which keeps the deep layers accurate;
+in spherical geometry dI/ds of the two directions is differenced there, which leaves rounding noise of ~3e-5 F / H in the
+heating of layers where it is nearly zero (tests: README, "Precision")."""
 
 import math
+import re
 
 import numpy as np
 
@@ -713,13 +721,30 @@ extern "C" __global__ void rt_mono_intensities(const double* T, const double* ch
 """
 
 _MODULE = None
+_MODULE_SINGLE = None
 
 
-def _module():
-    global _MODULE
+def single_precision(src: str) -> str:
+    """The CUDA source in 32-bit arithmetic: float for double, literals with the suffix f (else C++ computes in 64 bit),
+    and the constants that 32 bits cannot hold or resolve: the guards 1e-300, the largest table index (n - 1.000001
+    rounds up to n - 1, beyond the last interval), and the switch to the series of the logarithmic mean opacity (its
+    closed form loses 1 / |ln(c1 / c0)| in accuracy: 1e-7 / 0.1; the series is accurate to 1e-6 there)."""
+    for a, b in (("1.0e-300", "1.0e-30"), ("1.000001", "1.0001"), ("fabs(lr) < 1.0e-4", "fabs(lr) < 0.1")):
+        src = src.replace(a, b)
+    src = re.sub(r"\bdouble\b", "float", src)
+    return re.sub(r"(?<![\w.])(\d+\.\d*(?:[eE][-+]?\d+)?|\d+[eE][-+]?\d+)(?![\w.])", r"\1f", src)
+
+
+def _module(single: bool = False):
+    """The compiled kernels, in 64-bit or (single) 32-bit arithmetic."""
+    global _MODULE, _MODULE_SINGLE
+    import cupy as cp
+
+    if single:
+        if _MODULE_SINGLE is None:
+            _MODULE_SINGLE = cp.RawModule(code=single_precision(_SRC), options=("-std=c++11",))
+        return _MODULE_SINGLE
     if _MODULE is None:
-        import cupy as cp
-
         _MODULE = cp.RawModule(code=_SRC, options=("-std=c++11",), name_expressions=None)
     return _MODULE
 
@@ -728,7 +753,7 @@ def ray_args(ray, b0):
     """Leading arguments of the *_sweep_tab kernels (ray: ray_tables.RayTables with its state set; b0: first bin)."""
     i32 = np.int32
     return (ray.LT, ray.LP, ray.LR, ray.H, ray.lnk, ray.lnB, ray.g, i32(ray.n[0]), i32(ray.n[1]), i32(ray.n[2]),
-            i32(ray.substeps), np.float64(ray.tol), i32(b0))
+            i32(ray.substeps), ray.lnk.dtype.type(ray.tol), i32(b0))
 
 
 def _launch(kernel, n, args, threads=128):
@@ -791,10 +816,12 @@ class WorkBuffers:
 class FusedRT:
     """Device buffers and launches for RadiativeTransfer3D.solve on the GPU."""
 
-    def __init__(self, rt):
+    def __init__(self, rt, single: bool = False):
         import cupy as cp
 
         self.rt = rt
+        self.single = bool(single)
+        fp = self.fp = cp.float32 if self.single else cp.float64       # precision inside the solver
         nz = rt.nz
         g_ox, g_oy, g_fx, g_fy, u_ox, u_oy, u_fx, u_fy = [], [], [], [], [], [], [], []
         for (_, ox, oy, fx, fy), (_, uox, uoy, ufx, ufy) in zip(rt._gather, rt._ungather):
@@ -802,16 +829,16 @@ class FusedRT:
             u_ox.append(uox); u_oy.append(uoy); u_fx.append(ufx); u_fy.append(ufy)
         st = lambda lst, dt: cp.ascontiguousarray(cp.stack(lst).astype(dt))
         self.gox, self.goy = st(g_ox, cp.int32), st(g_oy, cp.int32)
-        self.gfx, self.gfy = st(g_fx, cp.float64), st(g_fy, cp.float64)
+        self.gfx, self.gfy = st(g_fx, fp), st(g_fy, fp)
         self.uox, self.uoy = st(u_ox, cp.int32), st(u_oy, cp.int32)
-        self.ufx, self.ufy = st(u_fx, cp.float64), st(u_fy, cp.float64)
-        self.mu = cp.asarray(rt.mu, dtype=cp.float64)
-        self.w = cp.asarray(rt.w, dtype=cp.float64)
-        self.hz = cp.ascontiguousarray(rt.hz.reshape(-1))
-        self.z2 = cp.ascontiguousarray(rt.z2.reshape(-1)) if nz > 2 else cp.zeros(1)
+        self.ufx, self.ufy = st(u_fx, fp), st(u_fy, fp)
+        self.mu = cp.asarray(rt.mu, dtype=fp)
+        self.w = cp.asarray(rt.w, dtype=fp)
+        self.hz = cp.ascontiguousarray(rt.hz.reshape(-1), dtype=fp)
+        self.z2 = cp.ascontiguousarray(rt.z2.reshape(-1), dtype=fp) if nz > 2 else cp.zeros(1, dtype=fp)
         self.chunks = None          # (families, bins, n_bin) per chunk of the last solve
         self.work = WorkBuffers()
-        mod = _module()
+        mod = _module(self.single)
         self.k_sweep = mod.get_function("rt_sweep")
         self.k_sweep_tab = mod.get_function("rt_sweep_tab")
         self.k_tau = mod.get_function("rt_tau")
@@ -830,26 +857,30 @@ class FusedRT:
         nb = int(chi.shape[0])
         nz, nx, ny, nf = rt.nz, rt.nx, rt.ny, rt.n_fam
         pl = nx * ny
-        chi = cp.ascontiguousarray(chi, dtype=cp.float64)
-        S = cp.ascontiguousarray(S, dtype=cp.float64)
-        ttop = cp.ascontiguousarray(tau_top_vert, dtype=cp.float64)
+        fp, nby = self.fp, np.dtype(self.fp).itemsize
+        c = lambda a: cp.ascontiguousarray(a, dtype=fp)      # (single: converted chunk by chunk below)
+        ttop = c(tau_top_vert)
+        if ray is not None and self.single:
+            ray = ray.single()
         def make(nfc, nbc):
-            e = lambda *shape: cp.empty(shape, dtype=cp.float64)
+            e = lambda *shape: cp.empty(shape, dtype=fp)
             return dict(qsum=e(nfc, nbc, nz, nx, ny), dqd=e(nfc, nbc, nz, nx, ny), abuf=e(nfc, nbc, nz, nx, ny),
                         fluxb=e(nfc, nbc, nx, ny), tau_v=e(nbc, nz, nx, ny))   # tau_v: bins of one chunk
 
-        (nfc, nbc), wb = self.work.get(nb, nf, nb, (3 * nz + 1) * pl * 8, nz * pl * 8, make)
+        (nfc, nbc), wb = self.work.get(nb, nf, nb, (3 * nz + 1) * pl * nby, nz * pl * nby, make)
         self.chunks = (nfc, nbc, nb)
         qsum, dqd, abuf, fluxb, tau_v = wb["qsum"], wb["dqd"], wb["abuf"], wb["fluxb"], wb["tau_v"]
-        Q = cp.zeros((nz, nx, ny), dtype=cp.float64)
-        jms = cp.zeros((nb, nz, nx, ny), dtype=cp.float64) if want_jms else cp.zeros(1, dtype=cp.float64)
-        flux = cp.zeros((nx, ny), dtype=cp.float64)
+        Q = cp.zeros((nz, nx, ny), dtype=fp)
+        jms = cp.zeros((nb, nz, nx, ny), dtype=fp) if want_jms else cp.zeros(1, dtype=fp)
+        flux = cp.zeros((nx, ny), dtype=fp)
         i32 = np.int32
         for b0 in range(0, nb, nbc):
             b1 = min(nb, b0 + nbc)
             m = b1 - b0
             tv = tau_v[:m]
-            _launch(self.k_tau, m * pl, (chi[b0:b1], ttop[b0:b1], self.hz, tv, i32(m), i32(nz), i32(nx), i32(ny)))
+            chi_c = c(chi[b0:b1])
+            S_c = None if ray is not None else c(S[b0:b1])
+            _launch(self.k_tau, m * pl, (chi_c, ttop[b0:b1], self.hz, tv, i32(m), i32(nz), i32(nx), i32(ny)))
             jm = jms[b0:b1] if want_jms else jms
             for f0 in range(0, nf, nfc):
                 f1 = min(nf, f0 + nfc)
@@ -868,14 +899,15 @@ class FusedRT:
                                                  i32(nz), i32(nx), i32(ny)))
                 else:
                     _launch(self.k_sweep, n * m * pl,
-                            (chi[b0:b1], S[b0:b1], ttop[b0:b1], gox, goy, gfx, gfy, mu, self.hz, self.z2,
+                            (chi_c, S_c, ttop[b0:b1], gox, goy, gfx, gfy, mu, self.hz, self.z2,
                              qs, qd, ab, fb, i32(n), i32(m), i32(nz), i32(nx), i32(ny)))
                 _launch(self.k_heat, nz * pl,
-                        (chi[b0:b1], tv, qs, qd, uox, uoy, ufx, ufy, w, mu, Q, jm,
-                         np.float64(rt.tau_blend), i32(n), i32(m), i32(nz), i32(nx), i32(ny), i32(want_jms)))
+                        (chi_c, tv, qs, qd, uox, uoy, ufx, ufy, w, mu, Q, jm,
+                         fp(rt.tau_blend), i32(n), i32(m), i32(nz), i32(nx), i32(ny), i32(want_jms)))
                 flux_s = cp.ascontiguousarray(4.0 * math.pi * cp.sum(fb, axis=1))      # (fam, x, y)
                 _launch(self.k_flux, pl, (flux_s, uox, uoy, ufx, ufy, w, flux, i32(n), i32(nz), i32(nx), i32(ny)))
-        return Q, flux, (jms if want_jms else None)
+        f8 = lambda a: a.astype(cp.float64, copy=False)
+        return f8(Q), f8(flux), (f8(jms) if want_jms else None)
 
 
 def oblique_intensities(chi, S, tau_top, z: np.ndarray, dx: float, dy: float,

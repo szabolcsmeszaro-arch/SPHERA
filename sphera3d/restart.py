@@ -15,18 +15,20 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from sphera.version import PHYSICS_VERSION
+
 # parameters that define the model: a snapshot is continued only if all of them agree with the current ones
 _STAR = ("teff", "logg", "m_h", "alpha_m", "c_m", "o_m", "vmicro", "mass_msun", "c12_c13", "o16_o18", "solar_abundances",
          "molecules", "resolving_power", "bin_edges", "opacity_logT", "opacity_logP", "alpha_mlt", "s_bottom",
-         "nx", "ny", "nz", "rt_ray_sampling", "perturbation_kms", "seed")
+         "nx", "ny", "nz", "rt_ray_sampling", "hydro_scheme", "perturbation_kms", "seed")
 _BOX = ("Lx", "Ly", "z_bottom", "z_top", "dz_ratio_deep", "dz_ratio_top", "dz_width_deep", "dz_width_top",
-        "dz_plateau_top", "rt_geometry", "n_mu", "n_phi", "hydro_scheme", "bottom_boundary", "bottom_mlt_alpha",
+        "dz_plateau_top", "rt_geometry", "n_mu", "n_phi", "bottom_boundary", "bottom_mlt_alpha",
         "radial_damping_time", "rad_energy_conserving")
 _BOX_CLOSED = ("bottom_relax_depth", "bottom_relax_time")
 _GLOBAL = ("global_box_half_width", "core_radius", "luminosity_lsun", "envelope_mass_fraction", "global_self_gravity",
            "global_n_rays", "global_radial_damping", "core_drag_time", "core_relax_time")
 # numerical settings that may be changed on the way: a difference is only reported. (Run length, relaxation test, frames,
-# plots, videos, CPU/GPU are not compared at all.)
+# plots, videos, CPU/GPU, rt_precision are not compared at all.)
 _MAY_CHANGE = ("cfl", "recenter_photosphere", "recenter_tol", "recenter_every")
 _SKIP = ("out_root", "work_dir", "cache_dir")                        # folders: not stored in the snapshots
 
@@ -35,6 +37,9 @@ def snapshot_params(cfg, model: str) -> str:
     """The run's parameters (as given by the user) and its model type, for the snapshot key ``params``."""
     d = {k: v for k, v in asdict(cfg).items() if k not in _SKIP}
     d["model"] = model
+    if model == "star-in-box":          # snapshots without this key (until 2026-12-26) were computed with "muscl",
+        d["global_hydro_scheme"] = cfg.hydro_scheme                    # whatever their hydro_scheme says
+    d["physics_version"] = PHYSICS_VERSION
     return json.dumps(d, default=lambda v: v.item() if hasattr(v, "item") else str(v))
 
 
@@ -81,6 +86,8 @@ def _compare_params(cfg, stored: Dict[str, Any]) -> Tuple[List[str], List[str]]:
     """(differences that forbid continuing, notes) of the current parameters against those stored in a snapshot."""
     model = str(stored.get("model", ""))
     diff, notes, unknown = [], [], []
+    if model == "star-in-box":
+        stored = {**stored, "hydro_scheme": stored.get("global_hydro_scheme", "muscl")}
     now_type, old_type = cfg.model_type, stored.get("model_type")
     if now_type != old_type and now_type != model:
         diff.append(f"model_type: now {now_type!r}, snapshot {old_type!r} ({model})")
@@ -94,6 +101,10 @@ def _compare_params(cfg, stored: Dict[str, Any]) -> Tuple[List[str], List[str]]:
             (notes if k in _MAY_CHANGE else diff).append(line)
     if notes:
         notes = ["Changed since the snapshot (allowed): " + "; ".join(notes)]
+    if stored.get("physics_version") != PHYSICS_VERSION:
+        notes.append(f"WARNING: the snapshot was made with SPHERA physics version {stored.get('physics_version', 'before 2026-12-25')}"
+                     f", now {PHYSICS_VERSION}: opacities and other physics changed. The run adjusts to them first; only averages "
+                     "over later times belong to the new version")
     if unknown:
         notes.append("Not stored in the snapshot, so not checked: " + ", ".join(unknown))
     return diff, notes
@@ -141,6 +152,7 @@ def _compare_log(cfg, sn, log_path: str) -> Tuple[List[str], List[str]]:
     if cfg.rt_ray_sampling == "lookup":
         check("rt_substeps", int(cfg.rt_substeps), r"up to (\d+) sub-steps", int)
     if model == "star-in-box":
+        check("hydro_scheme", cfg.hydro_scheme, r"\(hydro_scheme = '(\w+)'\)", str, absent="muscl")
         check("global_n_rays", int(cfg.global_n_rays), r"long characteristics along (\d+) directions", int)
         check("core_radius", float(cfg.core_radius), r"core radius ([\d.]+) R1", tol=0.0006)
         check("global_box_half_width", float(cfg.global_box_half_width) * 2, r"cells, side ([\d.]+) R1", tol=0.006)

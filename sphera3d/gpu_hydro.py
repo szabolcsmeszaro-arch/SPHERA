@@ -113,6 +113,24 @@ __device__ double isentropic_rho(double Pw, double r0, double e0, double p0, dou
     return r;
 }
 
+// density, e (*eg) and pressure (*p0) with P = A + B rho of gas (r0, e0, *p0) compressed at constant entropy
+// (hydro._isentropic_hse)
+__device__ double isentropic_hse(double A, double B, double r0, double e0, double* p0, double g1, double* eg, EOS_ARGS)
+{
+    double gm = fmin(fmax(g1, 1.05), 2.0);
+    double a = *p0 / r0, r = r0 * pow(A / *p0, 1.0 / gm), Pw;
+    for (int it = 0; it < 8; ++it) {
+        Pw = A + B * r;
+        double e = e0 + 0.5 * (a + Pw / r) * log(r / r0), p;
+        eos_pg(r, e, EOS_PASS, &p, 0);
+        r = r * pow(Pw / p, 1.0 / fmax(gm - B * r / Pw, 0.5));
+    }
+    Pw = A + B * r;
+    *eg = e0 + 0.5 * (a + Pw / r) * log(r / r0);
+    *p0 = Pw;
+    return r;
+}
+
 // open bottom, pass 2 (after the layer sums of MF: sums[0] = sum of the positive MF, sums[1] = minus the sum of the
 // negative), one thread per column: the ghost mass flux mg = MF x the scale of its direction (both directions
 // scaled to the smaller total: zero net flux, no column changes direction, nothing amplified; hydro.open_flux_scale),
@@ -188,22 +206,22 @@ extern "C" __global__ void hyd_ghost(double* R, double* VX, double* VY, double* 
         double Pm;
         eos_pg(R[im], EE[im], EOS_PASS, &Pm, 0);
         double hm = 0.5 * R[im] * g[k - 1] * dz[k - 1];
-        // cells thicker than the local H_p (hm > P/2): the additive HSE has no positive root -> isothermal exponential
-        bool thick = hm > 0.5 * Pm;
+        // cells of ~2 local H_p or more: the additive HSE has no positive root -> isothermal exponential (hydro.THICK_CELL)
+        bool thick = hm > 0.95 * Pm;
         double A = thick ? Pm * exp(-(hm / Pm) * (1.0 + dz[k] / dz[k - 1])) : Pm - hm;
         R[i] = hse_rho(A, thick ? 0.0 : -0.5 * g[k] * dz[k], EE[it], R[im] * 0.8, EOS_PASS);
         EE[i] = EE[it];
         VX[i] = VX[it]; VY[i] = VY[it]; VZ[i] = inflow ? -VZ[imr] : VZ[it];
     }
     int kb = NG;
+    double Pp, g1b;
+    eos_pg(R[(long long)kb * pl + c], EE[(long long)kb * pl + c], EOS_PASS, &Pp, &g1b);
     for (int m = 1; m <= NG; ++m) {
         int k = kb - m, km = kb + m - 1;
         long long i = (long long)k * pl + c, ip = (long long)(k + 1) * pl + c, imr = (long long)km * pl + c;
-        double Pp;
-        eos_pg(R[ip], EE[ip], EOS_PASS, &Pp, 0);
-        double A = Pp + 0.5 * R[ip] * g[k + 1] * dz[k + 1];
-        R[i] = hse_rho(A, 0.5 * g[k] * dz[k], EE[imr], R[ip] * 1.1, EOS_PASS);
-        EE[i] = EE[imr];
+        double A = Pp + 0.5 * R[ip] * g[k + 1] * dz[k + 1], eg;
+        R[i] = isentropic_hse(A, 0.5 * g[k] * dz[k], R[ip], EE[ip], &Pp, g1b, &eg, EOS_PASS);
+        EE[i] = eg;
         VX[i] = VX[imr]; VY[i] = VY[imr]; VZ[i] = -VZ[imr];
     }
 }

@@ -84,7 +84,7 @@ if __name__ == "__main__":
   * *The snapshot belongs to other parameters:* the run stops with a list of the differences; nothing is deleted.
   * *Damaged newest snapshot:* renamed to `*.damaged`, and the one before it is used.
   * *Snapshots without stored parameters (before 2026-12-22):* compared with the start of `run.log` and the grid; the parameters that cannot be checked are printed.
-
+  * *Snapshots of an older physics version of the code:* continued with a warning: the run first adjusts to the new opacities, so only averages over later times belong to the new version.
   With `continue_run = False` (default) every run is a fresh run.
 * **Restart from a chosen snapshot:** Pass it to `run_3d(cfg, restart_from=...)` (no parameter check; takes precedence over `continue_run`):
 
@@ -108,35 +108,36 @@ Every run writes into `<out_root>/<run_name>/` (default `sphera3d/runs/<run_name
 | `<run_name>_relax1.mp4` … `_relax3.mp4` | Relaxation diagnostic movies (3 pages for box-in-a-star; 2 pages for star-in-a-box) |
 | `png_relaxP/relaxP_NNNNN.png` | Individual relaxation diagnostic pages (`png_relax1/`, `png_relax2/`, `png_relax3/`) |
 | `<run_name>_tomography.mp4` | Optical-depth tomography movie ($T$ & $v_z$ on 4 $\log_{10}\tau_\mathrm{Ross}$ planes for box; full-sphere Mollweide $T$ & $v_r$ maps for global) |
-| `<run_name>_cutaway3d.mp4` | 3D cutaway (box or spherical octant cutaway) + 3D $\tau_\mathrm{Ross} = 1$ optical-surface relief movie |
+| `<run_name>_cutaway3d.mp4` | 3D cutaway (box or spherical octant cutaway) + 3D $\tau_\mathrm{Ross} = 1$ optical-surface relief movie (box: heights relative to the mean height, on a $z$ axis fixed for the run) |
 | `<run_name>_hovmoller.mp4` | Time–height / time–radius (Hovmöller) wave, convective flux/luminosity, and radial-oscillation movie |
 | `<run_name>_T_tau_phase.mp4` | 2D $T$–$\log_{10}\tau_\mathrm{Ross}$ phase-space density movie with upflow/downflow (outflow/inflow) split |
-| `<run_name>_limb_darkening.mp4` | Oblique granulation views ($\mu = 1.0, 0.7, 0.4, 0.2$), center-to-limb darkening & contrast (box-in-a-star) |
+| `<run_name>_limb_darkening.mp4` | Oblique granulation views ($\mu = 1.0, 0.7, 0.4, 0.2$), center-to-limb darkening & contrast (contrast axis fixed for the run; box-in-a-star) |
 | `<run_name>_shocks_vorticity.mp4` | Mach number ($\mathrm{Ma}=1$ sonic contour), compression $-\nabla\cdot\mathbf{v}$, surface vorticity $\omega_z$, and $P_\mathrm{turb}/P_\mathrm{gas}$ (box-in-a-star) |
 | `<run_name>_power_spectrum.mp4` | Granulation & kinetic-energy power spectra ($k^{-5/3}$), scale-vs-depth spectrogram, filling factor & brightness–velocity joint PDF (box-in-a-star) |
 | `<run_name>_radiative_engine.mp4` | Radiative cooling/heating $Q_\mathrm{rad}/\rho$, specific entropy plumes $s$, and electron-density ionization front $\log_{10} n_e$ (box-in-a-star) |
 | `<run_name>_convection_budget.mp4` | Enthalpy flux, buoyancy work, subsurface kinetic-energy flux map, and vertical energy-flux budget (box-in-a-star) |
 | `<run_name>_spectral_line.mp4` | Synthetic 3D LTE spectral line profiles (vs. 1D static), C-shape line bisectors, line-core Dopplergram, and granule/lane split (box-in-a-star) |
 | `<run_name>_plume_3d.mp4` | 3D volumetric ray-cast subsurface convection plumes, 3D vortex tubes ($|\boldsymbol{\omega}|$), and supersonic shock pockets (box-in-a-star) |
+| `<run_name>_isotherms_3d.mp4` | 3D volumetric ray-cast temperature isotherm surfaces (8 log-spaced temperatures covering the full range, 4 per panel; box-in-a-star) |
 | `<run_name>_waves_stability.mp4` | Acoustic pressure perturbations $\delta P/\langle P\rangle$, reverse granulation $\delta T/\langle T\rangle$, correlation flip, and Brunt–Väisälä / acoustic cutoff cavities (box-in-a-star) |
-| `<run_name>_granule_census.mp4` | Automated periodic granule segmentation, horizontal divergence $\nabla_h\cdot\mathbf{v}_h$, equivalent-diameter PDF vs. $10\,H_p$, and size–brightness–upflow scaling (box-in-a-star) |
+| `<run_name>_granule_census.mp4` | Automated periodic granule segmentation, horizontal divergence $\nabla_h\cdot\mathbf{v}_h$, equivalent-diameter distribution vs. $10\,H_p$ (counts on a fixed axis, 0–8), and size–brightness–upflow scaling (box-in-a-star) |
 | `<run_name>_multi_wavelength.mp4` | Square Near-UV ($350\text{ nm}$), true-color RGB (CIE 1931, standard sRGB; average surface at full brightness, so the granulation contrast is compressed), Near-IR H-band ($1.64\,\mu\mathrm{m}$ $\mathrm{H}^-$ minimum) & CO fundamental band ($4.65\,\mu\mathrm{m}$, upper photosphere) surface maps, contrast vs. $\lambda$, and intensity contribution functions $C_I(\lambda, z)$ (box-in-a-star) |
 | `<run_name>_mlt_thermo.mp4` | Corrugated H-ionization adiabatic index $\Gamma_1(x, z)$, 3D mean $\nabla$ vs. EOS $\nabla_\mathrm{ad}$, $\langle\Gamma_1\rangle(z)$, and upflow/downflow velocity asymmetry (box-in-a-star) |
 | `<run_name>_temperature_slice.mp4` | The temperature slice ($y = 0$) of the main movie alone, in its true proportions on a black background, without text, axes, lines or color bar (box-in-a-star) |
-| `png_<type>/*.png` | Per-type PNG directories (`png_tomography/`, `png_cutaway3d/`, `png_hovmoller/`, `png_T_tau_phase/`, `png_limb_darkening/`, `png_shocks_vorticity/`, `png_power_spectrum/`, `png_radiative_engine/`, `png_convection_budget/`, `png_spectral_line/`, `png_plume_3d/`, `png_waves_stability/`, `png_granule_census/`, `png_multi_wavelength/`, `png_mlt_thermo/`, `png_temperature_slice/`) |
+| `png_<type>/*.png` | Per-type PNG directories (`png_tomography/`, `png_cutaway3d/`, `png_hovmoller/`, `png_T_tau_phase/`, `png_limb_darkening/`, `png_shocks_vorticity/`, `png_power_spectrum/`, `png_radiative_engine/`, `png_convection_budget/`, `png_spectral_line/`, `png_plume_3d/`, `png_isotherms_3d/`, `png_waves_stability/`, `png_granule_census/`, `png_multi_wavelength/`, `png_mlt_thermo/`, `png_temperature_slice/`) |
 | `video_parts/*.partNNN.mp4` | Live fragmented MP4 streams written during the run and losslessly joined at the end |
 | `<run_name>_3d_average.mod` | Time- and space-averaged $\langle\mathrm{3D}\rangle$ model in MARCS format |
 | `<run_name>_3d_average.atm` | Time- and space-averaged $\langle\mathrm{3D}\rangle$ model in ATLAS9 format |
 | `<run_name>_structure_1d_vs_3d.png` | 8-panel comparison of the 1D SPHERA reference model against the $\langle\mathrm{3D}\rangle$ average |
 | `snapshots/snap_NNNNNNNs.npz` | Full 3D restart snapshots (`rho`, `vx`, `vy`, `vz`, `e`, `T`, `P`, `ne` = electron density [cm^-3] from the EOS table, grid, `hist`, `P_bot`, `rx_*`, `params` = the run's parameters as JSON) |
-| `summary.json` | Machine-readable run summary ($T_\mathrm{eff}$, fluxes, scaling, re-centring log, relaxation status, paths, full config) |
+| `summary.json` | Machine-readable run summary ($T_\mathrm{eff}$, fluxes, scaling, re-centring log, relaxation status, paths, full config). `model_1d_average.velocities_3d`: micro- and macroturbulence measured in the 3D model over the averaging window, at each $\log\tau_\mathrm{Ross}$ and as one value for $-3 \ldots -0.5$: the spread $\sqrt{2}\,\sigma$ of the vertical (radial) velocity within the formation range of a line in one column (`vmicro`) and of the mean velocities between columns (`vmacro`). Motions below the grid size are missing, so `vmicro` is rather too low, especially on coarse grids and in star-in-a-box models |
 | `run.log` | Complete mirrored stdout log |
 
 All PNG images are plain RGB without a transparency channel (since 2026-12-24; before RGBA): the same pixels in ~6% smaller files. Runs that mix both kinds (continued runs) can be made into one video.
 
 ### Shared Cache (`sphera3d/cache/`)
 
-Expensive microphysics tables are built once and shared across all runs with matching stellar parameters, abundances, molecules, and bin definitions:
+Expensive microphysics tables are built once and shared across all runs with matching stellar parameters, abundances, molecules, bin definitions, and version of SPHERA's physics (`PHYSICS_VERSION` in `sphera/version.py`; after a physics update the reference model and opacity tables are computed again, once per star):
 
 * `reference_1d_*.npz` — 1D SPHERA reference model atmosphere (including $\chi_\mathrm{Ross}$, $\mathrm{RHOX}$, $P_\mathrm{rad}$, $g_\mathrm{rad}$).
 * `opacity_bins_*.npz` — Binned Rosseland/Planck opacity tables and bin Planck source functions $S_b(T)$.
@@ -177,14 +178,16 @@ All 28 Python modules in `sphera3d/`:
 | `hydro.py` | `Hydro3D`: finite-volume MUSCL-Hancock + HLLC hydrodynamics, well-balanced gravity, open/closed boundaries, re-centring |
 | `hydro_weno.py` | Higher-order box-in-a-star hydro step: stretched-grid WENO5-Z + low-Mach HLLC-LM + SSP-RK3 (NumPy/CuPy) |
 | `hydro_global.py` | Global star-in-a-box hydrodynamics: well-balanced 3D gravity, monopole self-gravity, core adiabat/drag, radial damping |
+| `hydro_global_weno.py` | Higher-order star-in-a-box hydro step: WENO5-Z + low-Mach HLLC-LM + SSP-RK3 with the well-balanced pressure ratio $P/P_0$ (NumPy/CuPy reference version) |
 | `gpu_hydro.py` | Fused CuPy/CUDA RawKernels for MUSCL-Hancock + HLLC and open/closed boundaries |
 | `gpu_hydro_weno.py` | Fused CuPy/CUDA RawKernels for stretched-grid WENO5-Z + HLLC-LM + SSP-RK3 |
+| `gpu_hydro_global.py` | Fused CuPy/CUDA RawKernels of the star-in-a-box WENO5 step |
 | `rt.py` | Plane-parallel tilted-grid long-characteristics RT solver (`q = I - S`, flux/heating blending, vertical intensity) |
 | `rt_spherical.py` | Spherical impact-parameter long-characteristics RT solver (core + tangent rays, exact moment-matched weights) |
 | `rt_global.py` | Global 26- or 14-direction lattice long-characteristics RT solver with conservative face-flux heating & nonlinear implicit update |
 | `gpu_rt.py` | Chunked CuPy/CUDA RawKernels for plane-parallel and spherical RT + persistent `WorkBuffers` |
 | `gpu_ops.py` | Shared fused CuPy/CUDA kernels (EOS/opacity/Planck table interpolation, diffusion-limited radiative $\lambda$, energy-consistent update) |
-| `cpu_numba.py` | Multi-threaded Numba CPU kernels matching the CUDA paths for MUSCL, WENO5, open/closed boundaries, and plane-parallel/spherical RT |
+| `cpu_numba.py` | Multi-threaded Numba CPU kernels matching the CUDA paths for MUSCL, WENO5 (box in a star and star in a box), open/closed boundaries, and plane-parallel/spherical RT |
 | `rad_update.py` | Energy-consistent split implicit radiative heating update (`Q_eff = (Q - dt lam H) / (1 + dt lam)`) |
 | `relax.py` | `BoxSampler`, `GlobalSampler`, `RelaxTracker`, autocorrelation error estimation, stopping checks, and relaxation diagnostic pages |
 | `export1d.py` | $\langle\mathrm{3D}\rangle_\tau$ (box) and 512-ray $\langle\mathrm{3D}\rangle_\tau$ (global) averaging + MARCS `.mod` and ATLAS9 `.atm` export |
@@ -203,7 +206,7 @@ When geometric and timing parameters are left at `None` (default), `scaling.py` 
 * **Top height:** $z_\mathrm{top}$ is placed at $\log_{10}\tau_\mathrm{Ross} = -8$ of the (isothermally extended) 1D reference model (about $+1.1\text{ Mm}$ for the Sun), with an automatic safety margin if the 1D model ends earlier.
 * **Gravity profile:** Exact radial inverse-square gravity $g(z) = G M / (R_1 + z)^2$ where $R_1 = r(\tau_\mathrm{Ross} = 1)$ from the 1D model (MARCS convention; Gustafsson et al. 2008).
 * **Curvature switch (`model_type = "auto"`):** If $H_p$ exceeds $\sim 0.012\,R_1$ (roughly $\log g \lesssim 0$, such as AGB stars and red supergiants), a local box would span an unphysical fraction of the stellar radius, so SPHERA-3D automatically switches to the global **star-in-a-box** model.
-* **Automatic run time:** Scaled proportionally to $t_u$ (`3600 s` for the Sun $\times$ `run_time_factor`; ~30 days for Arcturus).
+* **Automatic run time:** Scaled proportionally to $t_u$ (`3600 s` for the Sun $\times$ `run_time_factor`; ~30 days for Arcturus), and lengthened where convection is slow for the star's size: the expected convective speed goes as $(\sigma T_\mathrm{eff}^4/\rho)^{1/3}$, and the run must cover as many turnovers as the Sun's (about 2.4). A red dwarf (3000 K, $\log g = 5.5$) then runs ~8 times longer than with the scaling by $t_u$ alone (until 2026-12-25: a third of a turnover). An explicit `t_end` is used as given.
 
 ### Stretched Vertical Grid (`make_z_grid`)
 
@@ -221,7 +224,7 @@ Convection cells and the optical transition around $\tau_\mathrm{Ross} = 1$ requ
 * **Microphysics:** Calls 1D SPHERA's full Saha ionization + molecular equilibrium solver (`sphera.eos_chemistry`), including $\text{H}_2$ dissociation, $\text{H}/\text{He}/\text{metal}$ ionization, and all configured molecules.
 * **Variables:** Specific internal energy $e$ includes thermal, ionization, and molecular dissociation energy (shifted by a positive constant `e_off` so $\log_{10}(e + e_\mathrm{off})$ is strictly positive everywhere). Table axes are uniform in $(\log_{10}\rho, \log_{10}(e + e_\mathrm{off}))$ and return $(T, P, \Gamma_1, s)$ via fast bilinear interpolation on GPU or CPU.
 * **Specific entropy $s$:** Integrated on the EOS's native $(T, P)$ grid using $T\,\mathrm{d}s = \mathrm{d}e + P\,\mathrm{d}(1/\rho)$ (along the $4000\text{ K}$ isotherm using $P\,\mathrm{d}V = \mathrm{d}(PV) - \langle PV\rangle\,\mathrm{d}\ln P$ to handle $\mu$ variation across $\text{H}_2$ formation, then along every isobar) and mapped onto $(\rho, e)$. Zero point: Sackur–Tetrode monatomic $\text{H} + \text{He}$ entropy at $4000\text{ K}$, $1\text{ dyn cm}^{-2}$ (nuclear spins excluded). Path-independence checks agree to $\sim 10^{-4}$ (median) and $\lesssim 10^{-3}$ at the box bottom. Compare entropy *differences* across codes rather than absolute zero points.
-* **Floors:** A hard temperature floor $T_\mathrm{floor}$ (5% in $\log_{10} T$ inside the lowest tabulated edge) prevents out-of-table cooling in extreme rarefactions, and a relative density floor `RHO_FLOOR_REL = 0.01` ($\times$ layer horizontal mean) prevents cell evacuation. Both track and report the exact mass and energy added (with a warning if floor energy exceeds $1\%$ of radiated energy).
+* **Floors:** A hard temperature floor $T_\mathrm{floor}$ (5% in $\log_{10} T$ inside the lowest tabulated edge) prevents out-of-table cooling in extreme rarefactions, and a relative density floor `RHO_FLOOR_REL = 0.01` ($\times$ layer horizontal mean) prevents cell evacuation. The mass and energy they add are tracked and reported (with a warning if floor energy exceeds $1\%$ of radiated energy).
 
 ---
 
@@ -242,9 +245,9 @@ where $E = \rho(e + \tfrac{1}{2}|\mathbf{v}|^2)$.
 | Scheme | Reconstruction | Riemann Solver | Time Integration | Notes |
 |---|---|---|---|---|
 | `"muscl"` (default) | 2nd-order van Leer primitive slopes | HLLC | Unsplit MUSCL-Hancock (2nd order) | Fast, robust; used in both box-in-a-star and star-in-a-box |
-| `"weno5"` | 5th-order WENO-Z (exact non-uniform stretched-grid weights in $z$) | Low-Mach HLLC-LM | 3rd-order SSP-RK3 | Lower numerical diffusion; sharper granules & downflow lanes (box-in-a-star only) |
+| `"weno5"` | 5th-order WENO-Z (exact non-uniform stretched-grid weights in $z$) | Low-Mach HLLC-LM | 3rd-order SSP-RK3 | Lower numerical diffusion; sharper granules & downflow lanes; box-in-a-star, and star-in-a-box since 2026-12-26 (before, the star in a box always used MUSCL) |
 
-* **Hydrostatic well-balancing:** In $z$, pressure is reconstructed as its deviation from discrete hydrostatic equilibrium, $P_{k+1} - P_k = -\tfrac{1}{2}(\rho_k g_k \Delta z_k + \rho_{k+1} g_{k+1} \Delta z_{k+1})$, paired with face-flux gravitational work. A hydrostatic atmosphere remains at rest to machine precision ($\sim 10^{-15}\,c_s$).
+* **Hydrostatic well-balancing:** In $z$, pressure is reconstructed as its deviation from discrete hydrostatic equilibrium, $P_{k+1} - P_k = -\tfrac{1}{2}(\rho_k g_k \Delta z_k + \rho_{k+1} g_{k+1} \Delta z_{k+1})$, paired with face-flux gravitational work. A hydrostatic atmosphere remains at rest (residual velocities $\lesssim 10^{-7}\,c_s$), also with cells up to 1.9 local pressure scale heights thick at the top.
 * **Low-Mach HLLC-LM (`"weno5"`):** Uses the plain HLLC mass flux $S^*\rho^*_K$ (preserving pressure-velocity coupling that damps odd-even checkerboards at $u \to 0$) while scaling only the acoustic velocity-jump part of the star pressure, around the impedance-weighted mean $p_z = (z_L p_R + z_R p_L)/(z_L + z_R)$, $z_K = |\rho_K (S_K - u_K)|$:
   $$p^*_\mathrm{LM} = p_z + \phi\left(p^*_\mathrm{HLLC} - p_z\right) = p_z + \phi\,\frac{z_L z_R (u_L - u_R)}{z_L + z_R}, \qquad \phi = \sin\!\left(\min\!\left(1,\,\frac{\mathrm{Ma}}{0.1}\right)\frac{\pi}{2}\right).$$
   This eliminates excessive low-Mach acoustic dissipation in deep subsonic convection while reverting smoothly to full HLLC for $\mathrm{Ma} \ge 0.1$ and shocks.
@@ -260,8 +263,8 @@ where $E = \rho(e + \tfrac{1}{2}|\mathbf{v}|^2)$.
   * **Boundary face (`"weno5"`):** The inflowing gas is taken from the ghost centre to the face along its adiabat (not with the ghost centre's $\rho$ and $e$), so gas of one entropy flowing in and out carries no net enthalpy.
   * **Zero net mass flux:** Vertical mass flux $m = \rho v_z$ is continued into the ghosts (damped by `OPEN_INFLOW_DAMP = 0.9` on inflows), and the total upward and downward fluxes are each scaled to the **smaller** of the two totals (`open_flux_scale`), guaranteeing exact zero net mass flux without flipping column directions or amplifying weak inflows.
   * Implemented identically in fused CUDA (`gpu_hydro.py`), multi-threaded Numba (`cpu_numba.py`), and array (`hydro.py`) paths.
-* **Bottom, `"closed"`:** Solid reflective wall (zero mass/energy flux, reflective wall pressure $p - \rho c u + \rho u^2\mathbf{1}_{u<0}$) plus a bottom heating layer of thickness `bottom_relax_depth` (default $0.4\text{ Mm}$ scaled) that relaxes $e$ toward the deep adiabat on timescale `bottom_relax_time` (default $60\text{ s}$ scaled).
-* **Photosphere re-centring (`recenter_photosphere = True`):** If the 3D mean $\tau_\mathrm{Ross} = 1$ surface drifts more than `recenter_tol` (default `0.5`) surface scale heights from $z = 0$ (checked every `recenter_every`, default `t_run / 12`), the entire 3D column is vertically shifted by $-\langle z(\tau_\mathrm{Ross}=1)\rangle$ (interpolating $\ln\rho$, $\ln T$, and $\mathbf{v}$, then recomputing $e$ from the EOS to avoid ionization-zone overshoots). For `"open"` bottom runs, the held ghost pressures `P_bot` are smoothly rescaled from a 5-layer quadratic $\ln P_\mathrm{total}(z)$ fit and saved into restart snapshots. Mass drift excludes re-centring shifts, the relaxation window resets after a shift, and every event is recorded in `summary.json` (`recentring`).
+* **Bottom, `"closed"`:** Solid reflective wall (zero mass/energy flux, reflective wall pressure $p - \rho c u + \rho u^2\mathbf{1}_{u<0}$) plus a bottom heating layer of thickness `bottom_relax_depth` (default $0.4\text{ Mm}$ scaled) that relaxes $e$ toward the deep adiabat on timescale `bottom_relax_time` (default $60\text{ s}$ scaled). The ghost cells below the wall lie on the bottom cell's own adiabat in hydrostatic equilibrium.
+* **Photosphere re-centring (`recenter_photosphere = True`):** If the 3D mean $\tau_\mathrm{Ross} = 1$ surface drifts more than `recenter_tol` (default `0.5`) surface scale heights from $z = 0$ (checked every `recenter_every`, default `t_run / 12`), the entire 3D column is vertically shifted by $-\langle z(\tau_\mathrm{Ross}=1)\rangle$ (interpolating $\ln\rho$, $\ln T$, and $\mathbf{v}$, then recomputing $e$ from the EOS to avoid ionization-zone overshoots). For `"open"` bottom runs, the held ghost pressures `P_bot` follow (a 5-layer quadratic $\ln P_\mathrm{total}(z)$ fit) and are saved into restart snapshots. An upward shift fills the new bottom layers with gas at rest on the inflow adiabat in discrete hydrostatic equilibrium, and `P_bot` continues the same integration. Mass drift excludes re-centring shifts, the relaxation window resets after a shift, and every event is recorded in `summary.json` (`recentring`).
 * **Radial $p$-mode damping:** Horizontally averaged $\langle v_z \rangle$ is damped exponentially on `radial_damping_time` (default `300 s` scaled; `0` disables) while leaving internal energy untouched, suppressing box-mode ringing without affecting granulation.
 
 ---
@@ -311,7 +314,7 @@ $$q_k = q_{k-1}e^{-\Delta\tau} - (S_k - S_{k-1})\frac{1 - e^{-\Delta\tau}}{\Delt
 * **Spherical (`rt_geometry = "spherical"`, auto for $\log g < 4.0$):** Impact-parameter long characteristics with `n_mu` surface-anchored core rays plus `n_tangent` (default `8`) tangent rays per azimuth (Hummer & Rybicki 1971), using exact moment-matched ($M_0, M_2$) angle weights at every depth and 3-point Lagrange path derivatives $\mathrm{d}I/\mathrm{d}s$ along curved path coordinates $s(r) = \sqrt{r^2 - p^2}$.
 * **Opacity and emission on the rays (`ray_tables.py`):** With `rt_ray_sampling = "lookup"` (default), $\log T$, $\log P$ and $\ln\rho$ are interpolated to the ray and $\chi_b$, $S_b$ are looked up in the opacity tables there. Between two levels the gas is linear in height, and an interval is split into up to `rt_substeps` (default `4`) steps wherever $|\Delta\ln\chi_b|$ or $|\Delta\ln S_b|$ exceeds 0.5. `"linear"` interpolates the cells' $\chi_b$ and $S_b$ linearly between the columns with one step per interval (the only scheme until 2026-12-22). On fixed $64^3$ snapshots, against a reference refined 4–8× in every direction, the emergent flux is 0.5–1.2% too low with `"lookup"`, but 8–15% (Sun) and 36% (Arcturus) too low with `"linear"`. Running models react to this and differ less: $T_\mathrm{eff}$ rises by about 50 K in a $64^3$ Sun and about 275 K in a $64^3$ Arcturus (not fully relaxed). The radiative transfer takes 2.5–3.2× longer on the GPU. The surface intensity images and the limb-darkening movie (3D and 1D curves) use the same scheme, and so does the star-in-a-box solver (below).
 * **Boundary conditions:** Diffusion approximation at the bottom ($q = -\mathrm{d}S/\mathrm{d}\tau$ over at least unit optical depth, clamped to $I_\mathrm{up} \ge 0$); isothermal overlying atmosphere at the top ($I^- = S_\mathrm{top}(1 - e^{-\tau_\mathrm{top}/\mu})$ with $\tau_\mathrm{top} = \chi_\mathrm{top} H_p$).
-* **Blended radiative heating:** Per bin, the optically thin ($J - S$) and optically thick ($-\nabla\cdot\mathbf{F}$) forms are blended via $W_b = \exp(-\tau_{b,\mathrm{vert}} / 0.3)$, using 3-point Lagrange derivatives on the stretched grid so deep cells with $\Delta\tau \gg 1$ stay accurate.
+* **Blended radiative heating:** Per bin, the optically thin ($J - S$) and optically thick ($-\nabla\cdot\mathbf{F}$) forms are blended via $W_b = \exp(-\tau_{b,\mathrm{vert}} / 0.3)$, using 3-point Lagrange derivatives on the stretched grid so deep cells with $\Delta\tau \gg 1$ stay accurate. The heating is then adjusted by one common fraction of $|Q|$ (about 1%, at most 5%) so that its mean column sum equals the emergent flux: the energy the gas loses is the one $T_\mathrm{eff}$ is measured from.
 * **Emergent $T_\mathrm{eff}$:** Computed from the horizontally averaged top net flux referred back to $R_1$:
   $$T_\mathrm{eff}(t) = \left[\frac{\langle F_\mathrm{top} \rangle\,(1 + z_\mathrm{top}/R_1)^2}{\sigma}\right]^{1/4}$$
   (with $1 + z_\mathrm{top}/R_1 \equiv 1$ in plane-parallel geometry).
@@ -336,7 +339,8 @@ In statistical steady state, $H + Q = 0$ identically—the photosphere radiates 
 When `model_type = "star-in-box"` (or `"auto"` for extended stars with $H_p \gtrsim 0.012\,R_1$), SPHERA-3D places the entire star inside a uniform $N^3$ cube spanning $[-W R_1, +W R_1]^3$ (`global_box_half_width`, default `1.5`), in the spirit of CO5BOLD global models (Freytag et al. 2012; Freytag, Liljegren & Höfner 2017):
 
 * **Initial model (`initial_global.py`):** Matches the 1D SPHERA photosphere onto a self-gravitating Henyey MLT interior down to `core_radius` (default $0.2\,R_1$), solving for the MLT $\alpha$ that gives `envelope_mass_fraction` (default `0.5`) of the stellar mass inside the box, with 27-point cell volume averaging and initial MLT convective velocities.
-* **Gravity & core (`hydro_global.py`):** Well-balanced 3D gravity (face-averaged background $P_0$ keeps the starting star at rest to $\sim 10^{-15}\,c_s$) with monopole self-gravity $g(r) = G(M_\mathrm{point} + m_\mathrm{gas}(<r))\,r / (r^8 + r_0^8)^{3/8}$ (`global_self_gravity = True`). Inside $r_0$, gas relaxes toward a core adiabat (automatically adjusted by a slow integral controller to match `luminosity_lsun` unless `s_bottom` is fixed) with weak core drag (`core_drag_time`) and optional shell-averaged radial velocity damping (`global_radial_damping`, default $1\,t_\mathrm{dyn}$; set `0` to study radial pulsations). Outer faces are open for outflows with mirrored normal velocity on inflows.
+* **Gravity & core (`hydro_global.py`):** Well-balanced 3D gravity (face-averaged background $P_0$ keeps the starting star at rest to $\sim 10^{-15}\,c_s$) with monopole self-gravity $g(r) = G(M_\mathrm{point} + m_\mathrm{gas}(<r))\,r / (r^8 + r_0^8)^{3/8}$ (`global_self_gravity = True`). Inside $r_0$, gas relaxes toward a core adiabat (automatically adjusted by a slow integral controller to match `luminosity_lsun` unless `s_bottom` is fixed; the shift is limited to $\pm 50\%$ of the central thermal energy, and a run that reaches this limit warns that $T_\mathrm{eff}$ is then a result, not the input value) with weak core drag (`core_drag_time`) and optional shell-averaged radial velocity damping (`global_radial_damping`, default $1\,t_\mathrm{dyn}$; set `0` to study radial pulsations). Outer faces are open for outflows with mirrored normal velocity on inflows.
+* **Hydrodynamics schemes:** `hydro_scheme = "muscl"` or `"weno5"` (`hydro_global_weno.py`). With WENO5 the ratio $P/P_0$ to the hydrostatic background is reconstructed to 5th order and multiplied by $P_0$ at the face, so the starting star stays balanced as with MUSCL; next to the edge of the background the ratio gets a limited linear slope. Where $\rho$ or $P$ differs from a neighbouring cell by more than a factor of 3 (the unresolved surface and thin atmosphere; 2% of the mass of a $64^3$ AGB model) all variables get the limited linear slopes of MUSCL: 5th-order velocities there drove thin gas to unphysical speeds. Face states that are not acceptable (e.g. at the density floor) become first order, and the density floor acts after every Runge–Kutta stage (its mass is counted). On a smooth advected density pulse the error falls with order 3.7 between $16^3$ and $32^3$ cells (MUSCL 2.1) and is 5x smaller at $32^3$. Snapshots of star-in-a-box runs before 2026-12-26 were always computed with MUSCL, whatever their `hydro_scheme` says: `continue_run` accepts them only with `"muscl"`.
 * **Radiative transfer (`rt_global.py`):** Exact grid-aligned long characteristics along `global_n_rays = 26` (axes, face, and space diagonals; moment-exact weights $1/21, 4/105, 9/280$ up to 4th order) or `14` directions—no spatial interpolation. Heating uses strictly conservative face flux differences ($I^+ - I^-$), a safeguarded nonlinear Newton implicit update (`rtsafe`) using the full Planck table and local $c_v$, and an optically-thin emission/absorption energy-conservation rescale guaranteeing $-\sum Q \ge 0$. With `rt_ray_sampling = "lookup"` (default), the opacity tables are also looked up at the cell faces and in up to `rt_substeps` steps between two cell centres where opacity or emission change steeply; the gas still loses exactly the luminosity leaving the box. On a $64^3$ AGB snapshot (photosphere ~1 cell thick), against a $2\times$ refined grid, the ray-traced luminosity is 3% too high instead of 14% too low, and the error of the heating per cell falls from 70% to 23% (radiative transfer ~4× slower).
 * **Current status (important):** While hydrostatic equilibrium, conservative RT, and total energy conservation (~0.03%) are verified, at $64^3$ resolution (~0.75–1.5 cells per $H_p$ in an AGB test star) the superadiabatic outer envelope still inflates to $R_c \approx 1.3\text{–}1.6\,R_1$ ($T_{\mathrm{eff},c} \approx 2400\text{ K}$ vs. $3000\text{ K}$ input) with ongoing mass loss through the box boundaries. Much higher resolution ($\sim 3\text{–}4$ cells/$H_p$, $\sim 256^3$) is needed for converged global AGB models; treat coarse global $T_\mathrm{eff}$ values as experimental.
 
@@ -344,7 +348,7 @@ When `model_type = "star-in-box"` (or `"auto"` for extended stars with $H_p \gtr
 
 ## Relaxation Diagnostics & Automatic Stopping
 
-`relax.py` continuously monitors whether the 3D simulation has reached a statistically stationary state, sampling diagnostics `relax_samples` times per automatic run length (default `400`).
+`relax.py` continuously monitors whether the 3D simulation has reached a statistically stationary state, sampling diagnostics `relax_samples` times per automatic run length (default `400`). With more frames than samples, the curves and Hovmöller maps are continued to the time of the frame with the last sample, so their time axes advance in every frame.
 
 ### Convective Turnover Time & Test Window
 
@@ -395,9 +399,9 @@ Drawn every `relax_frame_stride` frames (`0` disables) and assembled into `<run_
 
 At the end of every run, snapshots within the averaging window (the last `teff_average_fraction`, or the averaging phase when `run_until_relaxed = True`) are averaged and written via 1D SPHERA's own validated writers (`sphera.marcs_io`, `sphera.atlas9_io`):
 
-* **Box-in-a-star ($\langle\mathrm{3D}\rangle_\tau$):** Calibrated Rosseland optical depth is integrated down every column; $T$, $P_\mathrm{gas}$, $\rho$, $\kappa_\mathrm{Ross}$, $z$, $v_z^2$, and turbulent pressure $\rho v_z^2$ are averaged on surfaces of constant $\tau_\mathrm{Ross}$ (Magic et al. 2013b) and equally weighted across snapshots. Plane-parallel models ($\log g \ge 4.0$) follow the MARCS plane-parallel convention; spherical models follow the spherical convention with $F_\mathrm{conv}$ scaled by $(R_1 / r)^2$.
-* **Star-in-a-box ($\langle\mathrm{3D}\rangle_\tau$ on radial rays):** $\tau_\mathrm{Ross}$ is integrated inward along 512 Fibonacci radial rays sampled every $\Delta x / 2$, averaged on constant-$\tau_\mathrm{Ross}$ surfaces, with $R = r(\langle\tau_\mathrm{Ross}\rangle = 1)$ and $\log g = \log_{10}(GM / R^2)$.
-* **Grid & columns:** Exported on the 1D reference model's depth grid over $\log_{10}\tau_\mathrm{Ross} \in [-6, +2.5]$ (refined to $0.25\text{ dex}$ on $[-5, +2]$), seamlessly stitched to the 1D reference model outside the 3D coverage (solar 3D boxes cover $\log_{10}\tau_\mathrm{Ross} \approx -7.5$ to $+7.4$, i.e. the entire file). `Pturb` stores $\langle\rho v_z^2\rangle$ (continued smoothly at constant $P_\mathrm{turb}/P_\mathrm{gas}$ beyond the 3D range), `Vconv` and `Fconv/F` store 3D RMS velocity and convective flux, $P_\mathrm{rad}$ and $g_\mathrm{rad}$ use grey Eddington values, and `RHOX` is integrated hydrostatically with local $g(r) = g(R_1/r)^2$ and $P_\mathrm{tot} = P_\mathrm{gas} + P_\mathrm{rad} + P_\mathrm{turb}$.
+* **Box-in-a-star ($\langle\mathrm{3D}\rangle_\tau$):** Calibrated Rosseland optical depth is integrated down every column; $T$, $P_\mathrm{gas}$, $\rho$, $\kappa_\mathrm{Ross}$, $z$, $v_z^2$, and turbulent pressure $\rho v_z^2$ are averaged on surfaces of constant $\tau_\mathrm{Ross}$ (Magic et al. 2013b) and equally weighted across snapshots. The columns are refined 8-fold in height ($\ln T$, $\ln P$, $\ln\rho$ linear between cells, opacities looked up there): interpolating the opacity itself between cells overestimated $\tau$ where it changes by large factors per cell (Arcturus: $T(\tau = 10)$ 800 K too low until 2026-12-25). The mean opacity is $\Delta\tau/\Delta m$ of the averaged columns. Plane-parallel models ($\log g \ge 4.0$) follow the MARCS plane-parallel convention; spherical models follow the spherical convention with $F_\mathrm{conv}$ scaled by $(R_1 / r)^2$.
+* **Star-in-a-box ($\langle\mathrm{3D}\rangle_\tau$ on radial rays):** $\tau_\mathrm{Ross}$ is integrated inward along 512 Fibonacci radial rays sampled every $\Delta x / 8$ (table lookups as above), averaged on constant-$\tau_\mathrm{Ross}$ surfaces, with $R = r(\langle\tau_\mathrm{Ross}\rangle = 1)$ and $\log g = \log_{10}(GM / R^2)$. On coarse grids this average is only indicative: at $64^3$ a cell of an AGB model spans ~3 photospheric scale heights, and even the 1D star put on that grid gives $T(\tau = 1)$ about 1000 K too high (300 K at $128^3$).
+* **Grid & columns:** Exported on the 1D reference model's depth grid over $\log_{10}\tau_\mathrm{Ross} \in [-6, +2.5]$ (refined to $0.25\text{ dex}$ on $[-5, +2]$), seamlessly stitched to the 1D reference model outside the 3D coverage (solar 3D boxes cover $\log_{10}\tau_\mathrm{Ross} \approx -7.5$ to $+7.4$, i.e. the entire file). `Pturb` stores $\langle\rho v_z^2\rangle$ (continued smoothly at constant $P_\mathrm{turb}/P_\mathrm{gas}$ beyond the 3D range), `Vconv` and `Fconv/F` store the 3D rms vertical (radial) velocity and convective flux, $P_\mathrm{rad}$ and $g_\mathrm{rad}$ use grey Eddington values, and `RHOX` is integrated hydrostatically with local $g(r) = g(R_1/r)^2$ and $P_\mathrm{tot} = P_\mathrm{gas} + P_\mathrm{rad} + P_\mathrm{turb}$.
 
 ### 1D vs. $\langle\mathrm{3D}\rangle$ Structure Plot (`compare1d.py`)
 
@@ -428,7 +432,7 @@ All parameters live on `sphera3d.RunConfig` (`sphera3d/config.py`). Defaults bel
 | `alpha_m` | `0.0` | $\alpha$-enhancement $[\alpha/\mathrm{M}]$ [dex] |
 | `c_m` | `0.0` | Carbon abundance $[\mathrm{C/M}]$ [dex] |
 | `o_m` | `None` | Oxygen abundance $[\mathrm{O/M}]$ (`None` = follows `alpha_m`) |
-| `vmicro` | `1.5` | Microturbulence [km s⁻¹] for 1D reference model & opacity bins |
+| `vmicro` | `1.5` | Microturbulence [km s⁻¹] for 1D reference model & opacity bins. At its end every run prints the value measured in the 3D model itself (see `summary.json`, `velocities_3d`), which can be set here for the next run |
 | `mass_msun` | `1.0` | Stellar mass [$M_\odot$] (sets $R_1$ and $g(z)$) |
 | `c12_c13` | `89.0` | $^{12}\mathrm{C}/^{13}\mathrm{C}$ isotopic ratio |
 | `o16_o18` | `500.0` | $^{16}\mathrm{O}/^{18}\mathrm{O}$ isotopic ratio |
@@ -457,17 +461,18 @@ All parameters live on `sphera3d.RunConfig` (`sphera3d/config.py`). Defaults bel
 | `opacity_logT` | `(3.30, 4.75, 0.025)` | Base `(min, max, step)` of opacity table $\log_{10} T$ (auto-expanded if needed) |
 | `opacity_logP` | `(-3.0, 9.5, 0.125)` | Base `(min, max, step)` of opacity table $\log_{10} P$ (auto-expanded if needed) |
 | `rt_geometry` | `"auto"` | `"auto"` (`"plane-parallel"` for $\log g \ge 4.0$, `"spherical"` below), `"plane-parallel"`, or `"spherical"` |
-| `n_mu`, `n_phi` | `2`, `4` | Gauss–Legendre inclinations per hemisphere & azimuths (`n_phi` must be even for spherical) |
-| `n_tangent` | `8` | Tangent rays per azimuth for spherical RT |
+| `n_mu`, `n_phi` | `2`, `4` | Gauss–Legendre inclinations per hemisphere (at least 2) & azimuths (`n_phi` must be even for spherical) |
+| `n_tangent` | `8` | Tangent rays per azimuth for spherical RT (at least 1) |
 | `rt_ray_sampling` | `"lookup"` | Opacity and emission on the rays: `"lookup"` (tables at the interpolated $T, P, \rho$) or `"linear"` (scheme until 2026-12-22, to reproduce older runs) |
 | `rt_substeps` | `4` | Largest number of steps between two levels where opacity or emission change steeply (`"lookup"` only) |
+| `rt_precision` | `"single"` | Arithmetic of the radiative transfer on the GPU, box in a star: `"single"` (32 bit, faster, half the RT memory) or `"double"` (64 bit, all runs until 2026-12-24). The CPU and the star in a box always use double |
 | `rad_energy_conserving` | `True` | Energy-consistent split implicit radiative heating (`False` = legacy non-conservative) |
 
 ### Hydrodynamics & Boundaries
 
 | Parameter | Default | Description |
 |---|---|---|
-| `hydro_scheme` | `"muscl"` | `"muscl"` (MUSCL-Hancock + HLLC) or `"weno5"` (WENO5-Z + HLLC-LM + SSP-RK3) |
+| `hydro_scheme` | `"muscl"` | `"muscl"` (MUSCL-Hancock + HLLC) or `"weno5"` (WENO5-Z + HLLC-LM + SSP-RK3); both for the box in a star and the star in a box |
 | `cfl` | `0.40` | CFL safety number |
 | `bottom_boundary` | `"open"` | `"open"` (fixed-entropy inflow + held $P_\mathrm{bot}$, zero net mass flux) or `"closed"` (wall + heating layer) |
 | `s_bottom` | `None` | Deep adiabat entropy [erg g⁻¹ K⁻¹] (`None` = Henyey MLT continuation of 1D model) |
@@ -507,12 +512,12 @@ All parameters live on `sphera3d.RunConfig` (`sphera3d/config.py`). Defaults bel
 | `average_turnovers`, `average_margin`, `average_max_extra` | `2.0`, `1.5`, `2.0` | Averaging phase after relaxation [turnovers] (`0` = none), factor on the limits at its end & maximum extension [turnovers] |
 | `relax_max_time_factor`, `relax_samples` | `10.0`, `400` | Safety cap ($\times t_\mathrm{run}$) & diagnostic samples per $t_\mathrm{run}$ |
 | `relax_teff_tol`, `relax_teff_error` | `0.002`, `0.002` | Fractional $T_\mathrm{eff}$ trend & mean-error tolerances |
-| `relax_flux_tol`, `relax_structure_tol` | `0.05`, `0.002` | Flux constancy & $\langle T\rangle(\tau)$ tolerances |
+| `relax_flux_tol`, `relax_structure_tol` | `0.05`, `0.002` | Flux constancy & $\langle T\rangle(\tau)$ tolerances. For giants `relax_structure_tol = 0.005` (set in `example_3d.py`) is recommended: in a Monte Carlo test with the scatter and correlation times of an Arcturus run, a steady model fails the $\langle T\rangle(\tau)$ test by chance 52% of the time with `0.002` and 17% with `0.005` |
 | `relax_trend_sigma` | `2.5` | Significance threshold ($\sigma$) for $T_\mathrm{eff}$ and $\langle T\rangle(\tau)$ trend tests |
 | `relax_entropy_tol`, `relax_vrms_tol` | `0.008`, `0.05` | Entropy (fraction of $s_\mathrm{deep}-s_\mathrm{min}$) & velocity tolerances |
 | `relax_pmode_tol`, `relax_mass_tol`, `relax_radius_tol` | `0.03`, `0.001`, `0.01` | Radial-mode, mass-drift, and global $R_*$ tolerances |
 | `relax_frame_stride`, `extra_movies_stride` | `1`, `1` | Draw relaxation pages / extra movies every $N$-th frame (`0` = off) |
-| `plots` | `None` (all) | Which plots to draw: a dict `{name: bool}` (names left out stay on) or a list of the names to draw. Names: `frames`, `relax1`, `relax2`, `relax3` (relaxation pages; box in a star: time series, flux/structure/entropy, criteria; star in a box: time series, criteria), `tomography`, `cutaway3d`, `hovmoller`, `T_tau_phase`, `limb_darkening`, `shocks_vorticity`, `power_spectrum`, `radiative_engine`, `convection_budget`, `spectral_line`, `plume_3d`, `waves_stability`, `granule_census`, `multi_wavelength`, `mlt_thermo`, `temperature_slice` (the last twelve: box in a star only), `structure_1d_vs_3d`. A plot that is off gets neither PNGs nor a video; the relaxation report, snapshots and 1D files are always made |
+| `plots` | `None` (all) | Which plots to draw: a dict `{name: bool}` (names left out stay on) or a list of the names to draw. Names: `frames`, `relax1`, `relax2`, `relax3` (relaxation pages; box in a star: time series, flux/structure/entropy, criteria; star in a box: time series, criteria), `tomography`, `cutaway3d`, `hovmoller`, `T_tau_phase`, `limb_darkening`, `shocks_vorticity`, `power_spectrum`, `radiative_engine`, `convection_budget`, `spectral_line`, `plume_3d`, `isotherms_3d`, `waves_stability`, `granule_census`, `multi_wavelength`, `mlt_thermo`, `temperature_slice` (the last thirteen: box in a star only), `structure_1d_vs_3d`. A plot that is off gets neither PNGs nor a video; the relaxation report, snapshots and 1D files are always made |
 | `frame_width`, `frame_height` | `1600`, `900` | Frame pixel dimensions (must be even for H.264) |
 | `video_fps`, `video_crf`, `video_streaming` | `12`, `20`, `True` | MP4 frame rate, H.264 quality CRF, and live streaming toggle |
 | `show_velocity_arrows` | `True` | Draw velocity quiver arrows on the temperature slice of `frame_*.png` (`False` = hide) |
@@ -527,15 +532,24 @@ All parameters live on `sphera3d.RunConfig` (`sphera3d/config.py`). Defaults bel
 
 ## Backends, GPU Memory & Performance
 
-* **GPU (`use_gpu = True`):** Hydrodynamics (both MUSCL and WENO5, including open/closed boundaries), EOS/opacity interpolation, radiative $\lambda$, radiative transfer (plane-parallel & spherical), and the implicit energy update all execute in fused FP64 CuPy/CUDA `RawKernel`s. GPU and CPU results agree to machine rounding ($\sim 10^{-15}\text{–}10^{-16}$).
+* **GPU (`use_gpu = True`):** Hydrodynamics (both MUSCL and WENO5, including open/closed boundaries), EOS/opacity interpolation, radiative $\lambda$, radiative transfer (plane-parallel & spherical), and the implicit energy update all execute in fused CuPy/CUDA `RawKernel`s: FP64 throughout, except the radiative transfer of the box in a star (next point). In FP64, GPU and CPU results agree to machine rounding ($\sim 10^{-15}\text{–}10^{-16}$).
+* **Precision (`rt_precision`, box in a star, GPU):** By default the radiative transfer (`gpu_rt.py`, `rt_spherical.py`) computes in 32 bit; hydrodynamics, EOS, the implicit energy update, images and line profiles stay in 64 bit. Gaming GPUs are up to 64x slower in 64 bit. `rt_precision = "double"` runs the former kernels, bit-identical to runs before 2026-12-24; it may be switched when a run is continued. Tests of 2026-12-24 ($64^3$, developed convection): the same gas solved in both precisions, then the same snapshot evolved in both:
+
+  | Star | RT solve, 64 → 32 bit | $T_\mathrm{eff}$ difference, same gas | Evolved | Largest $T_\mathrm{eff}(t)$ difference | Largest $\langle T\rangle(z)$ difference |
+  |---|---|---|---|---|---|
+  | Red dwarf (3000 K, $\log g$ 5.5; 12 bins, 16 rays) | 77 → 4.7 ms | 0.0006 K | 10 s | 0.001 K | no visible difference |
+  | Sun (8 bins, 16 rays) | 77 → 3.9 ms | 0.0001 K | 300 s, 1043 steps | 0.0002 K | 0.02 K |
+  | Arcturus (spherical, 8 bins, 80 ray families) | 721 → 34 ms | 0.0004 K | 5.6 h, 195 steps | 0.0006 K | 0.008 K |
+
+  Single cells can differ by more (up to 80 K in the Sun after 300 s, rms 0.3 K): the flow is chaotic, and small differences grow at sharp fronts. Whole time steps, red dwarf: 103 → 39 ms ($64^3$, GPU memory pool 1.8 → 1.0 GB), 323 → 125 ms ($96^3$, 5.9 → 3.2 GB); Arcturus $64^3$: 0.96 → 0.14 s, including start-up and output.
 * **GPU memory management:**
   * Ray families and opacity bins are processed in dynamically sized chunks (`gpu_rt.rt_chunks`) using persistent `WorkBuffers` reused every step without reallocation stalls.
   * CuPy's memory pool is capped at 95% of free VRAM at startup (`backend.limit_gpu_memory_pool`) to prevent silent Windows sysmem/PCIe fallback.
-  * `backend.release_memory()` clears residual tracebacks and cached allocations from earlier interactive runs (e.g. Spyder/IPython) before allocating.
+  * Every run, new or continued, first clears the GPU memory earlier runs in the same Python session still hold (`sphera/memory.py`, shared with the 1D code; the log line `Memory cleared at the start` gives the amount). This includes runs that were stopped or failed: consoles such as Spyder's keep their last error, and with it all arrays of the stopped run.
 * **CPU (`use_gpu = False` or no CuPy):** Multi-threaded Numba kernels (`cpu_numba.py`) mirror the fused GPU kernels across all CPU cores. Set environment variable `SPHERA3D_NUMBA=0` to force the pure-NumPy reference path for debugging.
 * **Background I/O:** Frame rendering runs in `frame_workers` separate processes (`FrameWriter`) while `VideoStreams` pipes finished frames to `ffmpeg` asynchronously, keeping the GPU near 100% utilization.
 
-### Reference Step Timings (RTX 5070 Ti Laptop, 12.8 GB VRAM, FP64)
+### Reference Step Timings (RTX 5070 Ti Laptop, 12.8 GB VRAM, `rt_precision = "double"`)
 
 | Configuration | Grid | Time / Step | Notes |
 |---|---|---|---|
@@ -545,6 +559,7 @@ All parameters live on `sphera3d.RunConfig` (`sphera3d/config.py`). Defaults bel
 | Arcturus, WENO5, 8 bins, spherical (80 ray families) | $128^3$ | `1.12 s` | Chunked spherical RT |
 | Arcturus, WENO5, 8 bins, spherical (80 ray families) | $192^3$ | `4.36 s` | Chunked spherical RT |
 | Global AGB star-in-a-box, 4 bins, 26 / 14 rays | $128^3$ | `0.21 s / 0.11 s` | RT solve only |
+| Global AGB star-in-a-box, hydro step WENO5 / MUSCL | $64^3$ | `0.16 s / 0.13 s` | Hydro only, measured while another run shared the GPU |
 
 ---
 

@@ -36,10 +36,11 @@ def _log_mean(xp, c0, c1):
 class RadiativeTransfer3D:
     def __init__(self, xp: Any, nx: int, ny: int, nz: int, dx: float, dy: float, z: np.ndarray,
                  n_mu: int = 2, n_phi: int = 4, geometry: str = "plane-parallel", R1: float = None,
-                 n_tangent: int = 8):
+                 n_tangent: int = 8, precision: str = "double", dz: np.ndarray = None):
         """z: cell-centre heights (nz,), increasing upwards, may be non-uniform. geometry: "plane-parallel"
         (straight vertical/inclined rays in the box) or "spherical" (rt_spherical.py: straight rays through a
-        spherical shell of radius R1 + z, with n_tangent tangent rays; needs R1)."""
+        spherical shell of radius R1 + z, with n_tangent tangent rays; needs R1). precision: "single" = 32-bit arithmetic inside the
+        GPU solvers (gpu_rt.py; the CPU always computes in 64 bit). dz: cell heights (None: from the centres)."""
         if geometry not in ("plane-parallel", "spherical"):
             raise ValueError("geometry must be 'plane-parallel' or 'spherical'")
         self.geometry = geometry
@@ -53,8 +54,18 @@ class RadiativeTransfer3D:
         self.nx, self.ny, self.nz = nx, ny, nz
         from .gpu_ops import is_cupy
         self._gpu = is_cupy(xp)
+        self.single = self._gpu and precision == "single"
+        if self._sph is not None:
+            self._sph.single = self.single
         self.hz = xp.asarray(np.diff(np.asarray(z, dtype=np.float64)))[:, None, None]   # (nz-1, 1, 1) centre spacing
         zz = np.asarray(z, dtype=np.float64)
+        if dz is None:
+            dz = np.gradient(zz)
+        self._dz_cell = xp.asarray(np.asarray(dz, dtype=np.float64))                    # column sums (_match_flux)
+        self._h0 = float(zz[1] - zz[0])
+        self._area_top = self._area_bot = 1.0              # (radius / R1)^2 of the top and the bottom level
+        if geometry == "spherical":
+            self._area_top, self._area_bot = ((float(R1) + float(zz[-1])) / float(R1)) ** 2, ((float(R1) + float(zz[0])) / float(R1)) ** 2
         self.z2 = xp.asarray(zz[2:] - zz[:-2])[:, None, None]                           # (nz-2, 1, 1)
         # 3-point Lagrange derivative weights at the inner levels (2nd order on the stretched grid, whose neighbouring
         # cells differ by up to ~30%: the plain central difference keeps an O(h2 - h1) error there)
@@ -146,7 +157,31 @@ class RadiativeTransfer3D:
         want_jms = False: the GPU paths return None for J - S and do not allocate it (n_bin x cells).
         gas: (T, P, rho) of the cells, used if set_ray_tables() was called: chi and S on the rays are then looked up
         at the interpolated gas (chi and S here still give the cells' own opacity and emission in the heating).
+        The heating is made to agree with the emergent flux (_match_flux).
         """
+        Q, flux, jms = self._solve(chi, S, tau_top_vert, want_jms, gas)
+        return self._match_flux(Q, flux, chi, S), flux, jms
+
+    MATCH_MAX = 0.05                # largest relative change of Q made by _match_flux
+
+    def _match_flux(self, Q: Any, flux: Any, chi: Any, S: Any):
+        """Q with its horizontally averaged column sum equal to F_bottom - F_top (R_top / R1)^2: the energy the gas loses
+        is then the one that Teff is measured from. Q is evaluated at the cell centres, and across the cooling peak
+        (chi changes by a factor ~2 per cell) its sum over the cells was 0.8-1.4% larger than the flux that leaves (Teff
+        3-4 permille too low; until 2026-12-25). Every cell's Q changes by the same fraction of |Q|, limited to
+        MATCH_MAX. F_bottom: the solver's diffusion condition; where it carries much of the flux (a box in a radiative
+        zone) its error would enter, so the correction fades out as 1 - F_bottom / F_top."""
+        xp = self.xp
+        q_mean = xp.sum(self._dz_cell * xp.mean(Q, axis=(1, 2)))
+        q_abs = xp.sum(self._dz_cell * xp.mean(xp.abs(Q), axis=(1, 2)))
+        f_top = xp.mean(flux) * self._area_top
+        dtau0 = 0.5 * (chi[:, 0] + chi[:, 1]) * self._h0
+        f_bot = 4.0 * math.pi / 3.0 * self._area_bot * xp.sum(xp.mean((S[:, 0] - S[:, 1]) / xp.maximum(dtau0, 1.0), axis=(1, 2)))
+        fade = xp.clip(1.0 - xp.abs(f_bot) / xp.maximum(xp.abs(f_top), 1.0e-300), 0.0, 1.0)
+        eps = xp.clip((f_bot - f_top - q_mean) / xp.maximum(q_abs, 1.0e-300), -self.MATCH_MAX, self.MATCH_MAX) * fade
+        return Q + eps * xp.abs(Q)
+
+    def _solve(self, chi: Any, S: Any, tau_top_vert: Any, want_jms: bool = True, gas: Any = None):
         ray = None
         if self.ray is not None and gas is not None:
             ray = self.ray.set_state(*gas, chi, tau_top_vert)
@@ -160,7 +195,7 @@ class RadiativeTransfer3D:
         if self.use_fused:
             if self._fused is None:
                 from .gpu_rt import FusedRT
-                self._fused = FusedRT(self)
+                self._fused = FusedRT(self, self.single)
             return self._fused.solve(chi, S, tau_top_vert, want_jms, ray)
         xp = self.xp
         nz = self.nz

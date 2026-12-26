@@ -4,8 +4,8 @@ The page copies page 1 of the 1D code's diagnostic PDF (sphera_plots.py, "Atmosp
 Spherical Geometry"): eight panels against log10 tau_Ross: T, pressures, density, Rosseland opacity, column mass,
 height (plane-parallel) or extension (spherical), effective gravity (plane-parallel) or radius (spherical), and the
 electron density. On every panel the SPHERA 1D reference model of the run is drawn in the colours of the 1D page and
-the 3D average of export1d.py (<3D> over surfaces of constant tau_Ross for a box in a star, shell average for a star
-in a box, over the snapshots of the Teff averaging window) in black. The x axis spans the log tau_Ross range of the
+the 3D average of export1d.py (<3D> over surfaces of constant tau_Ross, over the snapshots of the Teff averaging window)
+in black. The x axis spans the log tau_Ross range of the
 1D model only; the 3D curves are cut to it (and never drawn below log tau_Ross = 9).
 
 Notes on the 3D curves:
@@ -288,8 +288,7 @@ def plot_structure_comparison(path: str, cfg, ref, avg: dict, eos, teff_3d: floa
 
         t0, t1 = avg.get("t_window", (math.nan, math.nan))
         unit, f = ("d", 86400.0) if t1 >= 2 * 86400.0 else ("h", 3600.0) if t1 >= 2 * 3600.0 else ("s", 1.0)
-        how = (r"$\langle\mathrm{3D}\rangle$ (on $\tau_\mathrm{Ross}$ surfaces)" if model == "box-in-star"
-               else r"$\langle\mathrm{3D}\rangle$ (shell average)")
+        how = r"$\langle\mathrm{3D}\rangle$ (on $\tau_\mathrm{Ross}$ surfaces)"
         geo = "Plane-Parallel" if pp else "Spherical"
 
         handles = [

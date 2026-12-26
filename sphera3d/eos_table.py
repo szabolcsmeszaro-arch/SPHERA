@@ -171,9 +171,10 @@ def build_eos_table(
 ) -> EOSTable:
     """Build (or load from ``cache_dir``) the (rho, e) EOS table for the abundance table ``abund``."""
     from sphera.eos_chemistry import EOSSolver
+    from sphera.version import EOS_TABLE_VERSION
 
     key_src = (np.asarray(abund.ratio_to_h, dtype=np.float64).tobytes()
-               + repr((logT_range, dlogT, logP_range, dlogP, logrho_range, n_rho, n_e, "eos3d_v7")).encode())
+               + repr((logT_range, dlogT, logP_range, dlogP, logrho_range, n_rho, n_e, EOS_TABLE_VERSION)).encode())
     key = hashlib.sha1(key_src).hexdigest()[:16]
     path = os.path.join(cache_dir, f"eos3d_{key}.npz") if cache_dir else None
     if path and os.path.exists(path):

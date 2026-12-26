@@ -12,6 +12,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 import warnings
 import numpy as np
 import requests
+from scipy.special import erfcx
 
 from .abundances import SOLAR_C12_C13, SOLAR_O16_O18, SOLAR_TI_ISOTOPES
 from .atomic_opacity import _voigt_humlicek
@@ -1779,6 +1780,61 @@ def _extend_h5_table_high_T(
     return np.concatenate([T_grid, T_ext]), ln_out
 
 
+def _broaden_sampled_xsec(
+    data: np.ndarray,
+    nu_cm1: np.ndarray,
+    T_grid: np.ndarray,
+    P_grid: np.ndarray,
+    mass_amu: float,
+    vmicro_kms: float,
+    mol_base: str,
+) -> np.ndarray:
+    """Add microturbulence to cross-sections (nP, nT, nNu) sampled at points much farther apart than a line is wide.
+
+    The ExoMolOP tables (R = 15000: one point every 20 km/s) hold thermally and pressure-broadened lines, about
+    1-3 km/s wide, so the turbulent profile cannot be convolved with them: the points between are not there. What an
+    opacity-sampling model needs is the right distribution of values. Lines wider by the factor s cover s times more
+    of the spectrum at 1/s of the strength, and so does the mean of s independent samples. Every point therefore
+    becomes the mean of itself and its next neighbours, of n points with n = 1, 2, 3 ... chosen so that n averages to
+    s over the spectrum: a further point is added where s + u exceeds the next integer, u = fixed, evenly spread
+    numbers between 0 and 1 (with a short ramp, so that the result is continuous in T and P). A weighted mean over a
+    fixed number of points would cover too much of the spectrum for s below 2.
+    s = ratio of 1 / int phi^2 dnu (phi = Voigt profile) with and without microturbulence; it goes to 1 (no change)
+    for vmicro = 0 and where pressure broadening dominates.
+    """
+    if vmicro_kms <= 0.0 or data.shape[2] < 3:
+        return data
+    gh2, nh2, ghe, nhe = EXOMOL_BROAD_DEFAULTS.get(mol_base, _EXOMOLOP_FALLBACK_BROAD)
+    T = np.asarray(T_grid, dtype=np.float64)
+    vth2 = 2.0 * 1.380649e-16 * T / (mass_amu * M_U)                                    # [cm^2/s^2]
+    f_nu = np.asarray(nu_cm1, dtype=np.float64) / (math.sqrt(2.0) * C_LIGHT)
+    sig0 = np.sqrt(vth2)[:, None] * f_nu                                                # Gaussian sigma [cm^-1]
+    sig1 = np.sqrt(vth2 + (vmicro_kms * 1.0e5) ** 2)[:, None] * f_nu
+    gam = _BROAD_X_H2 * gh2 * (296.0 / T) ** nh2 + _BROAD_X_HE * ghe * (296.0 / T) ** nhe   # HWHM [cm^-1/bar]
+
+    n = data.shape[2]
+    i = np.arange(n)
+    u = (i * 0.6180339887498949) % 1.0
+    side = np.where((i * 0.7548776662466927) % 1.0 < 0.5, 1, -1)        # first neighbour: to the left or to the right
+    ramp = 0.3
+    out = np.empty_like(data)
+    for ip, P in enumerate(P_grid):
+        g = (gam * float(P) * 1.0e-6)[:, None]
+        # int phi^2 dnu = erfcx(gamma / sigma) / (2 sqrt(pi) sigma)
+        s = (sig1 / sig0) * (erfcx(g / sig0) / erfcx(g / sig1))
+        x = s + u
+        row = data[ip]
+        num = row.astype(np.float64)
+        den = np.ones_like(num)
+        for m in range(2, int(math.ceil(float(s.max()) + 1.0 + ramp)) + 1):
+            w = np.clip((x - m) / ramp + 0.5, 0.0, 1.0)                 # weight of the m-th point
+            off = (m // 2) * (1 if m % 2 == 0 else -1) * side
+            num += w * row[:, np.clip(i + off, 0, n - 1)]
+            den += w
+        out[ip] = num / den
+    return out
+
+
 def _build_from_taurex_h5(
     mol_name: str,
     h5_path: str,
@@ -1786,12 +1842,12 @@ def _build_from_taurex_h5(
     vmicro_kms: float,
     pf_path: Optional[str] = None,
     mol_base: Optional[str] = None,
+    mass_amu_override: Optional[float] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Optional[float]]:
-    """Load ExoMolOP .xsec.TauREx.h5 and resample onto the model's OS wavelength grid.
+    """Load ExoMolOP .xsec.TauREx.h5, add microturbulence and resample onto the model's OS wavelength grid.
 
-    Note: ``vmicro_kms`` is accepted for API compatibility and intentionally not applied here:
-    ExoMolOP HDF5 cross-sections are point-sampled rather than bin-averaged, so smoothing them
-    with a Gaussian kernel would mix line peaks into continuum windows and bias the ODF.
+    The microturbulence is added on the file's own grid (its points are independent samples; neighbours on the OS grid
+    can be the same point), see _broaden_sampled_xsec. Until 2026-12-25 it was left out for these tables.
     """
     if not HAS_H5PY:
         raise ImportError(
@@ -1849,6 +1905,13 @@ def _build_from_taurex_h5(
     P_grid = P_grid[p_ord]
     T_grid = t_arr[t_ord]
     data = data[p_ord][:, t_ord, :]
+    base_key = mol_base if mol_base is not None else mol_name.split("/")[0]
+    mass_amu = (
+        float(mass_amu_override)
+        if mass_amu_override is not None
+        else EXOMOL_REGISTRY.get(base_key, ("", "", (), False, 30.0))[4]
+    )
+    data = _broaden_sampled_xsec(data, 1.0e7 / wl_h5_sorted, T_grid, P_grid, mass_amu, vmicro_kms, base_key)
 
     valid = (wl_grid_nm >= wl_h5_sorted[0]) & (wl_grid_nm <= wl_h5_sorted[-1])
     wl_q = wl_grid_nm[valid]
@@ -1865,7 +1928,6 @@ def _build_from_taurex_h5(
     ln_interp = np.log(np.maximum(data[:, :, idx_near].astype(np.float64), 1.0e-38)).astype(np.float32)
 
     t_native_max: Optional[float] = float(T_grid[-1]) if len(T_grid) > 0 else None
-    base_key = mol_base if mol_base is not None else mol_name.split("/")[0]
     T_grid, ln_interp = _extend_h5_table_high_T(T_grid, ln_interp, wl_q, pf_path, base_key, P_grid=P_grid)
     nT = len(T_grid)
 
@@ -2059,14 +2121,16 @@ def _local_source_sig(
     return h.hexdigest()[:16]
 
 
-_OBSOLETE_H5_RE = re.compile(r"^os_cache_h5_v[1-8]_.*\.npz$")
+_OBSOLETE_H5_RE = re.compile(r"^os_cache_h5_v[1-9]_.*\.npz$")
 _OBSOLETE_PB_RE = re.compile(r"^os_cache_pb[1-5]_.*\.npz$")
 _LEGACY_V13_RE = re.compile(r"^os_cache_v[1-3]_.*\.npz$")
 _LEGACY_V4_RE = re.compile(r"^os_cache_v4_([0-9a-fA-F]+)\.npz$")
-_ACTIVE_H5_RE = re.compile(r"^os_cache_h5_v9_.*\.npz$")
+_ACTIVE_H5_RE = re.compile(r"^os_cache_h5_v10_.*\.npz$")
 _ACTIVE_NOBROAD_RE = re.compile(r"^os_cache_nobroad_v4_([0-9a-fA-F]+)\.npz$")
-_ACTIVE_MODERN_RE = re.compile(r"^(?:os_cache_h5_v9_|os_cache_pb6_).*\.npz$")
+_ACTIVE_MODERN_RE = re.compile(r"^(?:os_cache_h5_v10_|os_cache_pb6_).*\.npz$")
 _OBSOLETE_ISO_RE = re.compile(r"^os_iso_v(?:(?:[1-9]|1[01])_(?!nobroad_)|[1-8]_nobroad_).*\.npz$")
+# blends with an ExoMolOP main isotopologue made before microturbulence was added to those tables (2026-12-25)
+_OBSOLETE_ISO_H5_RE = re.compile(r"^os_iso_v(?:12_(?!nobroad_)|9_nobroad_).*\.npz$")
 
 
 def prune_stale_exomol_caches(
@@ -2085,6 +2149,7 @@ def prune_stale_exomol_caches(
     for dp, _, fns in os.walk(exomol_root_or_dir):
         has_h5_modern = any(_ACTIVE_H5_RE.match(fn) for fn in fns)
         has_modern = any(_ACTIVE_MODERN_RE.match(fn) for fn in fns)
+        has_h5_source = any(fn.endswith(".h5") for fn in fns)
         nobroad_hashes = set()
         for fn in fns:
             m_nb = _ACTIVE_NOBROAD_RE.match(fn)
@@ -2116,6 +2181,7 @@ def prune_stale_exomol_caches(
                 or bool(_OBSOLETE_PB_RE.match(fn))
                 or bool(_LEGACY_V13_RE.match(fn))
                 or bool(_OBSOLETE_ISO_RE.match(fn))
+                or (has_h5_source and bool(_OBSOLETE_ISO_H5_RE.match(fn)))
             )
             if not remove:
                 m_v4 = _LEGACY_V4_RE.match(fn)
@@ -2159,8 +2225,7 @@ def _load_or_build_single_iso_arrays(
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Optional[float]]:
     """Load or compute (T_grid, P_grid, ln_xsec, t_native_max) for a single molecule or isotopologue."""
     cache_dir = os.path.join(data_dir, "exomol_data", sub_rel_dir if sub_rel_dir is not None else mol_name)
-    wl_only_hash = hashlib.sha1(np.asarray(wl_grid_nm, dtype=np.float64).tobytes()).hexdigest()[:12]
-    h5_cache_file = os.path.join(cache_dir, f"os_cache_h5_v9_{wl_only_hash}.npz")
+    h5_cache_file = os.path.join(cache_dir, f"os_cache_h5_v10_{grid_hash}.npz")
     pb_cache_file = os.path.join(cache_dir, f"os_cache_pb6_{grid_hash}.npz")
     nobroad_cache_file = os.path.join(cache_dir, f"os_cache_nobroad_v4_{grid_hash}.npz")
     legacy_cache_file = os.path.join(cache_dir, f"os_cache_v4_{grid_hash}.npz")
@@ -2279,6 +2344,7 @@ def _load_or_build_single_iso_arrays(
             vmicro_kms,
             pf_path=pf_local,
             mol_base=mol_name,
+            mass_amu_override=mass_ov,
         )
         if not save_h5_cache:
             return T_g, P_g, ln_x, t_native_max
@@ -2401,6 +2467,7 @@ def _iso_blend_cache_path(
     """Compute cache file path for a multi-isotopologue blended opacity table."""
     hi = hashlib.sha1()
     ensured_broad_for_mol = False
+    any_h5 = False
     for idx_sp, (sp, wt) in enumerate(zip(specs, weights)):
         sub_dir = None if idx_sp == 0 else os.path.join(mol, sp[2])
         loc_f = _find_local_mol_files(mol, data_dir, sub_rel_dir=sub_dir)
@@ -2415,8 +2482,11 @@ def _iso_blend_cache_path(
             _ensure_broad_files(mol, data_dir)
             ensured_broad_for_mol = True
             loc_f = _find_local_mol_files(mol, data_dir, sub_rel_dir=sub_dir)
+        any_h5 = any_h5 or bool(loc_f["h5"])
         sig = _local_source_sig(loc_f, include_broad=pressure_broadening, mol_name=mol) if has_sp_local else ""
         hi.update(f"{sp[2]}:{wt:.10g}:{sig};".encode("ascii"))
+    if any_h5:                                # ExoMolOP tables with microturbulence; line-list blends are unchanged
+        iso_prefix = {"os_iso_v12_": "os_iso_v13_", "os_iso_v9_nobroad_": "os_iso_v10_nobroad_"}[iso_prefix]
     iso_hash = hi.hexdigest()[:10]
     mol_root_dir = os.path.join(data_dir, "exomol_data", mol)
     return os.path.join(mol_root_dir, f"{iso_prefix}{grid_hash}_{iso_hash}.npz")

@@ -15,6 +15,7 @@
 13. Granule morphology segmentation, equivalent-diameter census & horizontal divergence (box-in-a-star)
 14. Multi-wavelength UV (350 nm), CIE 1931 true-color RGB, H-band (1.64 um) & CO band (4.65 um) surface maps + formation heights (box-in-a-star)
 15. 3D MLT thermodynamics: adiabatic index Gamma_1, superadiabatic gradient nabla vs nabla_ad & velocity split (box-in-a-star)
+16. 3D volumetric temperature isotherm surfaces (8 temperatures, 4 per panel; box-in-a-star)
 """
 
 import math
@@ -26,7 +27,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 from matplotlib.colors import LogNorm, PowerNorm, SymLogNorm, TwoSlopeNorm  # noqa: E402
-from matplotlib.ticker import NullFormatter  # noqa: E402
+from matplotlib.ticker import MaxNLocator, NullFormatter  # noqa: E402
 import matplotlib.pyplot as plt  # noqa: E402
 
 from .mono_opacity import BANDS_NM, N_G  # noqa: E402
@@ -376,9 +377,11 @@ def phase_bounds_from_ref(ref, global_mode: bool = False) -> Tuple[np.ndarray, n
     return lt_grid, T_bins, ref_lt, ref_T
 
 
-def extra_axis_limits(Hp_cm: float, t_u_s: float, logg: float) -> Dict[str, object]:
+def extra_axis_limits(Hp_cm: float, t_u_s: float, logg: float, conv_ratio: float = 1.0) -> Dict[str, object]:
     """Fixed per-run x/y-axis limits for time-evolving extra-movie panels so axes stay constant across every frame
-    while automatically adapting to dwarfs vs. giants."""
+    while automatically adapting to dwarfs vs. giants. conv_ratio: speed of the convection relative to the sound speed,
+    Sun = 1 (scaling.convection_speed_ratio): cool dwarfs have ~0.2, and with the Sun's limits their velocities,
+    Mach numbers and contrasts (~ conv_ratio^2) were invisible (until 2026-12-25)."""
     c_T_kms = max(float(Hp_cm) / max(float(t_u_s), 1e-30) / 1.0e5, 1.0)
     giant = min(max((4.4 - float(logg)) / 2.8, 0.0), 1.0)
     vz_lim = max(2.0 * math.ceil(((1.8 + 1.3 * giant) * c_T_kms) / 2.0), 6.0)
@@ -399,8 +402,25 @@ def extra_axis_limits(Hp_cm: float, t_u_s: float, logg: float) -> Dict[str, obje
     gran_d_lim = float(20.0 * float(Hp_cm) / MM)
     mwl_c_lim = float(45.0 + 10.0 * giant)
     cs_lim = float(2.0 * math.ceil(max(18.0, 3.0 * c_T_kms) / 2.0))
-    pwr_i_lo = float(round(0.55 - 0.20 * giant, 2))
-    pwr_i_hi = float(round(1.45 + 0.20 * giant, 2))
+    i_lim = 0.45 + 0.20 * giant
+    fc = 1.0
+    q = float(conv_ratio)
+    if q < 0.7:
+        def nice(x):                                         # next larger 1, 1.5, 2, 3, 4, 5, 6, 8 x 10^n
+            p = 10.0 ** math.floor(math.log10(x))
+            return float(next(m for m in (1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0) if m * p >= x * 0.999) * p)
+        fc = max(q * q, 0.01)
+        vz_lim, ma_lim, pt_lim = nice(0.8 * q * vz_lim), nice(q * ma_lim), nice(1.5 * fc * pt_lim)
+        cs_lim = nice(3.0 * c_T_kms)
+        bis_lo, bis_hi = -nice(q * abs(bis_lo)), nice(q * bis_hi)
+        i_lim, mwl_c_lim = nice(1.5 * fc * i_lim), nice(3.0 * fc * mwl_c_lim)
+        fc = i_lim / 0.45
+    # tau_Ross = 1 relief around its mean height: up to ~1.9 H_p in giants (start-up peaks), ~ contrast in slow dwarfs;
+    # bolometric contrast at any mu: up to ~20%
+    relief_lim_km = 2.0 * min(1.0, 2.0 * fc) * float(Hp_cm) / 1.0e5
+    clv_c_lim = 25.0 if q >= 0.7 else nice(30.0 * fc)
+    pwr_i_lo = float(round(1.0 - i_lim, 4))
+    pwr_i_hi = float(round(1.0 + i_lim, 4))
     return {
         "vz_lim": float(vz_lim),
         "ma_lim": float(ma_lim),
@@ -419,6 +439,10 @@ def extra_axis_limits(Hp_cm: float, t_u_s: float, logg: float) -> Dict[str, obje
         "cs_lim": cs_lim,
         "pwr_i_lo": pwr_i_lo,
         "pwr_i_hi": pwr_i_hi,
+        "slow": q < 0.7,
+        "contrast_f": min(fc, 1.0),
+        "relief_lim_km": float(relief_lim_km),
+        "clv_c_lim": float(clv_c_lim),
     }
 
 
@@ -733,6 +757,273 @@ def _raycast_volume_fast(vol_a: np.ndarray, vol_b: np.ndarray, mode: str, z0_fra
     return rgb, proj, half
 
 
+def _round_iso_temp(val: float) -> float:
+    return round(val / 100.0) * 100.0 if val < 10000.0 else round(val / 500.0) * 500.0
+
+
+def isotherm_levels_from_T(T_arr: np.ndarray, n: int = 8) -> np.ndarray:
+    """Fixed per-run log-spaced isotherm temperatures (default 8, 4 per panel) spanning the full T range."""
+    Ta = np.asarray(T_arr, dtype=np.float64)
+    Ta = np.where(np.isfinite(Ta) & (Ta > 0.0), Ta, np.nan)
+    if Ta.ndim == 3:
+        lm = np.nanmean(Ta, axis=(1, 2))
+        T_lo = max(float(np.nanpercentile(Ta, 2.0)), float(np.nanmin(lm)) * 1.03)
+        T_hi = min(float(np.nanpercentile(Ta, 98.0)), float(np.nanmax(lm)) * 0.96)
+    else:
+        T_lo = float(np.nanmin(Ta)) * 1.03
+        T_hi = float(np.nanmax(Ta)) * 0.96
+    if not (math.isfinite(T_lo) and math.isfinite(T_hi)) or T_hi <= T_lo * 1.15:
+        T_lo = max(float(np.nanmin(Ta)), 500.0)
+        T_hi = max(float(np.nanmax(Ta)), T_lo * 1.5)
+    raw = np.geomspace(T_lo, T_hi, int(n))
+    lvls = np.array([_round_iso_temp(float(v)) for v in raw], dtype=np.float64)
+    # Guarantee strictly increasing levels for very narrow temperature ranges
+    for i in range(1, len(lvls)):
+        if lvls[i] <= lvls[i - 1]:
+            lvls[i] = lvls[i - 1] + (100.0 if lvls[i - 1] < 10000.0 else 500.0)
+    return lvls
+
+
+def _hex_to_rgb_f32(h: str) -> np.ndarray:
+    s = h.lstrip("#")
+    return np.array([int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)], dtype=np.float32) / 255.0
+
+
+def _raycast_isotherms_fast(vol_lnT: np.ndarray, iso_vals: np.ndarray, colors_rgb: np.ndarray, alphas: np.ndarray,
+                            W: int = 480, H: int = 400, n_steps: int = 128,
+                            elev_deg: float = 24.0, azim_deg: float = -52.0):
+    """Front-to-back ray-caster for 4 shaded translucent 3D isosurfaces (Numba @njit with vectorized NumPy fallback)."""
+    el, az = math.radians(elev_deg), math.radians(azim_deg)
+    cam_pos = np.array([math.cos(el) * math.cos(az), math.cos(el) * math.sin(az), math.sin(el)], dtype=np.float64)
+    fwd = -cam_pos
+    right = np.cross(fwd, np.array([0.0, 0.0, 1.0]))
+    right /= np.linalg.norm(right)
+    up = np.cross(right, fwd)
+    up /= np.linalg.norm(up)
+
+    aspect = np.array([1.0, 1.0, 0.72], dtype=np.float64)
+    half_b = 0.5 * aspect
+    u_lin = np.linspace(-0.88, 0.88, W)
+    v_lin = np.linspace(-0.74, 0.74, H)
+    bg = (14.0 / 255.0, 17.0 / 255.0, 23.0 / 255.0)
+    iso_f = np.asarray(iso_vals, dtype=np.float32)
+    col_f = np.asarray(colors_rgb, dtype=np.float32)
+    al_f = np.asarray(alphas, dtype=np.float32)
+
+    from .cpu_numba import available as numba_ok, raycast_isotherms as nb_iso
+    if numba_ok():
+        rgb = nb_iso(vol_lnT, iso_f, col_f, al_f, W, H, n_steps, right, up, fwd, aspect,
+                     float(u_lin[0]), float(u_lin[1] - u_lin[0]), float(v_lin[0]), float(v_lin[1] - v_lin[0]), bg)
+    else:
+        light = (-0.55 * right + 0.68 * up - 0.48 * fwd).astype(np.float64)
+        light /= np.linalg.norm(light)
+        half_v = light - fwd
+        half_v /= np.linalg.norm(half_v)
+        gz_raw = np.gradient(vol_lnT, axis=0) * (vol_lnT.shape[0] - 1) / float(aspect[2])
+        gx_raw = np.gradient(vol_lnT, axis=1) * (vol_lnT.shape[1] - 1) / float(aspect[0])
+        gy_raw = np.gradient(vol_lnT, axis=2) * (vol_lnT.shape[2] - 1) / float(aspect[1])
+        nz_u, nx_u, ny_u = vol_lnT.shape
+
+        def _samp(arr3, fx, fy, fz):
+            px = np.clip(fx * (nx_u - 1), 0.0, nx_u - 1.0001)
+            py = np.clip(fy * (ny_u - 1), 0.0, ny_u - 1.0001)
+            pz = np.clip(fz * (nz_u - 1), 0.0, nz_u - 1.0001)
+            ix0, iy0, iz0 = px.astype(np.int32), py.astype(np.int32), pz.astype(np.int32)
+            dx_, dy_, dz_ = px - ix0, py - iy0, pz - iz0
+            ox_, oy_, oz_ = 1.0 - dx_, 1.0 - dy_, 1.0 - dz_
+            ix1, iy1, iz1 = ix0 + 1, iy0 + 1, iz0 + 1
+            return (
+                oz_ * (ox_ * (oy_ * arr3[iz0, ix0, iy0] + dy_ * arr3[iz0, ix0, iy1])
+                       + dx_ * (oy_ * arr3[iz0, ix1, iy0] + dy_ * arr3[iz0, ix1, iy1]))
+                + dz_ * (ox_ * (oy_ * arr3[iz1, ix0, iy0] + dy_ * arr3[iz1, ix0, iy1])
+                         + dx_ * (oy_ * arr3[iz1, ix1, iy0] + dy_ * arr3[iz1, ix1, iy1]))
+            )
+
+        UU, VV = np.meshgrid(u_lin, v_lin)
+        ro = UU[..., None] * right + VV[..., None] * up - 1.5 * fwd
+        inv_d = np.where(np.abs(fwd) > 1e-12, 1.0 / np.where(np.abs(fwd) > 1e-12, fwd, 1.0), 1e12)
+        t1, t2 = (-half_b - ro) * inv_d, (half_b - ro) * inv_d
+        tmin = np.max(np.minimum(t1, t2), axis=-1)
+        tmax = np.min(np.maximum(t1, t2), axis=-1)
+        hit_y, hit_x = np.where(tmax > tmin)
+        ro_h = ro[hit_y, hit_x].astype(np.float32)
+        t0_h = tmin[hit_y, hit_x].astype(np.float32)
+        dt_h = ((tmax[hit_y, hit_x] - tmin[hit_y, hit_x]) / n_steps).astype(np.float32)
+        fwd_f, half_f, inv_a = fwd.astype(np.float32), half_b.astype(np.float32), (1.0 / aspect).astype(np.float32)
+        light_f, half_vf = light.astype(np.float32), half_v.astype(np.float32)
+        n_hit = len(hit_y)
+        r_h = np.zeros(n_hit, dtype=np.float32)
+        g_h = np.zeros(n_hit, dtype=np.float32)
+        b_h = np.zeros(n_hit, dtype=np.float32)
+        tr_h = np.ones(n_hit, dtype=np.float32)
+        act = np.arange(n_hit, dtype=np.int64)
+        fx_prev = (ro_h[:, 0] + t0_h * fwd_f[0] + half_f[0]) * inv_a[0]
+        fy_prev = (ro_h[:, 1] + t0_h * fwd_f[1] + half_f[1]) * inv_a[1]
+        fz_prev = (ro_h[:, 2] + t0_h * fwd_f[2] + half_f[2]) * inv_a[2]
+        v_prev = _samp(vol_lnT, fx_prev, fy_prev, fz_prev)
+        n_iso = len(iso_f)
+        for s in range(1, n_steps + 1):
+            if act.size == 0:
+                break
+            ts_cur = t0_h[act] + s * dt_h[act]
+            fx_cur = (ro_h[act, 0] + ts_cur * fwd_f[0] + half_f[0]) * inv_a[0]
+            fy_cur = (ro_h[act, 1] + ts_cur * fwd_f[1] + half_f[1]) * inv_a[1]
+            fz_cur = (ro_h[act, 2] + ts_cur * fwd_f[2] + half_f[2]) * inv_a[2]
+            v_cur = _samp(vol_lnT, fx_cur, fy_cur, fz_cur)
+            dv = v_cur - v_prev
+            ev_r, ev_k, ev_t = [], [], []
+            for k in range(n_iso):
+                d0, d1 = v_prev - iso_f[k], v_cur - iso_f[k]
+                mk = np.where(((d0 <= 0.0) & (d1 > 0.0)) | ((d0 > 0.0) & (d1 <= 0.0)))[0]
+                if mk.size:
+                    dvk = dv[mk]
+                    tf = np.clip((iso_f[k] - v_prev[mk]) / np.where(np.abs(dvk) > 1e-12, dvk, 1e-12), 0.0, 1.0)
+                    ev_r.append(mk)
+                    ev_k.append(np.full(mk.size, k, dtype=np.int32))
+                    ev_t.append(tf)
+            if ev_r:
+                ev_r, ev_k, ev_t = np.concatenate(ev_r), np.concatenate(ev_k), np.concatenate(ev_t)
+                if ev_t.size > 1:
+                    order = np.lexsort((ev_t, ev_r))
+                    ev_r, ev_k, ev_t = ev_r[order], ev_k[order], ev_t[order]
+                fx_h = fx_prev[ev_r] + ev_t * (fx_cur[ev_r] - fx_prev[ev_r])
+                fy_h = fy_prev[ev_r] + ev_t * (fy_cur[ev_r] - fy_prev[ev_r])
+                fz_h = fz_prev[ev_r] + ev_t * (fz_cur[ev_r] - fz_prev[ev_r])
+                nx_h, ny_h, nz_h = _samp(gx_raw, fx_h, fy_h, fz_h), _samp(gy_raw, fx_h, fy_h, fz_h), _samp(gz_raw, fx_h, fy_h, fz_h)
+                nlen = np.maximum(np.sqrt(nx_h * nx_h + ny_h * ny_h + nz_h * nz_h), 1e-12)
+                nx_h, ny_h, nz_h = nx_h / nlen, ny_h / nlen, nz_h / nlen
+                ndotl = np.abs(nx_h * light_f[0] + ny_h * light_f[1] + nz_h * light_f[2])
+                ndoth = np.abs(nx_h * half_vf[0] + ny_h * half_vf[1] + nz_h * half_vf[2])
+                ndotv = np.abs(nx_h * fwd_f[0] + ny_h * fwd_f[1] + nz_h * fwd_f[2])
+                shade = np.clip(0.36 + 0.52 * ndotl + 0.24 * (ndoth ** 14), 0.18, 1.18)
+                al_h = np.clip(al_f[ev_k] * (0.55 + 0.45 * (1.0 - ndotv)), 0.0, 0.95)
+                col_h = col_f[ev_k]
+                if ev_r.size == np.unique(ev_r).size:
+                    gidx = act[ev_r]
+                    w = tr_h[gidx] * al_h
+                    r_h[gidx] += w * shade * col_h[:, 0]
+                    g_h[gidx] += w * shade * col_h[:, 1]
+                    b_h[gidx] += w * shade * col_h[:, 2]
+                    tr_h[gidx] *= (1.0 - al_h)
+                else:
+                    for p in range(ev_r.size):
+                        gi = act[ev_r[p]]
+                        wp = tr_h[gi] * al_h[p]
+                        r_h[gi] += wp * shade[p] * col_h[p, 0]
+                        g_h[gi] += wp * shade[p] * col_h[p, 1]
+                        b_h[gi] += wp * shade[p] * col_h[p, 2]
+                        tr_h[gi] *= (1.0 - al_h[p])
+            if (s & 7) == 7:
+                keep = tr_h[act] > 0.02
+                act = act[keep]
+                fx_prev, fy_prev, fz_prev, v_prev = fx_cur[keep], fy_cur[keep], fz_cur[keep], v_cur[keep]
+            else:
+                fx_prev, fy_prev, fz_prev, v_prev = fx_cur, fy_cur, fz_cur, v_cur
+        rgb = np.empty((H, W, 3), dtype=np.float32)
+        rgb[..., 0], rgb[..., 1], rgb[..., 2] = bg[0], bg[1], bg[2]
+        rgb[hit_y, hit_x, 0] = np.clip(r_h + tr_h * bg[0], 0.0, 1.0)
+        rgb[hit_y, hit_x, 1] = np.clip(g_h + tr_h * bg[1], 0.0, 1.0)
+        rgb[hit_y, hit_x, 2] = np.clip(b_h + tr_h * bg[2], 0.0, 1.0)
+
+    def proj(pts3):
+        pts3 = np.asarray(pts3, dtype=np.float64)
+        px = (pts3 @ right - u_lin[0]) / (u_lin[-1] - u_lin[0]) * (W - 1)
+        py = (pts3 @ up - v_lin[0]) / (v_lin[-1] - v_lin[0]) * (H - 1)
+        return px, py
+
+    return rgb, proj, half_b
+
+
+def _draw_raycast_3d_axes(ax, proj_fn, half_b, x_mm: np.ndarray, y_mm: np.ndarray, z_mm: np.ndarray, th: dict):
+    """Draw wireframe box edges and cube*png-style numeric ticks & $x$ / $y$ / $z$ [Mm] labels on a ray-cast 3D panel."""
+    hx, hy, hz_b = half_b
+    box_edges = [
+        ([-hx, hx], [-hy, -hy], [-hz_b, -hz_b]), ([-hx, hx], [hy, hy], [-hz_b, -hz_b]),
+        ([-hx, -hx], [-hy, hy], [-hz_b, -hz_b]), ([hx, hx], [-hy, hy], [-hz_b, -hz_b]),
+        ([-hx, hx], [-hy, -hy], [hz_b, hz_b]), ([-hx, hx], [hy, hy], [hz_b, hz_b]),
+        ([-hx, -hx], [-hy, hy], [hz_b, hz_b]), ([hx, hx], [-hy, hy], [hz_b, hz_b]),
+        ([-hx, -hx], [-hy, -hy], [-hz_b, hz_b]), ([hx, hx], [-hy, -hy], [-hz_b, hz_b]),
+        ([-hx, -hx], [hy, hy], [-hz_b, hz_b]), ([hx, hx], [hy, hy], [-hz_b, hz_b]),
+    ]
+    for ex, ey, ez in box_edges:
+        px, py = proj_fn(np.column_stack([ex, ey, ez]))
+        ax.plot(px, py, color="#FFFFFF", lw=0.75, alpha=0.35)
+
+    def _pick_ticks(v0: float, v1: float, nbins: int):
+        raw = MaxNLocator(nbins=nbins).tick_values(v0, v1)
+        vals = [float(v) for v in raw if v0 + 1e-9 * (v1 - v0) <= v <= v1 - 1e-9 * (v1 - v0)]
+        step = abs(vals[1] - vals[0]) if len(vals) >= 2 else abs(v1 - v0)
+        return vals, step
+
+    def _fmt_tick(v: float, step: float) -> str:
+        if abs(v) < 1e-9 * max(step, 1.0):
+            return "0"
+        return f"{v:.0f}" if step >= 1.0 else f"{v:g}"
+
+    def _edge_angle(p0_3, p1_3) -> float:
+        px, py = proj_fn([p0_3, p1_3])
+        ang = math.degrees(math.atan2(float(py[1] - py[0]), float(px[1] - px[0])))
+        if ang > 90.0:
+            ang -= 180.0
+        elif ang <= -90.0:
+            ang += 180.0
+        return ang
+
+    xm0, xm1 = float(x_mm[0]), float(x_mm[-1])
+    ym0, ym1 = float(y_mm[0]), float(y_mm[-1])
+    zm0, zm1 = float(z_mm[0]), float(z_mm[-1])
+    lx = max(xm1 - xm0, 1e-30)
+    ly = max(ym1 - ym0, 1e-30)
+    lz = max(zm1 - zm0, 1e-30)
+
+    # Front-left bottom edge: x [Mm] (y = -hy, z = -hz_b, ticks outward along -y)
+    tx_vals, tx_step = _pick_ticks(xm0, xm1, 5)
+    tlen_y = 0.032 * 2.0 * hy
+    lbl_off_y = 0.072 * 2.0 * hy
+    for tv in tx_vals:
+        xb = -hx + ((tv - xm0) / lx) * 2.0 * hx
+        px, py = proj_fn([[xb, -hy, -hz_b], [xb, -hy - tlen_y, -hz_b]])
+        ax.plot(px, py, color=th["sub_fg"], lw=0.8, alpha=0.85, clip_on=False)
+        pl = proj_fn([[xb, -hy - lbl_off_y, -hz_b]])
+        ax.text(pl[0][0], pl[1][0], _fmt_tick(tv, tx_step), color=th["sub_fg"],
+                fontsize=9.6, ha="right", va="top", clip_on=False)
+    ang_x = _edge_angle([-hx, -hy, -hz_b], [hx, -hy, -hz_b])
+    px_lbl = proj_fn([[0.0, -hy - 0.31 * 2.0 * hy, -hz_b]])
+    ax.text(px_lbl[0][0], px_lbl[1][0], "$x$ [Mm]", color=th["fg"], fontsize=10.8,
+            ha="center", va="center", rotation=ang_x, clip_on=False)
+
+    # Front-right bottom edge: y [Mm] (x = +hx, z = -hz_b, ticks outward along +x)
+    ty_vals, ty_step = _pick_ticks(ym0, ym1, 5)
+    tlen_x = 0.032 * 2.0 * hx
+    lbl_off_x = 0.072 * 2.0 * hx
+    for tv in ty_vals:
+        yb = -hy + ((tv - ym0) / ly) * 2.0 * hy
+        px, py = proj_fn([[hx, yb, -hz_b], [hx + tlen_x, yb, -hz_b]])
+        ax.plot(px, py, color=th["sub_fg"], lw=0.8, alpha=0.85, clip_on=False)
+        pl = proj_fn([[hx + lbl_off_x, yb, -hz_b]])
+        ax.text(pl[0][0], pl[1][0], _fmt_tick(tv, ty_step), color=th["sub_fg"],
+                fontsize=9.6, ha="left", va="top", clip_on=False)
+    ang_y = _edge_angle([hx, -hy, -hz_b], [hx, hy, -hz_b])
+    py_lbl = proj_fn([[hx + 0.31 * 2.0 * hx, 0.0, -hz_b]])
+    ax.text(py_lbl[0][0], py_lbl[1][0], "$y$ [Mm]", color=th["fg"], fontsize=10.8,
+            ha="center", va="center", rotation=ang_y, clip_on=False)
+
+    # Far-right vertical edge: z [Mm] (x = +hx, y = +hy, horizontal ticks to the right)
+    tz_vals, tz_step = _pick_ticks(zm0, zm1, 6)
+    z_strs = [_fmt_tick(tv, tz_step) for tv in tz_vals]
+    max_chars = max((len(s) for s in z_strs), default=3)
+    for tv, zs in zip(tz_vals, z_strs):
+        zb = -hz_b + ((tv - zm0) / lz) * 2.0 * hz_b
+        pz = proj_fn([[hx, hy, zb]])
+        xp, yp = float(pz[0][0]), float(pz[1][0])
+        ax.plot([xp, xp + 6.0], [yp, yp], color=th["sub_fg"], lw=0.8, alpha=0.85, clip_on=False)
+        ax.text(xp + 10.0, yp, zs, color=th["sub_fg"], fontsize=9.6,
+                ha="left", va="center", clip_on=False)
+    pz_mid = proj_fn([[hx, hy, 0.0]])
+    ax.text(float(pz_mid[0][0]) + 16.0 + 7.2 * max_chars, float(pz_mid[1][0]), "$z$ [Mm]",
+            color=th["fg"], fontsize=10.8, ha="left", va="center", rotation=90.0, clip_on=False)
+
+
 CLV_MUS_CURVE: Tuple[float, ...] = (1.0, 0.85, 0.70, 0.55, 0.40, 0.30, 0.20, 0.12)
 CLV_MUS_IMG: Tuple[float, ...] = (1.0, 0.70, 0.40, 0.20)
 
@@ -872,6 +1163,9 @@ def _oblique_intensity_dev(xp, chi, S, tau_top, z: np.ndarray, dx: float, dy: fl
                                     phi=phi)[0]
 
 
+GRANULE_RMS = 0.10            # rms of the smoothed I / <I> from which on the granule thresholds are the full ones
+
+
 def _granule_cells(I_rel: np.ndarray, vz_tau1: np.ndarray) -> Tuple[np.ndarray, int]:
     """Granule segmentation of the periodic intensity map I_rel (nx, ny): every bright pixel belongs to the nearest
     intensity maximum. Returns (cell number of every pixel, 0 = lane; number of cells).
@@ -885,7 +1179,12 @@ def _granule_cells(I_rel: np.ndarray, vz_tau1: np.ndarray) -> Tuple[np.ndarray, 
     if float(np.ptp(I_sm)) < 1.0e-6:                       # uniform surface (start of a run): no granules
         return np.zeros((nx, ny), dtype=np.int32), 0
     vz_sm = gaussian_filter(vz_tau1, sigma=max(nx / 42.0, 1.5), mode="wrap")
-    gran_mask = (I_sm > 0.93) | ((I_sm > 0.85) & (vz_sm > 0.4))
+    # brighter than 0.93, or than 0.85 where the gas rises: values for a smoothed contrast of GRANULE_RMS (Sun, giants),
+    # scaled down with the contrast of the star. (Until 2026-12-25 fixed: in a red dwarf, contrast < 1%, the whole
+    # surface with all its lanes counted as granules)
+    f = min(float(np.std(I_sm)) / GRANULE_RMS, 1.0)
+    vz_min = min(0.4, 0.3 * float(np.std(vz_sm)))
+    gran_mask = (I_sm > 1.0 - 0.07 * f) | ((I_sm > 1.0 - 0.15 * f) & (vz_sm > vz_min))
     seed_sz = max(int(round(nx / 7.0)) | 1, 7)
     loc_max = (I_sm == maximum_filter(I_sm, size=seed_sz, mode="wrap")) & gran_mask
     seeds, n_seeds = label(loc_max)
@@ -901,6 +1200,16 @@ def _granule_cells(I_rel: np.ndarray, vz_tau1: np.ndarray) -> Tuple[np.ndarray, 
     seg = np.zeros((nx, ny), dtype=np.int32)
     seg[gy, gx] = np.argmin(dx_p * dx_p + dy_p * dy_p, axis=1) + 1
     return seg, n_seeds
+
+
+def _bottom_layer(xp, lt3d, lt_min: float, margin: int) -> int:
+    """Lowest layer needed for vertical rays: margin layers below the one where every column has log tau_Ross >= lt_min.
+    (Until 2026-12-25 the median column decided: the shallowest columns of a corrugated giant were cut off above their
+    photosphere, at log tau = -0.6 in Arcturus.)"""
+    from .backend import to_numpy
+    lt = np.asarray(to_numpy(xp.min(lt3d, axis=(1, 2))), dtype=np.float64)
+    k = np.nonzero(lt >= lt_min)[0]
+    return max(0, int(k[-1]) - margin) if len(k) else 0
 
 
 def extract_extra_frame_data(
@@ -986,6 +1295,7 @@ def extract_extra_frame_data(
             "T_xm": np.asarray(to_numpy(T[:, -1, :]), dtype=np.float64),
             "z_tau1_mm": z_tau1_mm,
             "T_tau1": T_tau1,
+            "relief_lim_km": None if axis_limits is None else axis_limits.get("relief_lim_km"),
         }
 
     # 3. 2D T - log10(tau_Ross) phase-space histogram (stride columns on large grids to keep <= ~64x64 samples)
@@ -1071,6 +1381,7 @@ def extract_extra_frame_data(
             "I_stds": I_stds,
             "contrasts": contrasts,
             "I1d_curve": None if ref_clv is None else np.asarray(ref_clv, dtype=np.float64),
+            "clv_c_lim": None if axis_limits is None else axis_limits.get("clv_c_lim"),
             "mu_curv": mu_curv,        # below it the curvature of the star matters (the rays are plane-parallel)
         }
 
@@ -1261,14 +1572,16 @@ def extract_extra_frame_data(
         h_nu_kB = (6.62607015e-27 * (2.99792458e10 / 550.0e-7)) / k_B
         chi_ion_kB = (7.9024 * 1.602176634e-12) / k_B
         chi_exc_kB = (3.0 * 1.602176634e-12) / k_B
-        # Restrict line synthesis to the active photosphere (median log tau <= 1.6)
-        lt_med = np.asarray(to_numpy(xp.median(lt3d, axis=(1, 2))), dtype=np.float64)
-        k_bot = max(0, int(np.argmin(np.abs(lt_med - 1.6))) - 2)
+        # Restrict line synthesis to the active photosphere (log tau <= 1.6 in every column)
+        k_bot = _bottom_layer(xp, lt3d, 1.6, 1)
         T_s = T[k_bot:]
         rho_s = rho[k_bot:]
         e_s = e[k_bot:]
         vz_s = vz[k_bot:] / 1.0e5
-        cc_s = chi[0, k_bot:]
+        # continuum: the most transparent quarter of the wavelengths of the 550 nm band (until 2026-12-25 the opacity bin
+        # that forms deepest, whose opacity is 2.5 (Arcturus) to 5 times (3000 K dwarf) smaller than that at 550 nm)
+        cc_s = (chi[0, k_bot:] if mono_opa is None else
+                mono_opa.kappa(xp, MWL_LAMS_NM.index(550.0), 0, T_s, P[k_bot:]) * rho_s)
         T_safe = xp.maximum(T_s, 500.0)
         B550 = 1.0 / xp.expm1(xp.clip(h_nu_kB / T_safe, 1e-4, 200.0))
         # Electron density lookup on host (eos_tab.electron_density) over active layers only
@@ -1338,6 +1651,7 @@ def extract_extra_frame_data(
             "prof_gran": prof_gran,
             "prof_lane": prof_lane,
             "v_lim": spec_v_lim,
+            "dopp_min": 0.4 * float(axis_limits["vz_lim"]) if axis_limits and axis_limits.get("slow") else 2.5,
             "bis_lo": None if axis_limits is None else axis_limits.get("bis_lo"),
             "bis_hi": None if axis_limits is None else axis_limits.get("bis_hi"),
         }
@@ -1480,9 +1794,11 @@ def extract_extra_frame_data(
             mean_vz.append(float(np.mean(vz_tau1[m])))
         bnd = (((seg != np.roll(seg, 1, axis=0)) | (seg != np.roll(seg, -1, axis=0))
                 | (seg != np.roll(seg, 1, axis=1)) | (seg != np.roll(seg, -1, axis=1))) & (seg > 0))
-        dvx_dx = (np.roll(vx_t1, -1, axis=0) - np.roll(vx_t1, 1, axis=0)) / (2.0 * dx / 1e5)
-        dvy_dy = (np.roll(vy_t1, -1, axis=1) - np.roll(vy_t1, 1, axis=1)) / (2.0 * dy / 1e5)
-        div_h = dvx_dx + dvy_dy
+        # horizontal derivatives at constant height, then the values on tau = 1 (until 2026-12-25 the derivative of the
+        # velocities on the corrugated surface, which adds dv/dz x its slope: ~60% error in Arcturus)
+        div_3d = ((xp.roll(vx, -1, axis=1) - xp.roll(vx, 1, axis=1)) / (2.0 * dx)
+                  + (xp.roll(vy, -1, axis=2) - xp.roll(vy, 1, axis=2)) / (2.0 * dy))
+        div_h = np.asarray(to_numpy(_slice_on_tau_dev(xp, lt3d, div_3d, 0.0)), dtype=np.float64)
         hp_mm = (float(axis_limits.get("Hp_cm", 1.5e7)) / MM) if axis_limits else (dx * nx / (40.0 * MM))
         out["granule_census"] = {
             "I_rel": I_rel_g.astype(np.float32),
@@ -1496,12 +1812,13 @@ def extract_extra_frame_data(
             "Hp_mm": hp_mm,
             "gran_d_lim": None if axis_limits is None else axis_limits.get("gran_d_lim"),
             "vz_lim": None if axis_limits is None else axis_limits.get("vz_lim"),
+            "slow": bool(axis_limits and axis_limits.get("slow")),
+            "contrast_f": 1.0 if axis_limits is None else axis_limits.get("contrast_f", 1.0),
         }
 
     # 13. Multi-wavelength CIE 1931 true-color RGB, Near-IR H-band (1.64 um), contrast(lambda) & formation heights
     if "multi_wavelength" in en and lt3d is not None and z is not None and mono_opa is not None:
-        lt_med_m = np.asarray(to_numpy(xp.median(lt3d, axis=(1, 2))), dtype=np.float64)
-        k_bot_m = max(0, int(np.argmin(np.abs(lt_med_m - 2.2))) - 3)
+        k_bot_m = _bottom_layer(xp, lt3d, 2.2, 2)
         if g_z is not None:
             H_top_m = P[-1] / xp.maximum(rho[-1] * float(g_z[-1]), 1e-300)
         elif tau_top is not None:
@@ -1611,6 +1928,43 @@ def extract_extra_frame_data(
             "vz_rms": vz_rms,
             "cs_1d": cs_1d,
             "cs_lim": None if axis_limits is None else axis_limits.get("cs_lim"),
+        }
+
+    # 15. 3D volumetric temperature isotherm surfaces (8 temperatures, 4 per panel)
+    if "isotherms_3d" in en and z is not None:
+        n_uz = min(nz, 96)
+        n_ux = min(nx, 96)
+        n_uy = min(ny, 96)
+        zu = np.linspace(float(z[0]), float(z[-1]), n_uz)
+        idx_z = np.interp(zu, z, np.arange(nz))
+        k0_u = np.clip(np.floor(idx_z).astype(np.int64), 0, nz - 2)
+        fz_u = xp.asarray((idx_z - k0_u)[:, None, None])
+        k0_d = xp.asarray(k0_u)
+        ix_u = xp.asarray(np.round(np.linspace(0, nx - 1, n_ux)).astype(np.int64))
+        iy_u = xp.asarray(np.round(np.linspace(0, ny - 1, n_uy)).astype(np.int64))
+        ln_T = xp.log(xp.maximum(T, 500.0))
+        ln_T_z = (1.0 - fz_u) * ln_T[k0_d] + fz_u * ln_T[k0_d + 1]
+        ln_T_u = np.asarray(to_numpy(ln_T_z[:, ix_u, :][:, :, iy_u]), dtype=np.float32)
+
+        iso_T = None if axis_limits is None else axis_limits.get("iso_T_levels")
+        if iso_T is None or len(iso_T) < 8:
+            T_levels = isotherm_levels_from_T(np.exp(ln_T_u), n=8)
+        else:
+            T_levels = np.asarray(iso_T, dtype=np.float64)
+        zu_mm_3d = (zu / MM)[:, None, None]
+        mean_z_mm = np.empty(len(T_levels), dtype=np.float64)
+        for i_t, Ti in enumerate(T_levels):
+            m = np.abs(ln_T_u - math.log(max(float(Ti), 1.0))) < 0.04
+            if np.any(m):
+                mean_z_mm[i_t] = float(np.mean(np.broadcast_to(zu_mm_3d, ln_T_u.shape)[m]))
+            else:
+                mean_z_mm[i_t] = float("nan")
+        z0_frac = float(np.clip((0.0 - float(z[0])) / max(float(z[-1] - z[0]), 1e-30), 0.0, 1.0))
+        out["isotherms_3d"] = {
+            "ln_T_u": ln_T_u,
+            "T_levels": T_levels,
+            "mean_z_mm": mean_z_mm,
+            "z0_frac": z0_frac,
         }
 
     return out
@@ -1750,7 +2104,9 @@ def render_cutaway_frame(
         T_y0_s = np.exp(_resize_smooth(np.log(T_y0), n_surf, sigma=0.6, periodic_0=False, periodic_1=True))
         T_xm_s = np.exp(_resize_smooth(np.log(T_xm), n_surf, sigma=0.6, periodic_0=False, periodic_1=True))
         z_tau1_sm = gaussian_filter(z_tau1_mm, sigma=1.1, mode="wrap")
-        z_rel_km = _resize_smooth(z_tau1_sm * 1000.0, n_surf, sigma=0.0)
+        # heights relative to the mean: a drift of the photosphere within the box does not leave the fixed axis
+        z_mean_km = float(np.mean(z_tau1_mm)) * 1000.0
+        z_rel_km = _resize_smooth(z_tau1_sm * 1000.0 - z_mean_km, n_surf, sigma=0.0)
         T_t1_s = _resize_smooth(T_tau1, n_surf, sigma=0.85, periodic_0=True, periodic_1=True)
 
         xm0, xm1 = float(x_mm[0]), float(x_mm[-1])
@@ -1822,19 +2178,18 @@ def render_cutaway_frame(
                       shade=True)
         ax2.view_init(elev=35, azim=-52)
         ax2.set_box_aspect((1.0, 1.0, 0.38))
-        if ptp_km < 1.0:
-            zmid = float(np.nanmean(z_rel_km)) if np.any(np.isfinite(z_rel_km)) else 0.0
-            ax2.set_zlim(zmid - 50.0, zmid + 50.0)
+        z_lim = float(cube.get("relief_lim_km") or max(ptp_km, 100.0))      # the same in every frame of a run
+        ax2.set_zlim(-z_lim, z_lim)
         ax2.set_xlabel("$x$ [Mm]", labelpad=6)
         ax2.set_ylabel("$y$ [Mm]", labelpad=6)
-        ax2.set_zlabel(r"$z(\tau=1)$ [km]", labelpad=7)
+        ax2.set_zlabel(r"$z(\tau=1) - \langle z\rangle$ [km]", labelpad=9)
         for pane in (ax2.xaxis.pane, ax2.yaxis.pane, ax2.zaxis.pane):
             pane.fill = False
             pane.set_edgecolor(th["grid_c"])
         for axis in ("x", "y", "z"):
             ax2.tick_params(axis=axis, colors=th["sub_fg"], labelsize=10.2)
         ax2.set_title(r"Corrugated $\tau_\mathrm{Ross} = 1$ Surface Relief"
-                      + f"\n(peak-to-valley {ptp_km:.0f} km, colored by $T$)",
+                      + f"\n(mean {z_mean_km:+.0f} km, peak-to-valley {ptp_km:.0f} km, colored by $T$)",
                       fontsize=12, fontweight="bold", color=th["fg"], pad=4)
 
         # Horizontal colorbar cleanly below ax2 (zero overlap with z-axis label)
@@ -1848,6 +2203,17 @@ def render_cutaway_frame(
         _title(fig, f"{title}   3D cutaway & optical surface", t, t_unit_s, t_unit, teff_now, teff_in, subtitle, dark=True)
         _save_png(fig, path, dpi=dpi, facecolor=th["bg"])
         plt.close(fig)
+
+
+def _hold_last_sample(hov: dict, t: float) -> dict:
+    """Time series of the Hovmöller maps continued to the frame time t with their last sample. The samples
+    (config relax_samples) can be further apart than the frames: the time axis then advanced only every 2-3 frames."""
+    tt = np.asarray(hov["t"], dtype=np.float64)
+    if len(tt) < 2 or not t - tt[-1] > 1e-6 * (tt[-1] - tt[0]):
+        return hov
+    out = {k: np.concatenate([np.asarray(v), np.asarray(v)[-1:]]) for k, v in hov.items()}
+    out["t"][-1] = t
+    return out
 
 
 def render_hovmoller_frame(
@@ -1866,6 +2232,8 @@ def render_hovmoller_frame(
 ) -> None:
     """Movie 3: Time-height (Hovmöller) evolution of convective flux, total flux balance, and <v_z>(t, z)."""
     th = _DARK_THEME
+    n_samples = len(hov["t"])
+    hov = _hold_last_sample(hov, t)
     tt = np.asarray(hov["t"], dtype=np.float64) / t_unit_s
     # normalised by a running mean of F_top (5% of the history, centred): the deep fluxes do not follow the
     # surface's instantaneous fluctuations (normalising by F_top(t) put them into F_conv / F_top deep down)
@@ -1897,7 +2265,7 @@ def render_hovmoller_frame(
         ax.plot(tt, z_tau1_mm, color=th["tau_c"], lw=1.4, label=r"mean $\tau_\mathrm{Ross}=1$ height")
         ax.axhline(0.0, color="white", ls="--", lw=0.6, alpha=0.45)
         ax.set_ylabel("Height $z$ [Mm]")
-        ax.set_title(rf"Convective enthalpy flux $F_\mathrm{{enth}}(t, z) / F_\mathrm{{top}}$  ({len(tt)} samples)",
+        ax.set_title(rf"Convective enthalpy flux $F_\mathrm{{enth}}(t, z) / F_\mathrm{{top}}$  ({n_samples} samples)",
                      fontsize=12, fontweight="bold", pad=4)
         ax.legend(fontsize=10, loc="upper right", framealpha=0.85)
         bx0, by0, bw, bh = ax.get_position().bounds
@@ -2075,6 +2443,7 @@ class GlobalExtraExtractor:
 
         corr = _kappa_correction(opa_host, _reference_profiles(ref))
         self.corr = (xp.asarray(corr[0]), xp.asarray(corr[1]))
+        self.opa = opa_host.to_device(xp)
         self.lnB = xp.asarray(np.ascontiguousarray(opa_host.ln_B, dtype=np.float64))
         self.lT_B0 = float(opa_host.lT_B[0])
         self.lT_Bdxi = 1.0 / float(opa_host.lT_B[1] - opa_host.lT_B[0])
@@ -2093,8 +2462,10 @@ class GlobalExtraExtractor:
         clon, slon = np.cos(self.lon)[None, :], np.sin(self.lon)[None, :]
         D = np.stack([clat * clon, clat * slon, np.broadcast_to(slat, (self.n_lat, self.n_lon))], axis=-1)
 
-        # Radial samples every dx / 2 out to one cell inside the inscribed sphere (matches export1d.average_global)
-        self.dr = 0.5 * self.dx
+        # Radial samples every dx / 4 out to one cell inside the inscribed sphere; T, P, rho are interpolated to them and
+        # the opacity is looked up there, as in export1d.average_global (until 2026-12-25 kappa rho itself was
+        # interpolated every dx / 2: tau = 1 at 64^3 up to 4% of R1 too far out, in too cool gas)
+        self.dr = 0.25 * self.dx
         r_max = max(0.5 * self.N * self.dx - self.dx, 2.0 * self.dr)
         self.rr = np.arange(0.5 * self.dr, r_max, self.dr, dtype=np.float64)
         if len(self.rr) < 4:
@@ -2107,8 +2478,6 @@ class GlobalExtraExtractor:
         # Precompute trilinear indices & weights on xp for full ray bundle and outer shell
         pos = D[:, :, None, :] * self.rr[None, None, :, None]    # (n_lat, n_lon, n_r, 3)
         self._ray_idx = self._prep_trilin(pos.reshape(-1, 3))
-        pos_top = D * float(self.rr[-1])                         # (n_lat, n_lon, 3)
-        self._top_idx = self._prep_trilin(pos_top.reshape(-1, 3))
 
         # Unit radial vectors on the interior N^3 grid for fast v_r calculation
         cc = (np.arange(self.N) + 0.5 - 0.5 * self.N) * self.dx
@@ -2164,21 +2533,20 @@ class GlobalExtraExtractor:
 
         xp = self.xp
         rho, vx, vy, vz, _, P, T = prims[:7]
-        kap = self._calibrated_kappa(rho, T, P, chi, S)
-        kr = kap * rho
         vr = vx * self._xh + vy * self._yh + vz * self._zh
 
         sh_ray = (self.n_lat, self.n_lon, self.n_r)
-        sh_top = (self.n_lat, self.n_lon)
-        kr_r = np.asarray(to_numpy(self._trilin(kr, self._ray_idx)), dtype=np.float64).reshape(sh_ray)
-        T_r = np.asarray(to_numpy(self._trilin(T, self._ray_idx)), dtype=np.float64).reshape(sh_ray)
-        vr_r = np.asarray(to_numpy(self._trilin(vr, self._ray_idx)), dtype=np.float64).reshape(sh_ray) / 1e5
-        kap_t = np.asarray(to_numpy(self._trilin(kap, self._top_idx)), dtype=np.float64).reshape(sh_top)
-        P_t = np.asarray(to_numpy(self._trilin(P, self._top_idx)), dtype=np.float64).reshape(sh_top)
+        host = lambda a: np.asarray(to_numpy(a), dtype=np.float64).reshape(sh_ray)   # noqa: E731
+        T_d, P_d, rho_d = (xp.exp(self._trilin(xp.log(a), self._ray_idx)) for a in (T, P, rho))
+        T_r = host(T_d)
+        vr_r = host(self._trilin(vr, self._ray_idx)) / 1e5
+        kap_r = host(self._calibrated_kappa(rho_d, T_d, P_d, rho_d[None] * self.opa.kappa(xp, T_d, P_d),
+                                            self.opa.planck(xp, T_d)))
+        kr_r = kap_r * host(rho_d)
 
         # Radial optical depth integrated inward along each ray (decreasing outward with ir)
         tau = np.empty_like(kr_r)
-        tau[:, :, -1] = np.maximum(kap_t * P_t / self.g_top, 1e-300)
+        tau[:, :, -1] = np.maximum(kap_r[:, :, -1] * host(P_d)[:, :, -1] / self.g_top, 1e-300)
         dtau = 0.5 * (kr_r[:, :, 1:] + kr_r[:, :, :-1]) * self.dr
         tau[:, :, :-1] = tau[:, :, -1:] + np.cumsum(dtau[:, :, ::-1], axis=-1)[:, :, ::-1]
         lt_r = np.log10(np.maximum(tau, 1e-300))
@@ -2685,6 +3053,8 @@ def render_hovmoller_global_frame(
 ) -> None:
     """Global Movie 3: Time-radius (Hovmöller) evolution of convective luminosity, luminosity balance, and <v_r>(t, r)."""
     th = _DARK_THEME
+    n_samples = len(hov["t"])
+    hov = _hold_last_sample(hov, t)
     tt = np.asarray(hov["t"], dtype=np.float64) / t_unit_s
     L_ref = max(float(L_in), 1e-300)
     L_rad = np.asarray(hov["L_rad"], dtype=np.float64) / L_ref
@@ -2721,7 +3091,7 @@ def render_hovmoller_global_frame(
         im1 = _bicubic_map(ax, tt, r_R1, L_conv.T, cmap="inferno", vmin=-0.1, vmax=1.25)
         _guides(ax, with_labels=True)
         ax.set_ylabel("Radius $r$ [$R_1$]")
-        ax.set_title(rf"Convective enthalpy luminosity $L_\mathrm{{enth}}(t, r) / L_\mathrm{{1D}}$  ({len(tt)} samples)",
+        ax.set_title(rf"Convective enthalpy luminosity $L_\mathrm{{enth}}(t, r) / L_\mathrm{{1D}}$  ({n_samples} samples)",
                      fontsize=12, fontweight="bold", pad=4)
         ax.legend(fontsize=9.5, loc="upper right", ncol=3, framealpha=0.85)
         bx0, by0, bw, bh = ax.get_position().bounds
@@ -2857,7 +3227,7 @@ def render_limb_darkening_frame(
                   label=r"granulation contrast $\delta I_\mathrm{rms}(\mu)$")
         ax_c.fill_between(mus_c, 0.0, contrasts, color=th["tau_c"], alpha=0.14)
         ax_c.invert_xaxis()
-        ax_c.set_ylim(bottom=0.0)
+        ax_c.set_ylim(0.0, clv.get("clv_c_lim"))              # the same in every frame of a run
         ax_c.set_xlabel(r"Viewing angle $\mu = \cos\theta$  (center $\rightarrow$ limb)")
         ax_c.set_ylabel(r"RMS intensity contrast $\delta I_\mathrm{rms}$ [%]")
         ax_c.set_title("Center-to-Limb Granulation Contrast (3D corrugated limb effect)",
@@ -2865,7 +3235,7 @@ def render_limb_darkening_frame(
         ax_c.grid(color=th["grid_c"], lw=0.6, alpha=0.6)
         for sp in ("top", "right"):
             ax_c.spines[sp].set_visible(False)
-        ax_c.legend(fontsize=9.8, loc="best", framealpha=0.88)
+        ax_c.legend(fontsize=9.8, loc="upper right", framealpha=0.88)
 
         _title(fig, f"{title}   Center-to-limb darkening", t, t_unit_s, t_unit, teff_now, teff_in, subtitle, dark=True)
         _save_png(fig, path, dpi=dpi, facecolor=th["bg"])
@@ -3033,6 +3403,11 @@ def render_power_spectrum_frame(
                 ax.loglog(k_kol, y0_k * (k_kol / k_kol[0]) ** (-5.0 / 3.0), "--", color="white", lw=1.3, alpha=0.8,
                           label=r"Kolmogorov $k^{-5/3}$")
             ax.axvline(k_pk, color=th["tau_c"], ls=":", lw=1.3, label=rf"peak granule $\Lambda \approx {lam_pk:.3g}$ Mm")
+        # the same axes in every frame: the spectra (maximum 1) reach lower values on finer grids, ~1e-5 at 64^2 columns
+        # (start-up; ~3e-4 later), ~1e-6 from 128^2 on
+        ax.set_xscale("log"); ax.set_yscale("log")
+        ax.set_xlim(0.88 * float(k_cen[0]), 1.14 * float(k_cen[-1]))
+        ax.set_ylim(10.0 ** round(-5.0 - 2.0 * math.log10(max(len(k_cen), 1) / 32.0)), 2.0)
         ax.xaxis.set_minor_formatter(NullFormatter())
         ax.set_xlabel(r"Horizontal wavenumber $k = 2\pi / \Lambda$ [Mm$^{-1}$]")
         ax.set_ylabel("Normalized power $P(k)$")
@@ -3040,7 +3415,8 @@ def render_power_spectrum_frame(
         ax.grid(color=th["grid_c"], which="major", lw=0.55, alpha=0.6)
         for sp in ("top", "right"):
             ax.spines[sp].set_visible(False)
-        ax.legend(fontsize=9.3, loc="lower left", framealpha=0.88)
+        if ax.get_legend_handles_labels()[0]:                   # (nothing to draw before the flow starts)
+            ax.legend(fontsize=9.3, loc="lower left", framealpha=0.88)
 
         # Top-right: Scale-vs-depth spectrogram
         ax = fig.add_axes([8.62 / 16.0, 4.52 / 9.0, 6.08 / 16.0, 2.86 / 9.0])
@@ -3375,7 +3751,7 @@ def render_spectral_line_frame(
 
         # Bottom-left: Spatially resolved line-core Dopplergram
         ax = fig.add_axes([0.96 / 16.0, 0.68 / 9.0, 3.05 / 16.0, 2.82 / 9.0])
-        dlim = _sym_limit(v_dopp, 98.5, 2.5)
+        dlim = _sym_limit(v_dopp, 98.5, float(spec.get("dopp_min", 2.5)))
         im = ax.imshow(v_dopp.T, origin="lower", extent=[float(x_mm[0]), float(x_mm[-1]), float(y_mm[0]), float(y_mm[-1])],
                        cmap="RdBu_r", vmin=-dlim, vmax=dlim, interpolation="bicubic")
         ax.set_xlabel("$x$ [Mm]"); ax.set_ylabel("$y$ [Mm]")
@@ -3433,18 +3809,7 @@ def render_plume_3d_frame(
     img_vort, _, _ = _raycast_volume_fast(om_u, ma_u, "vort_shock", z0_frac)
     hx, hy, hz_b = half_b
     z0_b = -hz_b + z0_frac * (2.0 * hz_b)
-    box_edges = [
-        ([-hx, hx], [-hy, -hy], [-hz_b, -hz_b]), ([-hx, hx], [hy, hy], [-hz_b, -hz_b]),
-        ([-hx, -hx], [-hy, hy], [-hz_b, -hz_b]), ([hx, hx], [-hy, hy], [-hz_b, -hz_b]),
-        ([-hx, hx], [-hy, -hy], [hz_b, hz_b]), ([-hx, hx], [hy, hy], [hz_b, hz_b]),
-        ([-hx, -hx], [-hy, hy], [hz_b, hz_b]), ([hx, hx], [-hy, hy], [hz_b, hz_b]),
-        ([-hx, -hx], [-hy, -hy], [-hz_b, hz_b]), ([hx, hx], [-hy, -hy], [-hz_b, hz_b]),
-        ([-hx, -hx], [hy, hy], [-hz_b, hz_b]), ([hx, hx], [hy, hy], [-hz_b, hz_b]),
-    ]
     z0_ring = np.array([[-hx, -hy, z0_b], [hx, -hy, z0_b], [hx, hy, z0_b], [-hx, hy, z0_b], [-hx, -hy, z0_b]])
-    lx_mm = float(x_mm[-1] - x_mm[0])
-    ly_mm = float(y_mm[-1] - y_mm[0])
-    lz_mm = float(z_mm[-1] - z_mm[0])
 
     with plt.rc_context(_rc_theme(dark=True, font_size=11.5)):
         fig, dpi = _canvas(width_px, height_px, facecolor=th["bg"])
@@ -3461,31 +3826,106 @@ def render_plume_3d_frame(
               ("#56D4DD", r"Dashed ring: photosphere level $z = 0$ ($\tau_\mathrm{Ross} \approx 1$)")]),
         ]
         for idx_p, (img_v, ptitle, leg_items) in enumerate(panels):
-            x0_ax = 0.35 / 16.0 if idx_p == 0 else 8.15 / 16.0
-            ax = fig.add_axes([x0_ax, 1.15 / 9.0, 7.50 / 16.0, 6.25 / 9.0], facecolor=th["bg"])
+            x0_ax = 0.22 / 16.0 if idx_p == 0 else 7.95 / 16.0
+            ax = fig.add_axes([x0_ax, 1.55 / 9.0, 7.30 / 16.0, 5.90 / 9.0], facecolor=th["bg"])
             ax.imshow(img_v, origin="lower", interpolation="bicubic")
-            for ex, ey, ez in box_edges:
-                px, py = proj_fn(np.column_stack([ex, ey, ez]))
-                ax.plot(px, py, color="#FFFFFF", lw=0.75, alpha=0.35)
+            _draw_raycast_3d_axes(ax, proj_fn, half_b, x_mm, y_mm, z_mm, th)
             px0, py0 = proj_fn(z0_ring)
             ax.plot(px0, py0, color=th["tau_c"], ls="--", lw=1.25, alpha=0.80)
-            p_midx = proj_fn([[0.0, -hy * 1.14, -hz_b * 1.08]])
-            p_midy = proj_fn([[hx * 1.14, 0.0, -hz_b * 1.08]])
-            p_midz = proj_fn([[hx * 1.04, hy * 1.04, 0.0]])
-            fmt_l = lambda v: f"{v:.0f}" if v >= 100.0 else f"{v:.3g}"
-            ax.text(p_midx[0][0], p_midx[1][0], f"$x$ ({fmt_l(lx_mm)} Mm)", color=th["sub_fg"],
-                    fontsize=9.5, ha="center", va="top", clip_on=False)
-            ax.text(p_midy[0][0], p_midy[1][0], f"$y$ ({fmt_l(ly_mm)} Mm)", color=th["sub_fg"],
-                    fontsize=9.5, ha="left", va="top", clip_on=False)
-            ax.text(p_midz[0][0] + 4, p_midz[1][0], f"$z$\n({fmt_l(lz_mm)} Mm)", color=th["sub_fg"],
-                    fontsize=9.0, ha="left", va="center", clip_on=False)
             ax.set_axis_off()
             ax.set_title(ptitle, fontsize=10.6, fontweight="bold", color=th["fg"], pad=6)
             for li, (col_l, txt_l) in enumerate(leg_items):
-                ax.text(0.02, -0.02 - 0.055 * li, "■  " + txt_l, transform=ax.transAxes,
-                        color=col_l, fontsize=9.2, va="top", ha="left")
+                ax.text(0.04, -0.105 - 0.052 * li, "■  " + txt_l, transform=ax.transAxes,
+                        color=col_l, fontsize=9.1, va="top", ha="left")
 
         _title(fig, f"{title}   3D volumetric plumes, vortices & shocks", t, t_unit_s, t_unit, teff_now, teff_in,
+               subtitle, dark=True)
+        _save_png(fig, path, dpi=dpi, facecolor=th["bg"])
+        plt.close(fig)
+
+
+def render_isotherms_3d_frame(
+    path: str,
+    t: float,
+    x_mm: np.ndarray,
+    y_mm: np.ndarray,
+    z_mm: np.ndarray,
+    iso: dict,
+    teff_now: float,
+    teff_in: float,
+    title: str,
+    width_px: int = 1600,
+    height_px: int = 900,
+    t_unit_s: float = 60.0,
+    t_unit: str = "min",
+    subtitle: str = "",
+) -> None:
+    """Movie 16 (box-in-a-star): 3D volumetric shaded isotherm surfaces (8 temperatures, 4 per panel)."""
+    from scipy.ndimage import gaussian_filter
+
+    th = _DARK_THEME
+    ln_T_u = np.asarray(iso["ln_T_u"], dtype=np.float32)
+    T_levels = np.asarray(iso["T_levels"], dtype=np.float64)
+    mean_z_mm = np.asarray(iso["mean_z_mm"], dtype=np.float64)
+    z0_frac = float(iso["z0_frac"])
+
+    # Light visual-only smoothing so surface normals are smooth without voxel stair-stepping
+    ln_T_sm = gaussian_filter(ln_T_u, sigma=0.75, mode=("nearest", "wrap", "wrap")).astype(np.float32)
+
+    cols_left_hex = ("#60A5FA", "#2DD4BF", "#A3E635", "#FBBF24")
+    cols_right_hex = ("#FDE047", "#FB923C", "#F43F5E", "#C084FC")
+    cols_left = np.stack([_hex_to_rgb_f32(c) for c in cols_left_hex], axis=0)
+    cols_right = np.stack([_hex_to_rgb_f32(c) for c in cols_right_hex], axis=0)
+    alphas_left = np.array([0.26, 0.34, 0.44, 0.64], dtype=np.float32)
+    alphas_right = np.array([0.28, 0.38, 0.50, 0.68], dtype=np.float32)
+
+    img_left, proj_fn, half_b = _raycast_isotherms_fast(
+        ln_T_sm, np.log(np.maximum(T_levels[:4], 1.0)), cols_left, alphas_left
+    )
+    img_right, _, _ = _raycast_isotherms_fast(
+        ln_T_sm, np.log(np.maximum(T_levels[4:8], 1.0)), cols_right, alphas_right
+    )
+    hx, hy, hz_b = half_b
+    z0_b = -hz_b + z0_frac * (2.0 * hz_b)
+    z0_ring = np.array([[-hx, -hy, z0_b], [hx, -hy, z0_b], [hx, hy, z0_b], [-hx, hy, z0_b], [-hx, -hy, z0_b]])
+
+    with plt.rc_context(_rc_theme(dark=True, font_size=11.5)):
+        fig, dpi = _canvas(width_px, height_px, facecolor=th["bg"])
+        panels = [
+            (img_left,
+             "3D Isotherm Surfaces: Upper Atmosphere & Photosphere",
+             list(zip(cols_left_hex, T_levels[:4], mean_z_mm[:4]))),
+            (img_right,
+             "3D Isotherm Surfaces: Sub-Photosphere & Deep Convection",
+             list(zip(cols_right_hex, T_levels[4:8], mean_z_mm[4:8]))),
+        ]
+        for idx_p, (img_v, ptitle, items) in enumerate(panels):
+            x0_ax = 0.22 / 16.0 if idx_p == 0 else 7.95 / 16.0
+            ax = fig.add_axes([x0_ax, 1.55 / 9.0, 7.30 / 16.0, 5.90 / 9.0], facecolor=th["bg"])
+            ax.imshow(img_v, origin="lower", interpolation="bilinear")
+            _draw_raycast_3d_axes(ax, proj_fn, half_b, x_mm, y_mm, z_mm, th)
+            px0, py0 = proj_fn(z0_ring)
+            ax.plot(px0, py0, color=th["tau_c"], ls="--", lw=1.25, alpha=0.80)
+            ax.set_axis_off()
+            ax.set_title(ptitle, fontsize=10.8, fontweight="bold", color=th["fg"], pad=6)
+
+            for li, (col_l, Ti, zm) in enumerate(items):
+                col_idx = li % 2
+                row_idx = li // 2
+                lx = 0.04 + 0.48 * col_idx
+                ly = -0.105 - 0.052 * row_idx
+                if math.isfinite(zm):
+                    zm_num = f"{zm:+.0f}" if abs(zm) >= 10.0 else f"{zm:+.2f}"
+                    z_txt = rf"($\langle z\rangle = {zm_num}$ Mm)"
+                else:
+                    z_txt = r"(not present)"
+                ax.text(lx, ly, rf"■  $T = {Ti:.0f}$ K  {z_txt}",
+                        transform=ax.transAxes, color=col_l, fontsize=9.2, va="top", ha="left")
+            ax.text(0.04, -0.209,
+                    r"---  Dashed ring: photosphere level $z = 0$ ($\tau_\mathrm{Ross} \approx 1$)",
+                    transform=ax.transAxes, color=th["tau_c"], fontsize=8.9, va="top", ha="left")
+
+        _title(fig, f"{title}   3D Isotherm Surfaces", t, t_unit_s, t_unit, teff_now, teff_in,
                subtitle, dark=True)
         _save_png(fig, path, dpi=dpi, facecolor=th["bg"])
         plt.close(fig)
@@ -3527,7 +3967,7 @@ def render_waves_stability_frame(
 
         # Top-left: Relative pressure fluctuations dP / <P>
         ax = fig.add_axes([0.92 / 16.0, 4.48 / 9.0, 5.85 / 16.0, 2.90 / 9.0])
-        dplim = _sym_limit(dp_xz, 98.5, 5.0)
+        dplim = _sym_limit(dp_xz, 98.5, 0.5)
         im = _bicubic_map(ax, x_mm, z_mm, dp_xz, cmap="RdBu_r", vmin=-dplim, vmax=dplim)
         if np.any(np.isfinite(z_tau1_xz)):
             ax.plot(x_mm, z_tau1_xz, color=th["tau_c"], ls="--", lw=1.25, alpha=0.95)
@@ -3540,7 +3980,7 @@ def render_waves_stability_frame(
 
         # Top-right: Temperature contrast dT / <T>
         ax = fig.add_axes([8.55 / 16.0, 4.48 / 9.0, 5.85 / 16.0, 2.90 / 9.0])
-        dtlim = _sym_limit(dt_xz, 98.5, 5.0)
+        dtlim = _sym_limit(dt_xz, 98.5, 0.5)
         im = _bicubic_map(ax, x_mm, z_mm, dt_xz, cmap="RdBu_r", vmin=-dtlim, vmax=dtlim)
         if np.any(np.isfinite(z_tau1_xz)):
             ax.plot(x_mm, z_tau1_xz, color=th["tau_c"], ls="--", lw=1.25, alpha=0.95)
@@ -3620,7 +4060,8 @@ def render_granule_census_frame(
     hp_mm = float(gran.get("Hp_mm", (float(x_mm[-1] - x_mm[0])) / 40.0))
     d_lim = float(gran.get("gran_d_lim") or (20.0 * hp_mm))
     vz_lim = float(gran.get("vz_lim") or 10.0)
-    v_sc_lim = max(0.25 * vz_lim, 2.5)
+    v_sc_lim = 0.4 * vz_lim if gran.get("slow") else max(0.25 * vz_lim, 2.5)
+    c_f = float(gran.get("contrast_f", 1.0))
 
     d_raw = _sym_limit(div_h, 98.5, 1e-8)
     d_exp = int(math.floor(math.log10(d_raw)))
@@ -3680,6 +4121,7 @@ def render_granule_census_frame(
                    label=rf"Freytag scaling $10\,H_p \approx {hp_fmt}$ Mm")
         ax.set_xlim(0.0, d_lim)
         ax.set_xlabel(r"Equivalent granule diameter $D = 2\sqrt{A/\pi}$ [Mm]")
+        ax.set_ylim(0.0, 8.0); ax.set_yticks(range(9))         # the same in every frame
         ax.set_ylabel("Number of granules")
         ax.set_title("Granule Size Distribution vs. Pressure Scale Height", fontsize=11.0, fontweight="bold", pad=5)
         ax.grid(color=th["grid_c"], lw=0.55, alpha=0.6)
@@ -3694,7 +4136,7 @@ def render_granule_census_frame(
         ax.axhline(1.0, color="#FFFFFF", ls=":", lw=1.0, alpha=0.55)
         ax.axvline(hp10, color=th["tau_c"], ls="--", lw=1.2, alpha=0.7)
         ax.set_xlim(0.0, d_lim)
-        ax.set_ylim(0.85, 1.35)
+        ax.set_ylim(1.0 - 0.15 * c_f, 1.0 + 0.35 * c_f)
         ax.set_xlabel("Equivalent granule diameter $D$ [Mm]")
         ax.set_ylabel(r"Mean granule intensity $\langle I\rangle_\mathrm{cell} / \langle I\rangle$")
         ax.set_title(r"Granule Size–Brightness–Upflow Scaling (colored by $\langle v_z\rangle$)",
@@ -3847,7 +4289,8 @@ def render_multi_wavelength_frame(
         ax.grid(color=th["grid_c"], lw=0.55, alpha=0.6)
         for sp in ("top", "right"):
             ax.spines[sp].set_visible(False)
-        ax.legend(fontsize=8.8, loc="upper right", framealpha=0.90)
+        # below the formation height of the deepest band (1.64 um) all curves are 0: the free corner in every star
+        ax.legend(fontsize=8.8, loc="lower right", framealpha=0.90)
 
         _title(fig, f"{title}   Multi-wavelength surface & formation heights", t, t_unit_s, t_unit, teff_now, teff_in,
                subtitle, dark=True)

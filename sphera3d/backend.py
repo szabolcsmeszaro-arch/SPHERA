@@ -1,6 +1,5 @@
 """Array backend for the 3D code: CuPy on a CUDA GPU when available, otherwise NumPy on the CPU."""
 
-import sys
 from typing import Any, Tuple
 
 import numpy as np
@@ -38,72 +37,25 @@ def limit_gpu_memory_pool(cp) -> None:
     kernel touching it waits on PCIe: the GPU runs at a fraction of its speed (seen at 240^3: 25 s instead of
     ~2 s per step). With a limit, CuPy releases its cached blocks when it reaches it, and a model that really
     does not fit stops with an out-of-memory error instead of running slowly."""
-    global _POOL_LIMIT
     pool = cp.get_default_memory_pool()
-    if pool.get_limit() > 0 and pool.get_limit() != _POOL_LIMIT:    # set by the user: keep it
+    # the cap set here is remembered in the cupy module: Spyder re-imports this module at every run, and a cap from
+    # an earlier run (computed while the GPU was fuller) would then be taken for the user's own (until 2026-12-25)
+    if pool.get_limit() > 0 and pool.get_limit() != getattr(cp, "_sphera_pool_limit", 0):    # set by the user: keep it
         return
     # (re)computed at every run start, after release_memory(): memory held by an earlier run in this process
     # (e.g. a Spyder console) is free again and counts
     free, _ = cp.cuda.runtime.memGetInfo()
-    _POOL_LIMIT = int(GPU_POOL_FRACTION * (free + pool.free_bytes() + pool.used_bytes()))
-    pool.set_limit(size=_POOL_LIMIT)
-
-
-_POOL_LIMIT = 0         # the cap last set by limit_gpu_memory_pool (0 = none)
+    limit = int(GPU_POOL_FRACTION * (free + pool.free_bytes() + pool.used_bytes()))
+    pool.set_limit(size=limit)
+    cp._sphera_pool_limit = pool.get_limit()
 
 
 def release_memory() -> str:
-    """Free the memory a previous run in this Python process may still hold, at the start of every run; returns
-    a report line.
+    """Free the memory earlier runs in this Python process may still hold, at the start of every run, new or
+    continued (sphera.memory.release_memory, shared with the 1D code); returns a report line."""
+    from sphera.memory import release_memory as _release
 
-    * The last exception: after a run that was stopped (Ctrl+C / Spyder's stop button) or failed, the interactive
-      console keeps the error's traceback (sys.last_traceback / sys.last_exc), and with it every array of the
-      stopped run (hydro state, radiative-transfer buffers: GBs of GPU memory). Cleared here.
-    * Unreachable Python objects (reference cycles): gc.collect().
-    * CuPy's memory pools: cached device memory and pinned host memory are returned to the driver / system, and
-      the FFT plan cache is emptied.
-    Memory of other processes (e.g. a second console still holding a run) cannot be freed from here; the report
-    says how much of the GPU they use."""
-    import gc
-
-    for name in ("last_traceback", "last_value", "last_type", "last_exc"):
-        if getattr(sys, name, None) is not None:
-            setattr(sys, name, None)
-    n_obj = gc.collect()
-    parts = [f"Python garbage collected ({n_obj} objects)"]
-    cp = sys.modules.get("cupy")
-    if cp is not None:
-        try:
-            pool = cp.get_default_memory_pool()
-            held = pool.total_bytes()
-            pool.free_all_blocks()
-            pinned = cp.get_default_pinned_memory_pool()
-            pinned_n = pinned.n_free_blocks()
-            pinned.free_all_blocks()
-            try:
-                cp.fft.config.get_plan_cache().clear()
-            except Exception:
-                pass
-            still = pool.total_bytes()          # blocks still in use (referenced) after the clean-up
-            free, total = cp.cuda.runtime.memGetInfo()
-            parts.append(f"GPU memory released {(held - still) / 1e9:.2f} GB (CuPy pool), {pinned_n} pinned host "
-                         f"block(s); GPU free {free / 1e9:.2f} of {total / 1e9:.2f} GB")
-            other = total - free - still
-            if other > 0.25 * total:
-                parts.append(f"NOTE: {other / 1e9:.1f} GB of the GPU is used by other processes (e.g. another "
-                             "Python console still holding a run): close them to give this run the whole GPU")
-        except Exception as exc:                 # no usable GPU: nothing to free there
-            parts.append(f"GPU not cleared ({type(exc).__name__})")
-    try:
-        import psutil
-
-        vm = psutil.virtual_memory()
-        rss = psutil.Process().memory_info().rss
-        parts.append(f"system RAM available {vm.available / 1e9:.1f} of {vm.total / 1e9:.1f} GB "
-                     f"(this process {rss / 1e9:.2f} GB)")
-    except Exception:
-        pass
-    return "[3D] Memory cleared at the start: " + "; ".join(parts)
+    return _release("[3D]")
 
 
 def sim_time_str(t: float) -> str:

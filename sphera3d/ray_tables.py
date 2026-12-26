@@ -27,6 +27,7 @@ The sub-steps of an interval A (lower) - B (upper) combine to three numbers per 
 with E = exp(-dtau), so the sweeps are otherwise those of the "linear" scheme (there A_up = A_dn = (S_B - S_A) phi).
 """
 
+import copy
 from typing import Any
 
 import numpy as np
@@ -103,6 +104,7 @@ class RayTables:
         self.substeps = max(int(substeps), 1)
         self.tol = float(tol)
         self.LT = self.LP = self.LR = self.H = None
+        self._single = None                 # single(): copy with 32-bit tables
 
     def set_state(self, T, P, rho, chi=None, tau_top=None):
         """log10 T, log10 P, ln rho of the cells (nz, nx, ny), and the height H = tau_top / chi_top (nx, ny) of the
@@ -114,6 +116,17 @@ class RayTables:
         self.LR = c(xp.log(xp.maximum(rho, 1.0e-300)))
         self.H = None if tau_top is None else c(tau_top[0] / xp.maximum(chi[0, -1], 1.0e-300))
         return self
+
+    def single(self):
+        """These tables and the state in 32-bit numbers (for the solvers in single precision, gpu_rt.py)."""
+        f4 = self.xp.float32
+        if self._single is None:
+            o = self._single = copy.copy(self)
+            o.lnk, o.lnB, o.g = (a.astype(f4) for a in (self.lnk, self.lnB, self.g))
+        o = self._single
+        o.LT, o.LP, o.LR = (a.astype(f4) for a in (self.LT, self.LP, self.LR))
+        o.H = None if self.H is None else self.H.astype(f4)
+        return o
 
     # ------------------------------------------------------------------ array code (NumPy / CuPy)
     def ln_chi_S(self, lt, lp, lr):

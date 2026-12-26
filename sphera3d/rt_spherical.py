@@ -206,6 +206,7 @@ class SphericalRT:
         self.rays = spherical_rays(z, R1, dx, dy, n_mu, n_phi, n_tangent)
         self.n_fam = len(self.rays["k0"])
         self._dev = None
+        self.single = False              # GPU: 32-bit arithmetic inside the solver (gpu_rt.py)
 
     # ------------------------------------------------------------------ CPU (NumPy)
     def _solve_numpy(self, chi, S, ttop, ray=None):
@@ -331,6 +332,8 @@ class SphericalRT:
             d["w"] = cp.asarray(np.ascontiguousarray(R["w"], dtype=np.float64))
             d["wmt"] = cp.asarray((4.0 * math.pi * R["w"][:, -1] * R["mu_top"]).astype(np.float64))
             d["hz"] = cp.asarray(self.hz)
+            if self.single:                   # path lengths start at the box bottom or the turning point: small numbers
+                d = {k: v.astype(cp.float32) if v.dtype == cp.float64 else v for k, v in d.items()}
             self._dev = d
         return self._dev
 
@@ -343,12 +346,14 @@ class SphericalRT:
         from .gpu_rt import WorkBuffers, _launch, _module, ray_args
 
         d = self._device_arrays()
-        mod = _module()
+        mod = _module(self.single)
+        fp, nby = (cp.float32, 4) if self.single else (cp.float64, 8)
         nb = int(chi.shape[0])
         nz, nx, ny, nf = self.nz, self.nx, self.ny, self.n_fam
-        chi = cp.ascontiguousarray(chi, dtype=cp.float64)
-        S = cp.ascontiguousarray(S, dtype=cp.float64)
-        ttop = cp.ascontiguousarray(ttop, dtype=cp.float64)
+        c = lambda a: cp.ascontiguousarray(a, dtype=fp)      # (single: converted chunk by chunk below)
+        ttop = c(ttop)
+        if ray is not None and self.single:
+            ray = ray.single()
         # The intensity arrays hold one value per ray family x bin x cell: for 80 families x 8 bins x 96^3 that is
         # 4.5 GB each (18 GB for the four), more than the GPU has (on Windows the driver then silently spills to
         # system RAM and the GPU waits on PCIe most of the time). The heating, J - S and the flux are sums over
@@ -356,19 +361,19 @@ class SphericalRT:
         # kernels (rts_heat and rts_flux add to Q, J - S and the flux).
         pl = nx * ny
         def make(nfc, nbc):
-            return dict(QU=cp.empty((nfc, nbc, nz, nx, ny)), QD=cp.empty((nfc, nbc, nz, nx, ny)),
-                        DU=cp.empty((nfc, nbc, nz, nx, ny)), DD=cp.empty((nfc, nbc, nz, nx, ny)),
-                        FO=cp.empty((nfc, nbc, nx, ny)), FI=cp.empty((nfc, nbc, nx, ny)),
-                        tau_v=cp.empty((nbc, nz, nx, ny)))     # vertical tau of the bins of one chunk
+            e = lambda *shape: cp.empty(shape, dtype=fp)
+            return dict(QU=e(nfc, nbc, nz, nx, ny), QD=e(nfc, nbc, nz, nx, ny), DU=e(nfc, nbc, nz, nx, ny),
+                        DD=e(nfc, nbc, nz, nx, ny), FO=e(nfc, nbc, nx, ny), FI=e(nfc, nbc, nx, ny),
+                        tau_v=e(nbc, nz, nx, ny))     # vertical tau of the bins of one chunk
 
         if getattr(self, "_work", None) is None:
             self._work = WorkBuffers()        # kept from the second call on (gpu_rt.WorkBuffers)
-        (nfc, nbc), wb = self._work.get(nb, nf, nb, (4 * nz + 2) * pl * 8, nz * pl * 8, make)
+        (nfc, nbc), wb = self._work.get(nb, nf, nb, (4 * nz + 2) * pl * nby, nz * pl * nby, make)
         self._chunks = (nfc, nbc, nb)
         self.chunk_families = nfc
         QU, QD, DU, DD, FO, FI, tau_v = (wb[k] for k in ("QU", "QD", "DU", "DD", "FO", "FI", "tau_v"))
-        Q = cp.zeros((nz, nx, ny)); flux = cp.zeros((nx, ny))
-        jms = cp.zeros((nb, nz, nx, ny)) if want_jms else cp.zeros(1)
+        Q = cp.zeros((nz, nx, ny), dtype=fp); flux = cp.zeros((nx, ny), dtype=fp)
+        jms = cp.zeros((nb, nz, nx, ny), dtype=fp) if want_jms else cp.zeros(1, dtype=fp)
         i32 = np.int32
 
         def sl(name, f0, f1):
@@ -387,8 +392,10 @@ class SphericalRT:
             b1 = min(nb, b0 + nbc)
             m = b1 - b0
             tv = tau_v[:m]
+            chi_c = c(chi[b0:b1])
+            S_c = None if ray is not None else c(S[b0:b1])
             _launch(mod.get_function("rt_tau"), m * pl,
-                    (chi[b0:b1], ttop[b0:b1], d["hz"], tv, i32(m), i32(nz), i32(nx), i32(ny)))
+                    (chi_c, ttop[b0:b1], d["hz"], tv, i32(m), i32(nz), i32(nx), i32(ny)))
             jm = jms[b0:b1] if want_jms else jms
             for n, g in fam:
                 qu, qd, du, dd = (part(a, n, m, nz, nx, ny) for a in (QU, QD, DU, DD))
@@ -396,17 +403,18 @@ class SphericalRT:
                 if ray is not None:
                     kern, lead = "rts_sweep_tab", ray_args(ray, b0)
                 else:
-                    kern, lead = "rts_sweep", (chi[b0:b1], S[b0:b1], ttop[b0:b1])
+                    kern, lead = "rts_sweep", (chi_c, S_c, ttop[b0:b1])
                 _launch(mod.get_function(kern), n * m * pl,
                         lead + (g["gu_ox"], g["gu_oy"], g["gu_fx"], g["gu_fy"], g["gd_ox"],
                          g["gd_oy"], g["gd_fx"], g["gd_fy"], g["s"], g["k0"], g["core"], g["mu_top"],
                          qu, qd, du, dd, fo_b, fi_b, i32(n), i32(m), i32(nz), i32(nx), i32(ny)))
                 _launch(mod.get_function("rts_heat"), nz * pl,
-                        (chi[b0:b1], tv, qu, qd, du, dd, g["xu_ox"], g["xu_oy"], g["xu_fx"], g["xu_fy"],
+                        (chi_c, tv, qu, qd, du, dd, g["xu_ox"], g["xu_oy"], g["xu_fx"], g["xu_fy"],
                          g["xd_ox"], g["xd_oy"], g["xd_fx"], g["xd_fy"], g["w"], Q, jm,
-                         np.float64(self.tau_blend), i32(n), i32(m), i32(nz), i32(nx), i32(ny), i32(want_jms)))
+                         fp(self.tau_blend), i32(n), i32(m), i32(nz), i32(nx), i32(ny), i32(want_jms)))
                 fo = cp.ascontiguousarray(cp.sum(fo_b, axis=1)); fi = cp.ascontiguousarray(cp.sum(fi_b, axis=1))
                 _launch(mod.get_function("rts_flux"), pl,
                         (fo, fi, g["xu_ox"], g["xu_oy"], g["xu_fx"], g["xu_fy"], g["xd_ox"], g["xd_oy"], g["xd_fx"],
                          g["xd_fy"], g["wmt"], flux, i32(n), i32(nz), i32(nx), i32(ny)))
-        return Q, flux, (jms if want_jms else None)
+        f8 = lambda a: a.astype(cp.float64, copy=False)
+        return f8(Q), f8(flux), (f8(jms) if want_jms else None)

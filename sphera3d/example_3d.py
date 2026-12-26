@@ -33,9 +33,9 @@ from sphera3d import MM, RunConfig, run_3d  # noqa: E402
 def main() -> None:
     """Configure the star, the box and the output, and run one 3D model."""
     # Stellar parameters (they also set the 1D SPHERA reference model used for the opacity binning and start)
-    teff = 3000                  # Effective temperature [K]
-    logg = 5.5                    # Surface gravity log10(g [cm/s^2]) at tau_Ross = 1
-    m_h = 0.0                     # Overall metallicity [M/H] [dex]
+    teff = 4286                  # Effective temperature [K]
+    logg = 1.66                   # Surface gravity log10(g [cm/s^2]) at tau_Ross = 1
+    m_h = -0.52                     # Overall metallicity [M/H] [dex]
     alpha_m = 0.0                  # Alpha-element enhancement [alpha/M] [dex]
     c_m = 0.0                      # Carbon abundance offset [C/M] [dex]
     o_m = None                     # Optional oxygen [O/M] [dex] (None = follows [alpha/M])
@@ -49,7 +49,7 @@ def main() -> None:
     solar_abundances = "gas07"     # default: GAS07, the composition of the MARCS 2008 grid
 
     # Fixed star/opacity settings
-    vmicro = 1.5                   # Microturbulent velocity [km/s] (only for the line opacities of the binning)
+    vmicro = 1.5                   # Microturbulent velocity [km/s] (line opacities; each run prints its measured value)
     mass_msun = 1.0                # Stellar mass [Msun] (sets R1 and the radial gravity g(r) = G M / r^2)
     c12_c13 = 7.4                 # Carbon isotopic ratio 12C/13C (89.0 = solar)
     o16_o18 = 500.0                # Oxygen isotopic ratio 16O/18O (500.0 = solar)
@@ -95,7 +95,7 @@ def main() -> None:
     # log tau_Ross = -8 of the 1D model (continued above its top), so the 3D model covers log tau -6.9
     # (the run prints H_p and the resulting box; Arcturus: ~2600 Mm wide). Very extended stars (H_p not small
     # compared with the radius, e.g. logg < ~0.5) get a box limited to 0.5 R wide and 0.25 R deep, with a warning.
-    nx, ny, nz = 64, 64, 64        # Number of cells in x, y, z. nz > 64: the extra vertical cells first refine the
+    nx, ny, nz = 128, 128, 128        # Number of cells in x, y, z. nz > 64: the extra vertical cells first refine the
                                    # layers above the surface at the same surface cell (time step; ~1.5x cost at
                                    # nz 96: the Sun's cells at +5 H_p 0.52 -> 0.16 H_p, uniform 0.094 H_p at nz 128),
                                    # then the whole grid
@@ -127,7 +127,13 @@ def main() -> None:
                                    # rt_substeps steps between two levels;
                                    # "linear" = the scheme until 2026-12-22, only to reproduce or continue older runs
     rt_substeps = 4                # Largest number of sub-steps (used only where opacity or emission change steeply)
-    # Hydrodynamics scheme (box in a star; the star-in-a-box model always uses "muscl"):
+    rt_precision = "single"        # Arithmetic of the radiative transfer on the GPU (box in a star):
+                                   # "single" (default) = 32 bit: ~3x faster time steps and less GPU memory; Teff
+                                   #   differs by less than 0.01 K;
+                                   # "double" = 64 bit. May be changed when a run is
+                                   #   continued. CPU runs and the star in a box always use double precision
+    # Hydrodynamics scheme (box in a star and star in a box; star-in-a-box runs until 2026-12-26 always used "muscl",
+    # so continuing one of them needs "muscl"):
     #   "muscl": MUSCL-Hancock + HLLC Riemann solver: second order in space and time (the original scheme).
     #   "weno5": WENO5-Z reconstruction + low-dissipation HLLC-LM Riemann solver + 3rd-order Runge-Kutta: fifth
     #            order in space, third in time; less numerical diffusion (sharper granules and lanes at the same
@@ -165,8 +171,9 @@ def main() -> None:
     recenter_every = None
 
     # Run control. Times: None = automatic, the solar value (in brackets) scaled with the star's dynamical time
-    # H_p / sqrt(P/rho) (the Sun: 23 s; Arcturus: ~11 000 s), so every star runs for the same number of
-    # convective turnovers (Arcturus: ~3 weeks of stellar time, the same number of steps as the Sun's hour).
+    # H_p / sqrt(P/rho) (the Sun: 23 s; Arcturus: ~12 000 s, ~3 weeks of stellar time and the same number of steps as
+    # the Sun's hour), and longer in cool dwarfs, whose convection is slow: every star runs for at least as many
+    # convective turnovers as the Sun (3000 K, log g 5.5: ~24 min instead of 3 min, ~8 times more steps).
     # Star in a box: 40 global dynamical times sqrt(R^3 / G M) (snapshots every 5). A number is used as given, in s.
     t_end = None                   # Simulated stellar time [s]  [Sun: 3600]
     run_time_factor = 1.0          # Multiplies the automatic run length (t_end = None) and frame interval:
@@ -180,12 +187,12 @@ def main() -> None:
     # pages (png_relax1..3/relax1..3_NNNNN.png, their videos <run_name>_relax1..3.mp4) with the frames.
     # run_until_relaxed = True: run until all criteria are met over the last relax_window_turnovers convective
     # turnovers (box depth / v_z,rms), at most relax_max_time_factor x the automatic run length; t_end and
-    # run_time_factor are then not used. More tolerances: relax_teff_error, relax_structure_tol, relax_entropy_tol,
+    # run_time_factor are then not used. More tolerances: relax_teff_error, relax_entropy_tol,
     # relax_vrms_tol, relax_pmode_tol, relax_mass_tol, relax_radius_tol, relax_trend_sigma (see the README).
     run_until_relaxed = True
     relax_window_turnovers = 2.0   # Test window [turnovers]
     relax_skip_turnovers = 0.5     # Turnovers before the window (start-up transient)
-    relax_max_time_factor = 20.0   # Limit of a run_until_relaxed run [x the automatic run length]
+    relax_max_time_factor = 50.0   # Limit of a run_until_relaxed run [x the automatic run length]
     # Averaging phase (run_until_relaxed): once relaxed, the run goes on for average_turnovers turnovers without box
     # shifts, and only these are averaged (Teff, <3D> model, 1D files). At their end all criteria must hold over them
     # within average_margin x their limits; if not, the run goes on and the averaging window moves along (nothing
@@ -196,8 +203,11 @@ def main() -> None:
     average_max_extra = 2.0        # 0 = always stop after average_turnovers (with a warning if no longer relaxed)
     relax_teff_tol = 0.002         # Teff steady: no trend beyond 2 sigma or this x Teff
     relax_flux_tol = 0.05          # Total energy flux constant with depth within this fraction
+    relax_structure_tol = 0.004    # <T>(tau) steady (box in a star): change between the two halves of the window within
+                                   # this x T (or 2.5 sigma). 0.005 for giants: their few large cells make <T> wander
+                                   # slowly by ~0.4%, and with 0.002 (the code's default, for dwarfs such as the Sun)
     relax_frame_stride = 1         # Relaxation pages with every n-th frame (0 = none)
-    run_name = "Red dwarf"            # Output folder name: <output_dir>/<run_name>/
+    run_name = "Arcturus"            # Output folder name: <output_dir>/<run_name>/
     continue_run = False           # True:  continue the run in this folder from its last snapshot, if that was made with
                                    #        the parameters set here (star, composition, opacities, box, grid, radiative
                                    #        transfer, hydro scheme; run length, relaxation test, frames and plots may
@@ -222,7 +232,7 @@ def main() -> None:
     plots = {
         "frames": True,              # png/frame_*.png + <run_name>.mp4: surface intensity, T slice, Teff history
         "relax1": False,              # png_relax1/relax1_*.png + _relax1.mp4: relaxation page 1, time series
-        "relax2": True,              # png_relax2/relax2_*.png + _relax2.mp4: page 2, flux, structure, entropy (star in
+        "relax2": False,              # png_relax2/relax2_*.png + _relax2.mp4: page 2, flux, structure, entropy (star in
                                      # a box: the relaxation criteria)
         "relax3": True,              # png_relax3/relax3_*.png + _relax3.mp4: page 3, the relaxation criteria (box in a
                                      # star only)
@@ -237,11 +247,12 @@ def main() -> None:
         "convection_budget": True,   # png_convection_budget/conv_*.png + _convection_budget.mp4: flux budget & buoyancy (box)
         "spectral_line": True,       # png_spectral_line/spec_*.png + _spectral_line.mp4: 3D line, bisector & Doppler (box)
         "plume_3d": True,            # png_plume_3d/plume_*.png + _plume_3d.mp4: 3D volumetric plumes, vortices & shocks (box)
-        "waves_stability": True,     # png_waves_stability/waves_*.png + _waves_stability.mp4: waves, rev. gran. & N^2 (box)
+        "isotherms_3d": True,        # png_isotherms_3d/iso_*.png + _isotherms_3d.mp4: 3D isotherm surfaces, 8 temps (box)
+        "waves_stability": False,     # png_waves_stability/waves_*.png + _waves_stability.mp4: waves, rev. gran. & N^2 (box)
         "granule_census": True,      # png_granule_census/gran_*.png + _granule_census.mp4: granule segmentation & div_h (box)
         "multi_wavelength": True,    # png_multi_wavelength/mwl_*.png + _multi_wavelength.mp4: UV, RGB, H-band & CO 4.65 um (box)
-        "mlt_thermo": True,          # png_mlt_thermo/mlt_*.png + _mlt_thermo.mp4: Gamma_1, nabla vs nabla_ad & v split (box)
-        "temperature_slice": True,   # png_temperature_slice/tslice_*.png + _temperature_slice.mp4: T slice only, on black (box)
+        "mlt_thermo": False,          # png_mlt_thermo/mlt_*.png + _mlt_thermo.mp4: Gamma_1, nabla vs nabla_ad & v split (box)
+        "temperature_slice": False,   # png_temperature_slice/tslice_*.png + _temperature_slice.mp4: T slice only, on black (box)
         "structure_1d_vs_3d": True,  # <run_name>_structure_1d_vs_3d.png (end of run): 1D model vs <3D> average
     }
 
@@ -281,6 +292,7 @@ def main() -> None:
         n_tangent=n_tangent,
         rt_ray_sampling=rt_ray_sampling,
         rt_substeps=rt_substeps,
+        rt_precision=rt_precision,
         hydro_scheme=hydro_scheme,
         cfl=cfl,
         bottom_boundary=bottom_boundary,
@@ -307,6 +319,7 @@ def main() -> None:
         average_max_extra=average_max_extra,
         relax_teff_tol=relax_teff_tol,
         relax_flux_tol=relax_flux_tol,
+        relax_structure_tol=relax_structure_tol,
         relax_frame_stride=relax_frame_stride,
         use_gpu=use_gpu,
         run_name=run_name,

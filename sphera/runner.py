@@ -19,7 +19,7 @@ if __package__ in (None, ""):
     if _repo_root not in sys.path:
         sys.path.insert(0, _repo_root)
 
-from sphera.abundances import SOLAR_C12_C13, SOLAR_O16_O18, build_abundances
+from sphera.abundances import SOLAR_C12_C13, SOLAR_O16_O18, SOLAR_TI_ISOTOPES, build_abundances
 from sphera.solar_abundances import DEFAULT_SOLAR_MIXTURE, SOLAR_MIXTURES, resolve_solar_mixture
 from sphera.atomic_opacity import AtomicOpacityTable, ensure_gfall_file, load_gfall_lines
 from sphera.atlas9_io import parse_and_validate_atlas9, write_atlas9_model
@@ -30,6 +30,8 @@ from sphera.gpu_kernels import get_gpu_info, gpu_available, gpu_memory_gb, gpu_p
 from sphera.marcs_io import parse_and_validate_marcs, write_marcs_model
 from sphera.radiative_transfer import build_wavelength_grid
 from sphera.solver import AtmosphereModel, solve_model_atmosphere
+from sphera.memory import release_memory
+from sphera.version import PHYSICS_VERSION
 
 
 class _TeeStream(io.TextIOBase):
@@ -200,6 +202,18 @@ def resolve_output_dir(output_dir: Optional[str] = None, work_dir: Optional[str]
     return os.path.abspath(out if os.path.isabs(out) else os.path.join(base, out))
 
 
+_VERSION_LINE = "[Setup] SPHERA physics version "
+_FINISHED_LINE = "[Timing] Total calculation time: "
+
+DEFAULT_MOLECULES = (
+    "H2O", "TiO", "VO", "ZrO", "CO", "OH", "CN", "CH", "NH", "SiO", "SiH", "MgH", "CaH", "FeH", "C2", "C3", "HCN", "C2H2",
+)
+
+
+def _short_code(text: str) -> str:
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:6]
+
+
 def default_output_stem(
     Teff: float,
     logg: float,
@@ -214,12 +228,23 @@ def default_output_stem(
     n_layers: int,
     prefix: str = "example",
     solar_abundances: str = DEFAULT_SOLAR_MIXTURE,
+    mass_msun: float = 1.0,
+    geometry: str = "auto",
+    O16_O18: float = SOLAR_O16_O18,
+    ti_isotopes: Optional[Dict[int, float]] = None,
+    molecules: Optional[List[str]] = None,
+    include_isotopologues: bool = True,
+    pressure_broadening: bool = True,
 ) -> str:
     """Default output filename stem encoding all varying stellar & numerical settings.
 
     E.g. ``example_t4286_g+1.66_m-0.52_am+0.00_cm+0.00_vm2.00_c13_7.4_mlt1.50_R20000``; ``_om`` is added only
     when [O/M] is set, ``_n<layers>`` only for n_layers != 72 and ``_sol-<table>`` (e.g. ``_sol-agss09``) only for
-    a solar abundance table other than the default GAS07.
+    a solar abundance table other than the default GAS07. Likewise only for settings other than the defaults:
+    ``_M<mass>`` (spherical models, mass != 1 Msun), ``_sph`` / ``_pp`` (geometry other than the automatic one),
+    ``_o18_<ratio>`` (16O/18O != 500), ``_ti-<code>`` (Ti isotopes), ``_mol<number>-<code>`` (molecule list other than
+    the 18 of ``DEFAULT_MOLECULES``; the code identifies the list), ``_noiso`` and ``_nopb`` (no isotopologues, no
+    pressure broadening). Until 2026-12-25 these were missing, so e.g. models of different mass overwrote each other.
     """
     om_tag = "" if O_M is None else f"_om{O_M:+.2f}"
     c13_tag = f"_c13_{C12_C13:g}"
@@ -232,11 +257,39 @@ def default_output_stem(
     n_tag = "" if int(n_layers) == 72 else f"_n{int(n_layers)}"
     sol_key = resolve_solar_mixture(solar_abundances)
     sol_tag = "" if sol_key == DEFAULT_SOLAR_MIXTURE else f"_sol-{sol_key}"
+    plane = resolve_geometry(geometry, logg)
+    extra = "" if plane or float(mass_msun) == 1.0 else f"_M{float(mass_msun):g}"
+    if plane != resolve_geometry("auto", logg):
+        extra += "_pp" if plane else "_sph"
+    if float(O16_O18) != float(SOLAR_O16_O18):
+        extra += f"_o18_{float(O16_O18):g}"
+    if ti_isotopes and {int(k): float(v) for k, v in ti_isotopes.items()} != SOLAR_TI_ISOTOPES:
+        extra += "_ti-" + _short_code(repr(sorted((int(k), float(v)) for k, v in ti_isotopes.items())))
+    if molecules is not None and set(molecules) != set(DEFAULT_MOLECULES):
+        extra += f"_mol{len(set(molecules))}-" + _short_code(",".join(sorted(set(molecules))))
+    extra += ("" if include_isotopologues else "_noiso") + ("" if pressure_broadening else "_nopb")
     return (
         f"{prefix}_t{Teff:.0f}_g{logg:+.2f}_m{M_H:+.2f}_"
         f"am{alpha_M:+.2f}_cm{C_M:+.2f}{om_tag}_vm{vmicro:.2f}"
-        f"{c13_tag}{mlt_tag}{r_tag}{n_tag}{sol_tag}"
+        f"{c13_tag}{mlt_tag}{r_tag}{n_tag}{sol_tag}{extra}"
     )
+
+
+def output_physics_version(stem_path: str) -> Optional[str]:
+    """Physics version (``sphera.PHYSICS_VERSION``) that made the model files ``<stem_path>.atm`` / ``.mod``, read from
+    its run log ``<stem_path>.log``; None if there is no log, if it is from before 2026-12-25 (no version line), or if
+    that run did not finish (the log is started anew at once, so the model files may still be those of an older run)."""
+    version = None
+    try:
+        with open(stem_path + ".log", "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if version is None and line.startswith(_VERSION_LINE):
+                    version = line[len(_VERSION_LINE):].strip()
+                elif line.startswith(_FINISHED_LINE):            # printed after the model files are written
+                    return version
+    except OSError:
+        pass
+    return None
 
 
 def _save_diagnostics_pdf(model: AtmosphereModel, pdf_path: str) -> None:
@@ -324,7 +377,8 @@ def calculate_model_atmosphere(
     solar_key = resolve_solar_mixture(solar_abundances)   # fail early on an unknown table name
     stem = default_output_stem(
         Teff, logg, M_H, alpha_M, C_M, O_M, vmicro, C12_C13, alpha_mlt, resolving_power, n_layers,
-        solar_abundances=solar_key,
+        solar_abundances=solar_key, mass_msun=mass_msun, geometry=geometry, O16_O18=O16_O18, ti_isotopes=ti_isotopes,
+        molecules=molecules, include_isotopologues=include_isotopologues, pressure_broadening=pressure_broadening,
     )
     if write_files and output_path is None and marcs_output_path is None:
         output_path = stem + ".atm"
@@ -357,6 +411,8 @@ def calculate_model_atmosphere(
         sys.stdout = _TeeStream(orig_stdout, log_fh)
 
     try:
+        # memory of earlier models in this Python process, e.g. of a stopped run in a Spyder console
+        print(release_memory(keep_reused_tables=reuse_tables))
         gfall_path = os.path.join(work_dir, "gfall08oct17.dat")
         ensure_gfall_file(gfall_path)
 
@@ -379,6 +435,7 @@ def calculate_model_atmosphere(
         )
         print(f"  Molecules ({len(molecules)}): {', '.join(molecules)}")
         print("=" * 72)
+        print(_VERSION_LINE + PHYSICS_VERSION)
         for line in describe_environment(use_gpu):
             print(line)
         sol = SOLAR_MIXTURES[solar_key]
@@ -480,7 +537,7 @@ def calculate_model_atmosphere(
             f"max|div|={model.max_div_err_pct:.2f}% ({model.n_iterations} iters)"
         )
         total_elapsed = time.perf_counter() - t_total_start
-        print(f"[Timing] Total calculation time: {total_elapsed:.2f}s ({int(total_elapsed // 60)}m {total_elapsed % 60:.1f}s)")
+        print(f"{_FINISHED_LINE}{total_elapsed:.2f}s ({int(total_elapsed // 60)}m {total_elapsed % 60:.1f}s)")
         if diagnostics_pdf:
             base_out = resolved_atm or resolved_mod or os.path.join(out_dir, stem)
             pdf_path = os.path.splitext(base_out)[0] + "_diagnostics.pdf"

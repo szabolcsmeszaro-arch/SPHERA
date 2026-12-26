@@ -9,9 +9,12 @@ by default):
   grid and averaged horizontally over the columns that reach each level (the 3D range ends where half of the
   columns end: near the top, hot shock-heated columns stop at a larger tau than cool ones); the convective (enthalpy + kinetic) flux is averaged over planes of constant
   height and mapped to the mean log tau_Ross of each plane;
-* star in a box: the same quantities averaged over spherical shells around the centre, with tau_Ross integrated
-  radially inwards from the edge of the box (a shell rather than a tau surface average: the photosphere of the
-  global model is not resolved well enough for column-by-column optical depths).
+* star in a box: the same on surfaces of constant tau_Ross along radial rays from the edge of the box inwards. On coarse
+  grids this is only indicative: at 64^3 a cell of an AGB star spans ~3 photospheric scale heights, and even the 1D
+  star put on that grid gives T(tau = 1) about 1000 K too high (300 K at 128^3).
+
+Along columns and rays ln T, ln P and ln rho are linear between the cells, and the opacity is looked up at
+TAU_SUBSTEPS points per cell (opacity changes by large factors from cell to cell).
 
 Rosseland opacities come from the opacity bins (1 / kappa_R = sum_b dB_b/dT / kappa_b / sum_b dB_b/dT), calibrated
 with the 1D reference model's own Rosseland opacity as a function of the gas pressure (the bins reproduce it only
@@ -82,28 +85,138 @@ def _kappa(opa, corr, T, P):
 
 
 def _snapshots(snap_dir: str, t_from: float) -> List[str]:
-    files = sorted(glob.glob(os.path.join(snap_dir, "snap_*.npz")))
-    sel = []
-    for f in files:
+    """Snapshot files from t_from on, in order of time (else the last one). The order is that of the stored times:
+    the names are zero-padded to 7 digits only, so later than 1e7 s (giants) they do not sort by time."""
+    files = []
+    for f in glob.glob(os.path.join(snap_dir, "snap_*.npz")):
         with np.load(f, allow_pickle=False) as d:
-            if float(d["t"]) >= t_from - 1e-6:
-                sel.append(f)
-    return sel or files[-1:]
+            files.append((float(d["t"]), f))
+    files.sort()
+    return [f for t, f in files if t >= t_from - 1e-6] or [f for _, f in files[-1:]]
+
+
+TAU_SUBSTEPS = 8            # steps between two cells for tau_Ross (box); samples per cell along the rays (global)
 
 
 def _interp_columns(lt_col, q_col, grid):
-    """Interpolate each column (axis 0 = depth, increasing log tau) of q onto grid; returns (len(grid), ncol)."""
-    out = np.empty((len(grid), lt_col.shape[1]))
-    for j in range(lt_col.shape[1]):
-        out[:, j] = np.interp(grid, lt_col[:, j], q_col[:, j])
+    """Interpolate each column (axis 0 = depth, increasing log tau) of q onto grid, held at the ends; grid: (n,) or
+    (n, ncol). Returns (n, ncol)."""
+    nz, nc = lt_col.shape
+    grid = np.broadcast_to(np.asarray(grid, dtype=np.float64).reshape(len(grid), -1), (len(grid), nc))
+    out = np.empty(grid.shape)
+    for j0 in range(0, nc, 512):                             # one searchsorted per block, the columns offset apart
+        lt, q, gr = (np.asarray(a[:, j0:j0 + 512], dtype=np.float64) for a in (lt_col, q_col, grid))
+        off = 1.0e3 * np.arange(lt.shape[1])                 # |log tau| < 500 (floored at 1e-300)
+        i = np.searchsorted((lt + off).T.ravel(), (gr + off).T.ravel(), side="right").reshape(lt.shape[1], -1).T
+        i = np.clip(i - nz * np.arange(lt.shape[1]) - 1, 0, nz - 2)
+        l0, l1 = np.take_along_axis(lt, i, 0), np.take_along_axis(lt, i + 1, 0)
+        w = np.clip((gr - l0) / np.where(l1 > l0, l1 - l0, 1.0), 0.0, 1.0)
+        out[:, j0:j0 + 512] = (1.0 - w) * np.take_along_axis(q, i, 0) + w * np.take_along_axis(q, i + 1, 0)
     return out
 
 
-def average_box(snap_files, opa, corr, g_of_z, dlt: float = 0.05) -> Dict[str, Any]:
-    """<3D>_tau average of box-in-a-star snapshots (arrays [z, x, y], z increasing upwards)."""
-    acc: Dict[str, Any] = {}
-    grids = []
-    per_snap = []
+def _tau_and_mass(ds, kap, rho, P_top, g_top):
+    """(log10 tau_Ross, ln column mass) of columns with the top first (axis 0), trapezoid over steps ds; above the
+    first level an isothermal hydrostatic column: mass P / g, tau = kappa P / g."""
+    kr = kap * rho
+    m0 = P_top / g_top
+    ds = np.reshape(ds, (-1, 1))
+    tau = np.concatenate([[kap[0] * m0], 0.5 * (kr[1:] + kr[:-1]) * ds]).cumsum(axis=0)
+    m = np.concatenate([[m0], 0.5 * (rho[1:] + rho[:-1]) * ds]).cumsum(axis=0)
+    return np.log10(np.maximum(tau, 1e-300)), np.log(m)
+
+
+def _tau_surface_means(columns, grid, dlt: float) -> Dict[str, np.ndarray]:
+    """Means over surfaces of constant tau_Ross, over the columns that reach each level and then over the snapshots.
+    columns: per snapshot a dict of (depth, column) arrays, top first: lt, lnm and the quantities to average (T, ...).
+    T_sd is the rms of T on the surfaces (T interpolated, then squared; until 2026-12-25 T^2 was interpolated, which
+    gave a horizontally uniform box a spread of up to 200 K between two cells at the steep front).
+    kap is the opacity that belongs to the averaged tau and column mass, d tau / d<m> = 1 / <1 / kappa>, taken from
+    the mass of every column between the edges of each level's bin, so that int kap dm gives back tau. (Until
+    2026-12-25 the arithmetic mean of kappa: below the surface of giants, where kappa ~ T^10 varies by orders of
+    magnitude on a tau surface, up to 8 times too large.)"""
+    acc: Dict[str, np.ndarray] = {}
+    for c in columns:
+        lt = c["lt"]
+        reach = (grid[:, None] >= lt[0][None, :]) & (grid[:, None] <= lt[-1][None, :])         # (n_grid, n_col)
+        w = reach / np.maximum(reach.sum(axis=1, keepdims=True), 1)
+        vals = {}
+        for k, q in c.items():
+            if k in ("lt", "lnm"):
+                continue
+            v = _interp_columns(lt, q, grid)
+            vals[k] = np.sum(v * w, axis=1)
+            if k == "T":
+                vals["T2"] = np.sum(v * v * w, axis=1)
+        e0 = np.clip(grid[:, None] - 0.5 * dlt, lt[0], lt[-1])
+        e1 = np.clip(grid[:, None] + 0.5 * dlt, lt[0], lt[-1])
+        dm = np.exp(_interp_columns(lt, c["lnm"], e1)) - np.exp(_interp_columns(lt, c["lnm"], e0))
+        dtau = np.where(reach, 10.0 ** e1 - 10.0 ** e0, 1.0)
+        vals["inv_kap"] = np.sum(dm / np.maximum(dtau, 1e-300) * w, axis=1)
+        for k, v in vals.items():
+            acc[k] = acc.get(k, 0.0) + v / len(columns)
+    acc["kap"] = 1.0 / np.maximum(acc.pop("inv_kap"), 1e-300)
+    acc["T_sd"] = np.sqrt(np.maximum(acc.pop("T2") - acc["T"] ** 2, 0.0))
+    return acc
+
+
+VMICRO_LOG_TAU = (-3.0, -0.5)       # log tau_Ross range of the single vmicro / vmacro values (weak to strong lines)
+
+
+def _line_velocities(lt, lnm, T, v, levels) -> np.ndarray:
+    """Microturbulence of one snapshot: variances of the velocity along the columns (v: vertical or radial; arrays
+    (depth, column), top first), as lines formed at the given log tau_Ross levels see them. A line of constant opacity
+    with optical depth 1 at the column mass m0 (the mean of ln m on the level) forms with the weight
+    x exp(-x) d ln x, x = m / m0. The velocity differences within this range of one column widen the line profile
+    where it absorbs, which makes strong lines stronger: microturbulence. Differences between the columns' mean
+    velocities only shift the profiles (macroturbulence). Returns (levels, 4): mean T, variance within the columns,
+    variance between them [cm^2/s^2], and the fraction of the columns that reach the level."""
+    out = np.full((len(levels), 4), np.nan)
+    dln = np.gradient(lnm, axis=0)
+    m_at = _interp_columns(lt, lnm, np.asarray(levels, dtype=np.float64))
+    for k, l in enumerate(levels):
+        ok = (lt[0] <= l) & (lt[-1] >= l)
+        out[k, 3] = ok.mean()
+        if not ok.any():
+            continue
+        x = np.exp(np.minimum(lnm - np.mean(m_at[k][ok]), 6.0))
+        w = x * np.exp(-x) * dln
+        w = w / np.maximum(w.sum(axis=0), 1e-300)
+        vm = np.sum(w * v, axis=0)
+        out[k, :3] = np.mean(np.sum(w * T, axis=0)), np.mean(np.sum(w * (v - vm) ** 2, axis=0)), np.var(vm)
+    return out
+
+
+def _velocity_summary(parts) -> Dict[str, Any]:
+    """Mean over the snapshots of _line_velocities, as Doppler velocities sqrt(2) sigma [km/s] (the definition of
+    vmicro), at the levels that at least 90% of the columns reach in every snapshot."""
+    levels, arrs = parts[0][0], np.array([p[1] for p in parts])
+    use = np.all(arrs[:, :, 3] >= 0.9, axis=0)
+    if not use.any():
+        return {}
+    a = np.mean(arrs[:, use], axis=0)
+    lt = np.asarray(levels)[use]
+    mic, mac = (np.sqrt(2.0 * a[:, j]) / 1e5 for j in (1, 2))
+    sel = (lt >= VMICRO_LOG_TAU[0] - 1e-9) & (lt <= VMICRO_LOG_TAU[1] + 1e-9)
+    if not sel.any():
+        return {}
+    rms = lambda q: round(float(np.sqrt(np.mean(q[sel] ** 2))), 3)                        # noqa: E731
+    return {"vmicro_km_s": rms(mic), "vmacro_km_s": rms(mac),
+            "log_tau_range": [float(lt[sel][0]), float(lt[sel][-1])],
+            "log_tau_ross": [float(q) for q in lt], "T_K": [round(float(q), 1) for q in a[:, 0]],
+            "vmicro_of_depth_km_s": [round(float(q), 3) for q in mic],
+            "vmacro_of_depth_km_s": [round(float(q), 3) for q in mac]}
+
+
+VEL_LEVELS = np.arange(-6.0, 1.01, 0.5)
+
+
+def average_box(snap_files, opa, corr, g_of_z, dlt: float = 0.05, n_sub: int = TAU_SUBSTEPS) -> Dict[str, Any]:
+    """<3D>_tau average of box-in-a-star snapshots (arrays [z, x, y], z increasing upwards). Between two cells ln T,
+    ln P, ln rho and v_z are linear in z and kappa is looked up at n_sub steps, as in the radiative transfer
+    (ray_tables.py): over the steep front below the surface of giants kappa changes by orders of magnitude from cell
+    to cell, and the plain trapezoid put tau = 1 too high up, in gas ~60 K too cool (until 2026-12-25)."""
+    columns, planes, vels = [], [], []
     for f in snap_files:
         with np.load(f, allow_pickle=False) as d:
             z = np.asarray(d["z"], dtype=np.float64)
@@ -111,45 +224,44 @@ def average_box(snap_files, opa, corr, g_of_z, dlt: float = 0.05) -> Dict[str, A
                                         for k in ("T", "P", "rho", "vx", "vy", "vz", "e"))
         nz = len(z)
         v2c = (vx * vx + vy * vy + vz * vz).reshape(nz, -1)
-        Tc = T.reshape(nz, -1)
-        Pc = P.reshape(nz, -1)
         rc = rho.reshape(nz, -1)
         vc = vz.reshape(nz, -1)
-        kap = _kappa(opa, corr, Tc, Pc)
-        # tau from the top (last index) downwards; above the top an isothermal column: tau_top = kappa P / g
-        g_top = float(g_of_z(z[-1]))
-        tau = np.empty_like(kap)
-        tau[-1] = kap[-1] * Pc[-1] / g_top
-        for k in range(nz - 2, -1, -1):
-            tau[k] = tau[k + 1] + 0.5 * (kap[k] * rc[k] + kap[k + 1] * rc[k + 1]) * (z[k + 1] - z[k])
-        lt = np.log10(np.maximum(tau, 1e-300))[::-1]            # increasing log tau (top first)
         # convective flux on planes of constant z: enthalpy flux (mass-flux corrected) + kinetic energy flux
         h = (e + P / rho).reshape(nz, -1)
         mf = rc * vc
         Fc = np.mean(mf * h, axis=1) - np.mean(mf, axis=1) * np.mean(h, axis=1) + np.mean(0.5 * rc * v2c * vc, axis=1)
-        lt_plane = np.mean(lt[::-1], axis=1)                     # mean log tau of each z plane (bottom first)
-        # depth range reached by at least half of the columns; each tau level is averaged over the columns that
-        # reach it (near the top hot, shock-heated columns end at a larger tau than the cool ones)
-        lo, hi = float(np.percentile(lt[0], 50)), float(np.percentile(lt[-1], 50))
-        grids.append((lo, hi))
-        per_snap.append((lt, Tc[::-1], np.log(Pc[::-1]), rc[::-1], kap[::-1], (z[:, None] + 0 * Tc)[::-1],
-                         (rc * vc * vc)[::-1], (vc * vc)[::-1], lt_plane, Fc))
-    lo = max(g[0] for g in grids)
-    hi = min(g[1] for g in grids)
+        # columns refined to n_sub steps per cell, top first
+        n = max(int(n_sub), 1)
+        x = np.arange((nz - 1) * n + 1) / n
+        i = np.minimum(x.astype(np.int64), nz - 2)
+        w = (x - i)[:, None]
+
+        def fine(a):
+            a = a[::-1]
+            return (1.0 - w) * a[i] + w * a[i + 1]
+
+        lnP = fine(np.log(P.reshape(nz, -1)))
+        Tf = np.exp(fine(np.log(T.reshape(nz, -1))))
+        rf = np.exp(fine(np.log(rc)))
+        vf = fine(vc)
+        zf = fine(z[:, None])
+        lt, lnm = _tau_and_mass(-np.diff(zf[:, 0]), _kappa(opa, corr, Tf, np.exp(lnP)), rf, np.exp(lnP[0]),
+                                float(g_of_z(z[-1])))        # tau from the top downwards: increasing log tau
+        planes.append((np.mean(lt[::n], axis=1), Fc[::-1]))          # mean log tau of each z plane
+        vels.append((VEL_LEVELS, _line_velocities(lt, lnm, Tf, vf, VEL_LEVELS)))
+        columns.append({"lt": lt, "lnm": lnm, "T": Tf, "lnP": lnP, "rho": rf, "z": np.broadcast_to(zf, Tf.shape),
+                        "P_turb": rf * vf * vf, "v2": vf * vf})
+    # depth range reached by at least half of the columns; each tau level is averaged over the columns that
+    # reach it (near the top hot, shock-heated columns end at a larger tau than the cool ones)
+    lo = max(float(np.percentile(c["lt"][0], 50)) for c in columns)
+    hi = min(float(np.percentile(c["lt"][-1], 50)) for c in columns)
     grid = np.arange(math.ceil(lo / dlt) * dlt, math.floor(hi / dlt) * dlt + 1e-9, dlt)
-    sums = None
-    for (lt, Tq, lnP, rq, kq, zq, pt, v2, lt_plane, Fc) in per_snap:
-        reach = (grid[:, None] >= lt[0][None, :]) & (grid[:, None] <= lt[-1][None, :])     # (n_grid, n_col)
-        w = reach / np.maximum(reach.sum(axis=1, keepdims=True), 1)
-        vals = [np.sum(_interp_columns(lt, q, grid) * w, axis=1) for q in (Tq, lnP, rq, kq, zq, pt, v2, Tq * Tq)]
-        o = np.argsort(lt_plane)
-        vals.append(np.interp(grid, lt_plane[o], Fc[o]))
-        sums = vals if sums is None else [a + b for a, b in zip(sums, vals)]
-    n = float(len(per_snap))
-    T_m, lnP_m, rho_m, kap_m, z_m, pt_m, v2_m, T2_m, Fc_m = (s / n for s in sums)
-    return {"lt": grid, "T": T_m, "P": np.exp(lnP_m), "rho": rho_m, "kap": kap_m, "z": z_m, "P_turb": pt_m,
-            "v_conv": np.sqrt(np.maximum(v2_m, 0.0)), "F_conv": Fc_m, "n_snap": len(per_snap),
-            "T_sd": np.sqrt(np.maximum(T2_m - T_m * T_m, 0.0)),        # horizontal + temporal rms of T
+    m = _tau_surface_means(columns, grid, dlt)
+    Fc_m = np.mean([np.interp(grid, l, F) for l, F in planes], axis=0)
+    return {"lt": grid, "T": m["T"], "P": np.exp(m["lnP"]), "rho": m["rho"], "kap": m["kap"], "z": m["z"],
+            "P_turb": m["P_turb"], "v_conv": np.sqrt(np.maximum(m["v2"], 0.0)), "F_conv": Fc_m,
+            "n_snap": len(columns), "T_sd": m["T_sd"],        # horizontal + temporal rms of T
+            "velocities": _velocity_summary(vels),
             "kind": "<3D> average over surfaces of constant tau_Ross"}
 
 
@@ -167,16 +279,16 @@ GLOBAL_RAYS = 512           # radial rays of the star-in-a-box average
 
 def average_global(snap_files, opa, corr, GM_of_r, dx: float, dlt: float = 0.05, n_dir: int = GLOBAL_RAYS) -> Dict[str, Any]:
     """<3D>_tau average of star-in-a-box snapshots (arrays [x, y, z], star at the centre), as for the box in a star:
-    tau_Ross integrated inwards along GLOBAL_RAYS radial rays from the inscribed sphere's edge (trilinear samples
-    every dx / 2), then T, ln P, rho, kappa, r, rho v_r^2 and v_r^2 averaged over the rays on surfaces of constant
-    tau (each level over the rays that reach it), then over the snapshots. The convective flux is the shell average
+    tau_Ross integrated inwards along GLOBAL_RAYS radial rays from the inscribed sphere's edge (trilinear samples of
+    ln T, ln P, ln rho and v_r every dx / TAU_SUBSTEPS, kappa looked up there), then the quantities averaged over the rays
+    on surfaces of constant tau (_tau_surface_means), then over the snapshots. The convective flux is the shell average
     at the rays' mean radius of each level. (Until 2026-12-21 tau came from the shell average <kappa rho>, the mean
     over the columns' optical depths, which the dense, opaque columns dominate: tau = 1 too far out, and the
     structure on it a mean over different depths.)"""
     from scipy.ndimage import map_coordinates
 
     D = _fibonacci_dirs(int(n_dir))
-    per_snap = []
+    columns, shells, vels = [], [], []
     for f in snap_files:
         with np.load(f, allow_pickle=False) as d:
             c = np.asarray(d["x_R1"], dtype=np.float64)
@@ -186,7 +298,6 @@ def average_global(snap_files, opa, corr, GM_of_r, dx: float, dlt: float = 0.05,
         X, Y, Z = np.meshgrid(cc, cc, cc, indexing="ij")
         r = np.sqrt(X * X + Y * Y + Z * Z)
         vr = (vx * X + vy * Y + vz * Z) / np.maximum(r, 1e-30)
-        kap = _kappa(opa, corr, T, P)
         # shells: the convective flux (as before)
         r_max = 0.5 * N * dx                                      # inscribed sphere
         dr = 0.5 * dx
@@ -205,50 +316,33 @@ def average_global(snap_files, opa, corr, GM_of_r, dx: float, dlt: float = 0.05,
         h = e + P / rho
         mf = rho * vr
         Fc_sh = sh(mf * h) - sh(mf) * sh(h) + sh(0.5 * rho * (vx * vx + vy * vy + vz * vz) * vr)
-        # rays: samples every dx / 2 out to one cell inside the inscribed sphere
-        rr = np.arange(0.5 * dr, r_max - dx, dr)
-        pos = D[:, None, :] * rr[None, :, None]                  # (n_dir, n_r, 3)
-        idx = (pos / dx + 0.5 * N - 0.5).reshape(-1, 3).T
+        # rays: samples every dx / TAU_SUBSTEPS out to one cell inside the inscribed sphere, outermost first
+        ds = dx / TAU_SUBSTEPS
+        rr = np.arange(0.5 * ds, r_max - dx, ds)[::-1]
+        idx = (D[:, None, :] * rr[None, :, None] / dx + 0.5 * N - 0.5).reshape(-1, 3).T
+
         def samp(a):
-            return map_coordinates(a, idx, order=1, mode="nearest").reshape(len(D), len(rr))
-        kr = samp(kap * rho)
-        Ts, lPs, rhos = samp(T), samp(np.log(P)), samp(rho)
-        pts, v2s, kaps = samp(rho * vr * vr), samp(vr * vr), samp(kap)
-        g_top = GM_of_r(rr[-1]) / rr[-1] ** 2
-        tau = np.empty_like(kr)
-        tau[:, -1] = kaps[:, -1] * np.exp(lPs[:, -1]) / g_top
-        tau[:, :-1] = tau[:, -1:] + np.cumsum((0.5 * (kr[:, 1:] + kr[:, :-1]) * dr)[:, ::-1], axis=1)[:, ::-1]
-        lt = np.log10(np.maximum(tau, 1e-300))                    # decreasing outwards
-        per_snap.append((lt, Ts, lPs, rhos, kaps, rr, pts, v2s, rs, Fc_sh))
+            return map_coordinates(a, idx, order=1, mode="nearest").reshape(len(D), len(rr)).T
+
+        Ts, lnP, rhos, vs = np.exp(samp(np.log(T))), samp(np.log(P)), np.exp(samp(np.log(rho))), samp(vr)
+        lt, lnm = _tau_and_mass(np.full(len(rr) - 1, ds), _kappa(opa, corr, Ts, np.exp(lnP)), rhos, np.exp(lnP[0]),
+                                GM_of_r(rr[0]) / rr[0] ** 2)
+        columns.append({"lt": lt, "lnm": lnm, "T": Ts, "lnP": lnP, "rho": rhos,
+                        "r": np.broadcast_to(rr[:, None], Ts.shape), "P_turb": rhos * vs * vs, "v2": vs * vs})
+        shells.append((rs, Fc_sh))
+        vels.append((VEL_LEVELS, _line_velocities(lt, lnm, Ts, vs, VEL_LEVELS)))
     # common log tau grid: the range reached by at least half of the rays in every snapshot
-    lo = max(float(np.percentile(p[0][:, -1], 50)) for p in per_snap)
-    hi = min(float(np.percentile(p[0][:, 0], 50)) for p in per_snap)
+    lo = max(float(np.percentile(c["lt"][0], 50)) for c in columns)
+    hi = min(float(np.percentile(c["lt"][-1], 50)) for c in columns)
     grid = np.arange(math.ceil(lo / dlt) * dlt, math.floor(hi / dlt) * dlt + 1e-9, dlt)
-    sums = None
-    for (lt, Ts, lPs, rhos, kaps, rr, pts, v2s, rs, Fc_sh) in per_snap:
-        acc = [np.zeros(len(grid)) for _ in range(8)]
-        nrc = np.zeros(len(grid))
-        for j in range(lt.shape[0]):
-            l = lt[j, ::-1]                                       # increasing inwards... reversed: increasing
-            reach = (grid >= l[0]) & (grid <= l[-1])
-            if not reach.any():
-                continue
-            vals = (Ts[j, ::-1], lPs[j, ::-1], rhos[j, ::-1], kaps[j, ::-1], rr[::-1], pts[j, ::-1], v2s[j, ::-1],
-                    Ts[j, ::-1] ** 2)
-            for a, q in zip(acc, vals):
-                a += np.where(reach, np.interp(grid, l, q), 0.0)
-            nrc += reach
-        nrc = np.maximum(nrc, 1.0)
-        T_m, lnP_m, rho_m, kap_m, r_m, pt_m, v2_m, T2_m = (a / nrc for a in acc)
-        o = np.argsort(rs)
-        Fc_m = np.interp(r_m, rs[o], Fc_sh[o])                     # shell flux at the level's mean radius
-        vals = [T_m, lnP_m, rho_m, kap_m, r_m, pt_m, v2_m, T2_m, Fc_m]
-        sums = vals if sums is None else [a + b for a, b in zip(sums, vals)]
-    n = float(len(per_snap))
-    T_m, lnP_m, rho_m, kap_m, r_m, pt_m, v2_m, T2_m, Fc_m = (s_ / n for s_ in sums)
-    return {"lt": grid, "T": T_m, "P": np.exp(lnP_m), "rho": rho_m, "kap": kap_m, "r": r_m, "P_turb": pt_m,
-            "v_conv": np.sqrt(np.maximum(v2_m, 0.0)), "F_conv": Fc_m, "n_snap": len(per_snap),
-            "T_sd": np.sqrt(np.maximum(T2_m - T_m * T_m, 0.0)),        # rms of T over the rays and snapshots
+    m = _tau_surface_means(columns, grid, dlt)
+    # shell flux of every snapshot at its own mean radius of each level
+    Fc_m = np.mean([np.interp(_tau_surface_means([{k: c[k] for k in ("lt", "lnm", "T", "r")}], grid, dlt)["r"], rs, F)
+                    for c, (rs, F) in zip(columns, shells)], axis=0)
+    return {"lt": grid, "T": m["T"], "P": np.exp(m["lnP"]), "rho": m["rho"], "kap": m["kap"], "r": m["r"],
+            "P_turb": m["P_turb"], "v_conv": np.sqrt(np.maximum(m["v2"], 0.0)), "F_conv": Fc_m,
+            "n_snap": len(columns), "T_sd": m["T_sd"],        # rms of T over the rays and snapshots
+            "velocities": _velocity_summary(vels),
             "kind": f"<3D>_tau average over {int(n_dir)} radial rays (tau_Ross integrated inwards from the box edge)"}
 
 
@@ -435,8 +529,9 @@ def export_box(cfg, out_dir, snap_dir, ref, opa, abund, eos_solver, g_of_z, teff
                                    plane_parallel=getattr(cfg, "rt_geometry", "spherical") != "spherical")
         paths = write_average_files(out_dir, cfg.run_name, model, pturb, label)
     except Exception as exc:
-        return {"error": f"{type(exc).__name__}: {exc}", "_avg": avg}
-    return {**paths, "n_snapshots": avg["n_snap"], "log_tau_3d": [float(avg["lt"][0]), float(avg["lt"][-1])],
+        return {"error": f"{type(exc).__name__}: {exc}", "velocities_3d": avg["velocities"], "_avg": avg}
+    return {**paths, "velocities_3d": avg["velocities"], "n_snapshots": avg["n_snap"],
+            "log_tau_3d": [float(avg["lt"][0]), float(avg["lt"][-1])],
             "teff_K": teff_3d, "logg": float(cfg.logg), "R1_cm": R1, "_avg": avg}
 
 
@@ -449,7 +544,7 @@ def export_global(cfg, out_dir, snap_dir, ref, opa, abund, eos_solver, GM: float
     files = _snapshots(snap_dir, (1.0 - cfg.teff_average_fraction) * cfg.t_end)
     avg = average_global(files, opa, corr, lambda r: GM, dx)
     if not (avg["lt"][0] <= 0.0 <= avg["lt"][-1]):
-        raise ValueError(f"the shell average does not reach tau_Ross = 1 inside the box (log tau "
+        raise ValueError(f"the average does not reach tau_Ross = 1 inside the box (log tau "
                          f"{avg['lt'][0]:+.2f}..{avg['lt'][-1]:+.2f})")
     R = float(np.interp(0.0, avg["lt"], avg["r"]))
     teff = (L_erg_s / (4.0 * math.pi * SIGMA_SB * R * R)) ** 0.25
@@ -463,7 +558,7 @@ def export_global(cfg, out_dir, snap_dir, ref, opa, abund, eos_solver, GM: float
                         np.where(bot, avg["r"][-1] + zr - np.interp(avg["lt"][-1], refp["lt"], refp["z"]), r3))
 
     t0 = float(np.load(files[0])["t"]); t1 = float(np.load(files[-1])["t"])
-    label = (f"shell average, star in a box, {avg['n_snap']} snapshot(s) t={t0 / 86400:.0f}-{t1 / 86400:.0f} d, "
+    label = (f"<3D>_tau average, star in a box, {avg['n_snap']} snapshot(s) t={t0 / 86400:.0f}-{t1 / 86400:.0f} d, "
              f"3D log tau_R {avg['lt'][0]:+.2f}..{avg['lt'][-1]:+.2f}")
     avg.update(r_abs=avg["r"], R_tau1=R, g=GM / avg["r"] ** 2, t_window=(t0, t1))   # for compare1d.py
     try:                                   # the plot is still drawn when the files cannot be written
@@ -471,6 +566,7 @@ def export_global(cfg, out_dir, snap_dir, ref, opa, abund, eos_solver, GM: float
                                    r_of_lt, alpha_mlt)
         paths = write_average_files(out_dir, cfg.run_name, model, pturb, label)
     except Exception as exc:
-        return {"error": f"{type(exc).__name__}: {exc}", "_avg": avg}
-    return {**paths, "n_snapshots": avg["n_snap"], "log_tau_3d": [float(avg["lt"][0]), float(avg["lt"][-1])],
+        return {"error": f"{type(exc).__name__}: {exc}", "velocities_3d": avg["velocities"], "_avg": avg}
+    return {**paths, "velocities_3d": avg["velocities"], "n_snapshots": avg["n_snap"],
+            "log_tau_3d": [float(avg["lt"][0]), float(avg["lt"][-1])],
             "teff_K": teff, "logg": logg, "R_cm": R, "_avg": avg}

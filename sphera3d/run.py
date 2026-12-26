@@ -19,7 +19,8 @@ from .hydro import NG, RHO_FLOOR_REL, Hydro3D
 from .initial import _adiabatic_extension, adiabat_e_of_rho, build_initial_stratification, seed_velocity_limit, top_extension, velocity_seed
 from .opacity_bins import build_binned_opacities, build_reference_model
 from .restart import check_grid, find_continuation, save_snapshot, snapshot_params
-from .scaling import choose_model_type, resolve_setup, table_ranges
+from .scaling import (choose_model_type, convection_speed_ratio, convective_run_length, resolve_setup, table_ranges,
+                      turnover_time_estimate)
 from .teff_match import K_FIRST, TeffMatcher
 from .rt import RadiativeTransfer3D
 from .viz import (EXTRA_VIDEOS, VIDEO_PART_DIR, FrameWriter, extra_video_dirs, finish_video, input_summary,
@@ -81,6 +82,20 @@ def _next_frame_index(png_dir: str) -> int:
     idx = [int(m.group(1)) for d in dirs if os.path.isdir(d) for f in os.listdir(d)
            if (m := re.fullmatch(rf"(?:{pre})_(\d+)\.png", f))]
     return max(idx) + 1 if idx else 0
+
+
+def _print_velocities(avg1d: dict, vmicro: float) -> None:
+    """The micro- and macroturbulence measured in the 3D model (export1d._line_velocities)."""
+    v = avg1d.get("velocities_3d") if isinstance(avg1d, dict) else None
+    if not v:
+        return
+    print(f"[3D] Turbulence measured in the 3D model (log tau_Ross {v['log_tau_range'][0]:+.1f} to "
+          f"{v['log_tau_range'][1]:+.1f}): vmicro = {v['vmicro_km_s']:.2f} km/s (the opacities of this run used "
+          f"{vmicro:.2f}), vertical vmacro = {v['vmacro_km_s']:.2f} km/s. Motions smaller than the grid cells are missing, "
+          f"so vmicro is rather too low.")
+    print("[3D]   log tau_Ross  T [K]  vmicro  vmacro [km/s]")
+    for l, T, a, b in zip(v["log_tau_ross"], v["T_K"], v["vmicro_of_depth_km_s"], v["vmacro_of_depth_km_s"]):
+        print(f"[3D]   {l:+12.1f} {T:6.0f} {a:7.2f} {b:7.2f}")
 
 
 def _print_1d_files(avg1d: dict) -> None:
@@ -186,6 +201,10 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
         g_of_z = lambda z: G_GRAV * mass_g / (R1 + z) ** 2
         z_ext, T_ext, P_ext = _adiabatic_extension(ref, eos_solver, g_of_z, 1.1 * cfg.z_bottom, dz_step=sint["ext_step"])
         rho_ext = np.array([s.rho for s in eos_solver.solve_batch(T_ext, P_ext, with_thermo=False, raise_on_fail=False)])
+        cfg, len_msg = convective_run_length(cfg, cfg_user, scale,
+                                             turnover_time_estimate(ref, z_ext, rho_ext, cfg.z_bottom))
+        if len_msg:
+            print("[3D] " + len_msg)
         _, T_up, P_up, rho_up = top_extension(ref, g_of_z, cfg.z_top)      # isothermal layers above the 1D model
         ranges = table_ranges(cfg, np.concatenate([ref.T, T_ext, T_up]), np.concatenate([ref.P_gas, P_ext, P_up]),
                               np.concatenate([ref.rho, rho_ext, rho_up]))
@@ -213,14 +232,14 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
                 opa, ref = _opacities(ranges2)
             ranges = ranges2
         mono_opa = None                                       # SPHERA's opacities at the wavelengths of that figure
-        if cfg.extra_movies_stride > 0 and cfg.plot_on("multi_wavelength"):
+        if cfg.extra_movies_stride > 0 and (cfg.plot_on("multi_wavelength") or cfg.plot_on("spectral_line")):
             from .mono_opacity import build_mono_opacities
             try:
                 mono_opa = build_mono_opacities(cfg, abund, eos_solver, xp, on_gpu, cfg.cache_dir, opa.lT, opa.lP,
                                                 spec=spec)
             except Exception as exc:                          # one figure must not stop the run
                 print(f"[3D] WARNING: no band opacities ({type(exc).__name__}: {exc}); the multi_wavelength figure is "
-                      "left out")
+                      "left out, and spectral_line takes its continuum from the most transparent opacity bin")
         eos_tab = build_eos_table(abund, cache_dir=cfg.cache_dir, **ranges["eos"])
         print(f"[3D] {opa.n_bin} opacity bins, wavelengths per bin {opa.info.get('wavelengths_per_bin')}; "
               f"tables: opacity log T {ranges['opacity_logT'][0]:.2f}..{ranges['opacity_logT'][1]:.2f}, "
@@ -268,7 +287,8 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
                                         if cfg.hydro_scheme == "weno5" else
                                         "MUSCL-Hancock + HLLC (hydro_scheme = 'muscl')"))
         rt = RadiativeTransfer3D(xp, cfg.nx, cfg.ny, cfg.nz, dx, dy, z, cfg.n_mu, cfg.n_phi,
-                                 geometry=cfg.rt_geometry, R1=R1, n_tangent=cfg.n_tangent)
+                                 geometry=cfg.rt_geometry, R1=R1, n_tangent=cfg.n_tangent,
+                                 precision=cfg.rt_precision, dz=dz)
         geo_note = ""
         if cfg.rt_geometry_auto:
             geo_note = (f" (rt_geometry = 'auto': log g {'>=' if cfg.rt_geometry == 'plane-parallel' else '<'} "
@@ -288,6 +308,9 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
         else:
             print("[3D] Opacity and emission on the rays: interpolated linearly between the columns (rt_ray_sampling = "
                   "'linear', the scheme until 2026-12-22: Teff too low, most in giants and on coarse grids)")
+        if on_gpu:
+            print("[3D] Radiative transfer in " + ("single precision (32 bit; rt_precision = 'single')" if rt.single else
+                                                   "double precision (64 bit; rt_precision = 'double')"))
         dz_d = xp.asarray(dz)[:, None, None]
         use_numba = (not on_gpu) and hydro.use_cpu_kernels and rt.use_cpu_kernels
         if not on_gpu:
@@ -477,11 +500,13 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
             clv_1d_reference,
             extra_axis_limits,
             extract_extra_frame_data,
+            isotherm_levels_from_T,
             phase_bounds_from_ref,
             render_convection_budget_frame,
             render_cutaway_frame,
             render_granule_census_frame,
             render_hovmoller_frame,
+            render_isotherms_3d_frame,
             render_limb_darkening_frame,
             render_mlt_thermo_frame,
             render_multi_wavelength_frame,
@@ -498,12 +523,10 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
         tslice_on = "temperature_slice" in extra_enabled                # drawn from the data of the main frame
         extra_enabled.discard("temperature_slice")
         lt_grid_ph, T_bins_ph, ref_lt_ph, ref_T_ph = phase_bounds_from_ref(ref)
-        extra_xlims = extra_axis_limits(scale["Hp_cm"], scale["t_u_s"], cfg.logg)
+        extra_xlims = extra_axis_limits(scale["Hp_cm"], scale["t_u_s"], cfg.logg, convection_speed_ratio(ref))
+        extra_xlims["iso_T_levels"] = isotherm_levels_from_T(init["T"][NG:])
         g_z_host = np.asarray(g_of_z(z), dtype=np.float64)
         ref_clv = clv_1d_reference(ref, opa, substeps=cfg.rt_substeps if cfg.rt_ray_sampling == "lookup" else 0) if "limb_darkening" in extra_enabled else None
-        corr_lnP_host = np.asarray(to_numpy(sampler.corr[0]), dtype=np.float64)
-        corr_lnk_host = np.asarray(to_numpy(sampler.corr[1]), dtype=np.float64)
-        dzc_host = np.diff(z)[:, None]
 
         def submit_frame(prims, chi, S, Q, t_now):
             nonlocal frame
@@ -522,6 +545,7 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
                                                          "granule_census"})
             I_top = to_numpy(rt.vertical_intensity(chi, S, tau_top_f, gas=(prims[6], prims[5], rho_))) if need_I else None
             hist_now = {k: np.array(v, dtype=np.float64) for k, v in hist.items()}   # copy for the worker
+            hist_now["avg_window"] = tracker.averaging_window()
             # copies: frames are pickled for the drawing processes later, and on the CPU the primitive arrays
             # are reused by the next step
             cpy = lambda a: np.array(to_numpy(a), dtype=np.float64)   # noqa: E731
@@ -546,22 +570,9 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
                 extra = tau_xz = None
             else:
                 extra = None
-                rho_xz = cpy(rho_[:, :, 0])
-                P_xz = cpy(prims[5][:, :, 0])
-                chi_xz = cpy(chi[:, :, :, 0])
-                S_xz = cpy(S[:, :, :, 0])
-                # calibrated Rosseland optical depth on the y = 0 slice (same formula as BoxSampler._T_on_tau)
-                dB = np.maximum(opa.planck(np, T_xz * 1.001) - S_xz, 0.0)
-                num = np.sum(dB, axis=0)
-                den = np.sum(dB * rho_xz / np.maximum(chi_xz, 1e-300), axis=0)
-                kap = np.where(num > 0.0, num / np.maximum(den, 1e-300),
-                               np.mean(chi_xz, axis=0) / np.maximum(rho_xz, 1e-300))
-                kap = kap * np.exp(np.interp(np.log(np.maximum(P_xz, 1e-300)), corr_lnP_host, corr_lnk_host))
-                kr = kap * rho_xz
-                tau_xz = np.empty_like(kr)
-                tau_xz[-1] = kap[-1] * P_xz[-1] / g_top
-                dtau = 0.5 * (kr[:-1] + kr[1:]) * dzc_host
-                tau_xz[:-1] = tau_xz[-1][None] + np.cumsum(dtau[::-1], axis=0)[::-1]
+                # calibrated Rosseland optical depth on the y = 0 slice (BoxSampler.log_tau_3d)
+                tau_xz = 10.0 ** cpy(sampler.log_tau_3d(rho_[:, :, :1], prims[6][:, :, :1], prims[5][:, :, :1],
+                                                        chi[:, :, :, :1], S[:, :, :, :1])[:, :, 0])
             run_title = f"SPHERA-3D {cfg.run_name}"
             teff_now = float(hist_now["teff"][-1]) if len(hist_now["teff"]) else float("nan")
             x_m, y_m, z_m = x / MM, y / MM, z / MM
@@ -637,6 +648,11 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
                     writer.submit_with(render_plume_3d_frame,
                                        os.path.join(extra_dirs["plume_3d"], f"plume_{frame:05d}.png"),
                                        t_now, x_m, y_m, z_m, extra["plume_3d"], teff_now, cfg.teff, run_title,
+                                       cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle)
+                if cfg.plot_on("isotherms_3d") and "isotherms_3d" in extra:
+                    writer.submit_with(render_isotherms_3d_frame,
+                                       os.path.join(extra_dirs["isotherms_3d"], f"iso_{frame:05d}.png"),
+                                       t_now, x_m, y_m, z_m, extra["isotherms_3d"], teff_now, cfg.teff, run_title,
                                        cfg.frame_width, cfg.frame_height, t_unit_s, t_unit, frame_subtitle)
                 if cfg.plot_on("waves_stability") and "waves_stability" in extra:
                     writer.submit_with(render_waves_stability_frame,
@@ -937,11 +953,12 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
             "rt_geometry": cfg.rt_geometry,
             "rt_ray_sampling": cfg.rt_ray_sampling,
             "rt_substeps": int(cfg.rt_substeps),
+            "rt_precision": "single" if rt.single else "double",
             "temperature_floor_K": T_floor,
             "energy_added_by_floor_fraction": floor_frac,
             "mass_added_by_density_floor_fraction": rho_floor_frac,
             "auto_scaling": {"Hp_km": scale["Hp_cm"] / 1e5, "t_u_s": scale["t_u_s"], "f_L": scale["f_L"],
-                             "f_t": scale["f_t"], "R1_Rsun": ref.R1 / 6.957e10, "automatic": scale["auto"],
+                             "f_t": scale["f_t"], "t_turnover_estimate_s": scale["t_turn_est_s"], "R1_Rsun": ref.R1 / 6.957e10, "automatic": scale["auto"],
                              "box_limited_by_curvature": scale["capped"], "warnings": scale["warnings"]},
             "s_bottom_erg_g_K": s_used,
             "s_bottom_set_by_user": cfg.s_bottom is not None,
@@ -987,6 +1004,7 @@ def run_3d(cfg: RunConfig, restart_from: Optional[str] = None) -> dict:
         if extra_mp4:
             used_dirs = ", ".join(extra_dirs[k] for k in extra_mp4)
             print(f"[3D] Extra diagnostic frames: {used_dirs}\n[3D] Extra videos: " + ", ".join(extra_mp4.values()))
+        _print_velocities(avg1d, cfg.vmicro)
         _print_1d_files(avg1d)
         if struct_png:
             print(f"[3D] 1D vs 3D structure plot: {struct_png}")

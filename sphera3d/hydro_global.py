@@ -1,7 +1,7 @@
 """Compressible radiation hydrodynamics of a whole star in a Cartesian box (star-in-a-box / global model).
 
-Same equations and scheme as hydro.py (unsplit MUSCL-Hancock, van Leer limiter, HLLC fluxes, tabulated SPHERA EOS),
-but on a uniform cubic grid with the star at the centre, a spherically symmetric gravity field g(r) of a point
+Same equations and schemes as hydro.py (scheme = "muscl": unsplit MUSCL-Hancock, van Leer limiter, HLLC fluxes;
+scheme = "weno5": WENO5-Z reconstruction, HLLC-LM fluxes, SSP-RK3, see hydro_global_weno.py; tabulated SPHERA EOS), but on a uniform cubic grid with the star at the centre, a spherically symmetric gravity field g(r) of a point
 mass with a smoothed core, open boundaries on all six faces and an energy source in the core:
 
     d rho/dt    + div(rho v)          = 0
@@ -18,11 +18,12 @@ O((dx/H_p)^2) difference between the cell and line averages of rho. Outside the 
 floor around the star) the plain pressure is reconstructed and G = -g(r) r_hat.
 
 Core (inside r_core, weight w = (1 - (r/r_core)^2)^2), one of:
-* fixed luminosity (default, as in CO5BOLD star-in-a-box models): heating q = L w / sum(w dV) - the envelope's
+* fixed luminosity (L_heat > 0; not used by run_global.py; as in CO5BOLD star-in-a-box models): heating q = L w / sum(w dV) - the envelope's
   entropy then adjusts to what the 3D convection needs to carry L;
-* fixed core entropy (s_bottom, or the adiabat shifted by the driver's luminosity controller): the specific internal energy relaxes towards that of the core adiabat at the cell's
-  density, e_ad(rho), on time t_relax - the global counterpart of the closed bottom of the box-in-a-star model
-  (cooled gas is re-heated; the luminosity is a result). The
+* fixed core entropy (what run_global.py uses: s_bottom, or by default the starting adiabat shifted by the driver's
+  luminosity controller): the specific internal energy relaxes towards that of the core adiabat at the cell's density,
+  e_ad(rho), on time t_relax - the global counterpart of the closed bottom of the box-in-a-star model (cooled gas is
+  re-heated; the luminosity is a result). The
 drag (same profile, time t_drag) damps slow drifts and oscillations of the core; the kinetic energy it removes stays
 in the gas as heat (total energy is unchanged by the drag).
 
@@ -50,8 +51,14 @@ NGG = 2   # ghost cells per side
 class HydroGlobal:
     def __init__(self, xp: Any, eos: Any, N: int, dx: float, init: Dict[str, Any], GM: float, r_core_smooth: float,
                  rho_floor: float, cfl: float = 0.4, r_core: float = 0.0, adiabat=None, t_relax: float = 0.0,
-                 t_drag: float = 0.0, L_heat: float = 0.0, self_gravity: bool = False, GM_point: float = 0.0):
+                 t_drag: float = 0.0, L_heat: float = 0.0, self_gravity: bool = False, GM_point: float = 0.0,
+                 scheme: str = "muscl"):
         self.xp = xp
+        if scheme not in ("muscl", "weno5"):
+            raise ValueError("scheme must be 'muscl' (MUSCL-Hancock + HLLC) or 'weno5' (WENO5-Z + HLLC-LM + SSP-RK3)")
+        self.scheme = scheme
+        self.use_fused = True            # weno5: fused GPU / multi-core CPU kernels; False = array code (to compare)
+        self._fused = None
         self.eos = eos
         self.N = N
         self.M = M = N + 2 * NGG
@@ -247,6 +254,30 @@ class HydroGlobal:
 
     def step(self, dt: float, Q_rad):
         """Advance by dt with radiative heating Q_rad (N, N, N) [erg/cm^3/s]; core heating and drag included."""
+        if self.scheme == "weno5":
+            self._weno_step(dt, Q_rad)
+        else:
+            self._muscl_step(dt, Q_rad)
+        self._finish_step(dt)
+
+    def _weno_step(self, dt, Q_rad):
+        """WENO5-Z + HLLC-LM + SSP-RK3 (hydro_global_weno.py), density floor included."""
+        from . import cpu_numba
+        from .gpu_ops import is_cupy
+        if self._fused is None and self.use_fused:
+            if is_cupy(self.xp):
+                from .gpu_hydro_global import FusedGlobalWeno
+                self._fused = FusedGlobalWeno(self)
+            elif cpu_numba.available():
+                self._fused = cpu_numba.CpuHydroGlobal(self)
+        if self._fused is not None and self.use_fused:
+            self._fused.step(dt, Q_rad)
+        else:
+            from .hydro_global_weno import step_arrays
+            step_arrays(self, dt, Q_rad)
+
+    def _muscl_step(self, dt, Q_rad):
+        """Unsplit MUSCL-Hancock + HLLC, density floor included."""
         xp = self.xp
         dx = self.dx
         M, N = self.M, self.N
@@ -343,6 +374,11 @@ class HydroGlobal:
         # density floor right after the flux update: a cell emptied (even to rho <= 0) by the fluxes would otherwise
         # give log10 / division NaNs in the core heating and the radial damping below
         self._apply_density_floor()
+
+    def _finish_step(self, dt):
+        """Core heating and drag, radial damping, self-gravity of the new state."""
+        xp = self.xp
+        s = self.interior
         if self.w_core is not None:
             rho_c = self.rho[s]
             e_c = (self.E[s] - 0.5 * (self.mx[s] ** 2 + self.my[s] ** 2 + self.mz[s] ** 2) / rho_c) / rho_c
@@ -387,13 +423,16 @@ class HydroGlobal:
         self.E[s] += 0.5 * (self.mx[s] ** 2 + self.my[s] ** 2 + self.mz[s] ** 2) / rho - ke_old
 
     # ------------------------------------------------------------------ floors
-    def _apply_density_floor(self):
+    def _apply_density_floor(self, weight: float = 1.0):
         """Cells below rho_floor (also rho <= 0 or NaN) get rho_floor: the mass is added at rest (momentum kept, so
         the velocity drops; zero momentum where rho was <= 0) with the cell's specific internal energy (that of the
-        temperature floor at rho_floor where the cell had no valid one)."""
+        temperature floor at rho_floor where the cell had no valid one). weight: share of the added mass that is left
+        at the end of the step (stages of the WENO5 scheme)."""
         xp = self.xp
         s = self.interior
         rho = self.rho[s]
+        if xp is np and rho.min() >= self.rho_floor:            # nothing to do (GPU: the test would cost a host sync)
+            return
         low = ~(rho >= self.rho_floor)
         rf = self.rho_floor
         pos = rho > 0.0
@@ -402,7 +441,7 @@ class HydroGlobal:
         e_old = (self.E[s] - 0.5 * (mx * mx + my * my + mz * mz) / rs_) / rs_
         e_fl = self.e_rho_floor if self.e_rho_floor is not None else self.e_floor
         e_new = xp.where(pos & xp.isfinite(e_old) & (e_old > e_fl), e_old, e_fl)
-        self.mass_floor_added = self.mass_floor_added + xp.sum(xp.where(low, rf - xp.where(pos, rho, 0.0), 0.0)) * self.dx ** 3
+        self.mass_floor_added = self.mass_floor_added + weight * xp.sum(xp.where(low, rf - xp.where(pos, rho, 0.0), 0.0)) * self.dx ** 3
         self.rho[s] = xp.where(low, rf, rho)
         self.mx[s] = xp.where(low, mx, self.mx[s])
         self.my[s] = xp.where(low, my, self.my[s])

@@ -70,7 +70,7 @@ from matplotlib.backends.backend_pdf import PdfPages  # noqa: E402
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 
-from sphera import __version__ as _SPHERA_VERSION  # noqa: E402
+from sphera import PHYSICS_VERSION, __version__ as _SPHERA_VERSION  # noqa: E402
 from sphera.abundances import SOLAR_O16_O18, build_abundances  # noqa: E402
 from sphera.atomic_opacity import AtomicOpacityTable, ensure_gfall_file, load_gfall_lines  # noqa: E402
 from sphera.atlas9_io import parse_and_validate_atlas9, write_atlas9_model  # noqa: E402
@@ -83,7 +83,7 @@ from sphera.runner import _TeeStream, describe_environment  # noqa: E402
 from sphera.solver import solve_model_atmosphere  # noqa: E402
 from sphera_plots import save_detailed_model_pdf  # noqa: E402
 
-BATCH_CODE_VERSION = f"{_SPHERA_VERSION}-meta2"
+BATCH_CODE_VERSION = f"{_SPHERA_VERSION}-meta2-{PHYSICS_VERSION}"      # cached models of other versions are recomputed
 
 DEFAULT_MOLECULES: List[str] = [
     "H2O", "TiO", "VO", "ZrO", "CO", "OH", "CN", "CH", "NH",

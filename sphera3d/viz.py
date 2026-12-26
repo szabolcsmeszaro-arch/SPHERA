@@ -222,17 +222,17 @@ def input_summary(cfg, model: str, s_bottom: float = None, s_source: str = "", L
     star.append(r"$v_\mathrm{micro}$" + f" = {cfg.vmicro:g} km s" + r"$^{-1}$")
     star.append(f"solar mixture {cfg.solar_abundances}")
     n_bins = len(cfg.bin_edges) + 1
+    scheme = "WENO5-Z + HLLC-LM" if cfg.hydro_scheme == "weno5" else "MUSCL-Hancock + HLLC"
     if model == "star-in-box":
         # mass (and luminosity) start the second line, which is shorter
         mod = [f"M = {cfg.mass_msun:.3g} M" + r"$_\odot$"]
         if cfg.luminosity_lsun is not None:
             mod.append(f"L = {cfg.luminosity_lsun:.4g} L" + r"$_\odot$")
         mod += [f"grid {cfg.nx}\u00b3, box \u00b1{cfg.global_box_half_width:.3g} " + r"$R_1$",
-                "MUSCL-Hancock + HLLC", f"{cfg.global_n_rays} rays", f"{n_bins} opacity bins"]
+                scheme, f"{cfg.global_n_rays} rays", f"{n_bins} opacity bins"]
         if cfg.global_self_gravity:
             mod.append("self-gravity")
     else:
-        scheme = "WENO5-Z + HLLC-LM" if cfg.hydro_scheme == "weno5" else "MUSCL-Hancock + HLLC"
         rays = f"{cfg.n_mu} \u00d7 {cfg.n_phi} rays" + (f" + {cfg.n_tangent} tangent" if cfg.rt_geometry == "spherical"
                                                        else "")
         geo = cfg.rt_geometry + (" (auto)" if getattr(cfg, "rt_geometry_auto", False) else "")
@@ -390,8 +390,12 @@ def _render_frame(path: str, t: float, x_mm: np.ndarray, y_mm: np.ndarray, z_mm:
     tt = np.asarray(hist["t"], dtype=np.float64) / t_unit_s
     teff_arr = np.asarray(hist["teff"], dtype=np.float64)
     ax = a_te
-    if len(tt) >= 2 and float(tt[-1]) > float(tt[0]):
-        ax.axvspan(0.5 * float(tt[-1]), float(tt[-1]), color=th["nom_c"], alpha=0.09, label="averaging window")
+    # the part of the averaging window covered so far (until 2026-12-25 always the second half of the time shown)
+    win = hist.get("avg_window")
+    win = None if win is None or not len(tt) or float(tt[-1]) <= win[0] / t_unit_s else (
+        win[0] / t_unit_s, min(win[1] / t_unit_s, float(tt[-1])))
+    if win:
+        ax.axvspan(*win, color=th["nom_c"], alpha=0.09, label="averaging window")
     ax.axhspan(teff_nominal * 0.99, teff_nominal * 1.01, color=th["nom_c"], alpha=0.14)
     ax.axhline(teff_nominal, color=th["nom_c"], ls="--", lw=1.0,
                label=rf"1D nominal {teff_nominal:.0f} K ($\pm 1\%$)")
@@ -406,8 +410,8 @@ def _render_frame(path: str, t: float, x_mm: np.ndarray, y_mm: np.ndarray, z_mm:
     ax = a_vel
     vrms_k = np.asarray(hist["vrms"], dtype=np.float64) / 1e5
     vz_rms_k = np.asarray(hist["vz_rms_surf"], dtype=np.float64) / 1e5
-    if len(tt) >= 2 and float(tt[-1]) > float(tt[0]):
-        ax.axvspan(0.5 * float(tt[-1]), float(tt[-1]), color=th["nom_c"], alpha=0.09)
+    if win:
+        ax.axvspan(*win, color=th["nom_c"], alpha=0.09)
     ax.plot(tt, vz_rms_k, color=th["vz_c"], lw=1.7, label=r"$v_{z,\mathrm{rms}}$ at $z=0$")
     ax.fill_between(tt, 0.0, vz_rms_k, color=th["vz_c"], alpha=0.10)
     ax.plot(tt, vrms_k, color=th["vrms_c"], lw=1.7, label=r"$v_\mathrm{rms}$ (whole box)")
@@ -819,6 +823,7 @@ EXTRA_VIDEOS = (
     ("convection_budget", "convection_budget", "conv"),
     ("spectral_line", "spectral_line", "spec"),
     ("plume_3d", "plume_3d", "plume"),
+    ("isotherms_3d", "isotherms_3d", "iso"),
     ("waves_stability", "waves_stability", "waves"),
     ("granule_census", "granule_census", "gran"),
     ("multi_wavelength", "multi_wavelength", "mwl"),

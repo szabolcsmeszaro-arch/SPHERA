@@ -14,8 +14,8 @@ temporary arrays. Results agree with the NumPy and GPU paths to rounding.
                                  radiative-relaxation rate
 
 Parallel loops run over rows (k, ix) or (bin, ix) of the grid with the innermost loop along y (contiguous in
-memory); per-row scratch arrays are allocated once per row. A star in a box (hydro_global.py, rt_global.py) and the
-open bottom boundary still use the NumPy array code.
+memory); per-row scratch arrays are allocated once per row. Of a star in a box only the WENO5 step (hydro_global_weno.py)
+has kernels here; its MUSCL-Hancock step and its radiative transfer (rt_global.py) use the NumPy array code.
 
 ``available()`` says whether Numba can be used; set the environment variable SPHERA3D_NUMBA=0 to switch the
 kernels off (NumPy array code, e.g. to compare)."""
@@ -35,6 +35,7 @@ except Exception:  # pragma: no cover - Numba is a dependency of the 1D code
 NG = 2
 FACE_FLOOR = 0.1   # as hydro.FACE_FLOOR: face density / pressure >= this x the cell's value
 MA_LIMIT = 0.1
+STEEP = 3.0        # as hydro_global_weno.STEEP
 PI = math.pi
 # below this many cells a NumPy lookup is used (Numba's thread start-up costs more than it saves)
 MIN_CELLS = 4096
@@ -233,6 +234,20 @@ if _HAVE_NUMBA:
             r = r * (Pw / _eos_p(r, e, tlP, x0, dxi, y0, dyi, e_off, nxe, nye)) ** q
         return r, e0 + 0.5 * (a + Pw / r) * math.log(r / r0)
 
+    @ijit
+    def _isentropic_hse(A, B, r0, e0, p0, g1, tlP, x0, dxi, y0, dyi, e_off, nxe, nye):
+        """(rho, e, P) with P = A + B rho of gas (r0, e0, p0) compressed at constant entropy (Hydro3D._isentropic_hse,
+        same operations)."""
+        gm = min(max(g1, 1.05), 2.0)
+        a = p0 / r0
+        r = r0 * (A / p0) ** (1.0 / gm)
+        for _ in range(8):
+            Pw = A + B * r
+            e = e0 + 0.5 * (a + Pw / r) * math.log(r / r0)
+            r = r * (Pw / _eos_p(r, e, tlP, x0, dxi, y0, dyi, e_off, nxe, nye)) ** (1.0 / max(gm - B * r / Pw, 0.5))
+        Pw = A + B * r
+        return r, e0 + 0.5 * (a + Pw / r) * math.log(r / r0), Pw
+
     @pjit
     def k_open_flux(W, MF, damp, nx, ny):
         """Open bottom, pass 1 (gpu_hydro 'hyd_open_flux'): the columns' continued mass flux MF (x damp for
@@ -308,7 +323,7 @@ if _HAVE_NUMBA:
                 W[5, i] = max(E[i] / r - 0.5 * (vx * vx + vy * vy + vz * vz), e_floor)
 
     @pjit
-    def k_ghost(W, g, dz, nz, nx, ny, tlP, x0, dxi, y0, dyi, e_off, nxe, nye):
+    def k_ghost(W, g, dz, nz, nx, ny, tlP, tG, x0, dxi, y0, dyi, e_off, nxe, nye):
         """Top (HSE at the top cell's e, velocities copied, v_z mirrored for inflows) and closed-bottom (HSE,
         mirrored v_z) ghost cells, one column per iteration (gpu_hydro 'hyd_ghost')."""
         pl = nx * ny
@@ -323,7 +338,7 @@ if _HAVE_NUMBA:
                 imr = (kt - m + 1) * pl + c
                 Pm = _eos_p(W[0, im], W[5, im], tlP, x0, dxi, y0, dyi, e_off, nxe, nye)
                 hm = 0.5 * W[0, im] * g[k - 1] * dz[k - 1]
-                if hm > 0.5 * Pm:        # cells thicker than the local H_p: isothermal exponential (as hydro.py)
+                if hm > 0.95 * Pm:       # cells of ~2 local H_p or more: isothermal exponential (hydro.THICK_CELL)
                     A = Pm * math.exp(-(hm / Pm) * (1.0 + dz[k] / dz[k - 1]))
                     B = 0.0
                 else:
@@ -335,17 +350,16 @@ if _HAVE_NUMBA:
                 W[2, i] = W[2, it]
                 W[3, i] = -W[3, imr] if inflow else W[3, it]
             kb = NG
+            Pp, g1b = _eos_pg(W[0, kb * pl + c], W[5, kb * pl + c], tlP, tG, x0, dxi, y0, dyi, e_off, nxe, nye)
             for m in range(1, NG + 1):
                 k = kb - m
                 km = kb + m - 1
                 i = k * pl + c
                 ip = (k + 1) * pl + c
                 imr = km * pl + c
-                Pp = _eos_p(W[0, ip], W[5, ip], tlP, x0, dxi, y0, dyi, e_off, nxe, nye)
                 A = Pp + 0.5 * W[0, ip] * g[k + 1] * dz[k + 1]
-                W[0, i] = _hse_rho(A, 0.5 * g[k] * dz[k], W[5, imr], W[0, ip] * 1.1, tlP, x0, dxi, y0, dyi, e_off,
-                                   nxe, nye)
-                W[5, i] = W[5, imr]
+                W[0, i], W[5, i], Pp = _isentropic_hse(A, 0.5 * g[k] * dz[k], W[0, ip], W[5, ip], Pp, g1b, tlP, x0, dxi,
+                                                       y0, dyi, e_off, nxe, nye)
                 W[1, i] = W[1, imr]
                 W[2, i] = W[2, imr]
                 W[3, i] = -W[3, imr]
@@ -763,6 +777,135 @@ if _HAVE_NUMBA:
                 mz[i] = c0 * U0[3, t] + c1 * t3
                 E[i] = c0 * U0[4, t] + c1 * t4
 
+    # ------------------------------------------------------------------ star in a box (hydro_global_weno.py)
+    @pjit
+    def k_gw_prim(rho, mx, my, mz, E, lr0, W, C2, rho_floor, e_floor, M, tlP, tG, x0, dxi, y0, dyi, e_off, nxe, nye):
+        """Primitives, ghost cells of the six box faces, P and c_s^2 of every cell (gpu_hydro_global 'gw_prim')."""
+        for row in prange(M * M):
+            s = (M * M, M, 1)
+            ix = np.empty(3, dtype=np.int64)
+            ed = np.empty(3, dtype=np.int64)
+            v = np.empty(3)
+            for l in range(M):
+                i = row * M + l
+                ix[0], ix[1], ix[2] = row // M, row % M, l
+                c = 0
+                for a in range(3):
+                    ed[a] = min(max(ix[a], NG), M - 1 - NG)
+                    c += ed[a] * s[a]
+                r = max(rho[c], 1.0e-3 * rho_floor)
+                v[0], v[1], v[2] = mx[c] / r, my[c] / r, mz[c] / r
+                e = max(E[c] / r - 0.5 * (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]), e_floor)
+                for a in range(3):
+                    if ix[a] != ed[a]:
+                        g = c + (ix[a] - ed[a]) * s[a]
+                        r = max(r * math.exp(min(max(lr0[g] - lr0[c], -50.0), 0.0)), rho_floor)
+                        v[a] = -abs(v[a]) if ix[a] < ed[a] else abs(v[a])   # outflow continued, inflow mirrored
+                        c = g
+                p, g1 = _eos_pg(r, e, tlP, tG, x0, dxi, y0, dyi, e_off, nxe, nye)
+                W[0, i], W[1, i], W[2, i], W[3, i], W[4, i], W[5, i] = r, v[0], v[1], v[2], p, e
+                C2[i] = g1 * p / r
+
+    @ijit
+    def _gw_state(W, P0c, bgz, i, k, M, s, side, pf, ef, S):
+        """State of cell i (index k along the axis, stride s) at its upper (side = +1) or lower (-1) face; pf:
+        background pressure at that face (gpu_hydro_global 'gw_state')."""
+        bz = bgz[i] != 0
+        r0 = W[4, i] / P0c[i] if bz else 0.0
+        if 2 <= k <= M - 3:
+            d = side * s
+            q0, q1, q3, q4 = i - 2 * d, i - d, i + d, i + 2 * d
+            steep = False                 # rho or P differs from a neighbour by more than STEEP: limited linear slopes
+            for n in (0, 4):
+                for q in (q1, q3):
+                    steep = steep or W[n, q] > STEEP * W[n, i] or W[n, i] > STEEP * W[n, q]
+            for n in range(6):
+                if not (n == 4 and bz):
+                    if steep:
+                        S[n] = W[n, i] + 0.5 * _vanleer(W[n, i] - W[n, q1], W[n, q3] - W[n, i])
+                    else:
+                        S[n] = _w5z(W[n, q0], W[n, q1], W[n, i], W[n, q3], W[n, q4])
+            if bz:
+                if not steep and P0c[q0] > 0.0 and P0c[q1] > 0.0 and P0c[q3] > 0.0 and P0c[q4] > 0.0:
+                    x = _w5z(W[4, q0] / P0c[q0], W[4, q1] / P0c[q1], r0, W[4, q3] / P0c[q3], W[4, q4] / P0c[q4])
+                else:
+                    x = r0 + 0.5 * _vanleer(r0 - W[4, q1] / P0c[q1], W[4, q3] / P0c[q3] - r0)
+                S[4] = pf * x
+            if not _w5_bad(S, ef, W[0, i], W[4, i]):
+                return
+        for n in range(6):
+            S[n] = W[n, i]
+        if bz:
+            S[4] = pf * r0
+
+    @pjit
+    def k_gw_flux(W, C2, P0c, bgz, P0F, F, ef, d, N):
+        """Flux through the N + 1 faces along axis d of every interior line (gpu_hydro_global 'gw_flux')."""
+        M = N + 2 * NG
+        sa = (M * M, M, 1)
+        b = 1 if d == 0 else 0
+        c = 1 if d == 2 else 2
+        s, sb, sc = sa[d], sa[b], sa[c]
+        m1 = M - 1 if d == 1 else M                       # face array: M - 1 entries along d, M across
+        m2 = M - 1 if d == 2 else M
+        fa = (m1 * m2, m2, 1)
+        for row in prange((N + 1) * N):
+            f = row // N
+            j = row % N
+            k = NG - 1 + f
+            WL = np.empty(6)
+            WR = np.empty(6)
+            for l in range(N):
+                i = k * s + (j + NG) * sb + (l + NG) * sc
+                i1 = i + s
+                pf = P0F[k * fa[d] + (j + NG) * fa[b] + (l + NG) * fa[c]]
+                _gw_state(W, P0c, bgz, i, k, M, s, 1, pf, ef, WL)
+                _gw_state(W, P0c, bgz, i1, k + 1, M, s, -1, pf, ef, WR)
+                o0, o1, o2, o3, o4 = _face(WL, WR, _cface(C2[i], WL, W[4, i] / W[0, i]),
+                                           _cface(C2[i1], WR, W[4, i1] / W[0, i1]), d, True)
+                t = row * N + l
+                F[0, t], F[1, t], F[2, t], F[3, t], F[4, t] = o0, o1, o2, o3, o4
+
+    @pjit
+    def k_gw_div(F, G, D, dx, d, N):
+        """Flux divergence along axis d and the work of gravity (gpu_hydro_global 'gw_div')."""
+        pl = N * N
+        m2 = N + 2
+        for row in prange(pl):
+            x = row // N
+            y = row % N
+            for z in range(N):
+                t = row * N + z
+                lo = (x * pl + y * N + z) if d == 0 else ((y * pl + x * N + z) if d == 1 else (z * pl + x * N + y))
+                hi = lo + pl
+                w = G[((x + 1) * m2 + y + 1) * m2 + z + 1] * 0.5 * (F[0, hi] + F[0, lo])
+                if d == 0:
+                    for n in range(5):
+                        D[n, t] = -((F[n, hi] - F[n, lo]) / dx)
+                    D[5, t] = w
+                else:
+                    for n in range(5):
+                        D[n, t] -= (F[n, hi] - F[n, lo]) / dx
+                    D[5, t] += w
+
+    @pjit
+    def k_gw_update(rho, mx, my, mz, E, U0, D, W, GX, GY, GZ, Q, dt, c0, c1, N):
+        """Gravity, Q_rad and the Runge-Kutta combination (gpu_hydro_global 'gw_update')."""
+        M = N + 2 * NG
+        m2 = N + 2
+        for row in prange(N * N):
+            x = row // N
+            y = row % N
+            for z in range(N):
+                t = row * N + z
+                i = ((x + NG) * M + y + NG) * M + z + NG
+                g = ((x + 1) * m2 + y + 1) * m2 + z + 1
+                rho[i] = c0 * U0[0, t] + c1 * (rho[i] + dt * D[0, t])
+                mx[i] = c0 * U0[1, t] + c1 * (mx[i] + dt * D[1, t] + dt * W[0, i] * GX[g])
+                my[i] = c0 * U0[2, t] + c1 * (my[i] + dt * D[2, t] + dt * W[0, i] * GY[g])
+                mz[i] = c0 * U0[3, t] + c1 * (mz[i] + dt * D[3, t] + dt * W[0, i] * GZ[g])
+                E[i] = c0 * U0[4, t] + c1 * (E[i] + dt * D[4, t] + dt * (D[5, t] + Q[t]))
+
     @pjit
     def k_copy_interior(rho, mx, my, mz, E, U0, i0):
         n = U0.shape[1]
@@ -994,7 +1137,9 @@ if _HAVE_NUMBA:
                     dm += (rho_min - r) * dzk
                     r = rho_min
                     rho[i] = r
-                    E[i] = 0.5 * m2 / r + r * e
+                    E_n = 0.5 * m2 / r + r * e
+                    de_sum += (E_n - E[i]) * dzk          # energy of the added mass
+                    E[i] = E_n
                 de = max(_interp1(math.log10(r), flr, fle) - e, 0.0)
                 E[i] = E[i] + r * de
                 de_sum += r * de * dzk
@@ -1555,6 +1700,200 @@ if _HAVE_NUMBA:
                 out_rgb[py, px, 1] = min(max(ag + tr * bg_g, 0.0), 1.0)
                 out_rgb[py, px, 2] = min(max(ab + tr * bg_b, 0.0), 1.0)
 
+    @jit
+    def k_raycast_isotherms(vol_lnT, iso_vals, col_rgb, alphas, n_steps,
+                            right, up, fwd, aspect, u0, du, v0, dv, bg_r, bg_g, bg_b, out_rgb):
+        """Fast compiled front-to-back trilinear ray-caster for translucent shaded 3D isosurfaces (<= 4 levels per
+        panel, single-threaded @njit so background FrameWriter workers never oversubscribe CPU threads)."""
+        nz, nx, ny = vol_lnT.shape
+        H, W, _ = out_rgb.shape
+        n_iso = iso_vals.shape[0]
+        hx = 0.5 * aspect[0]
+        hy = 0.5 * aspect[1]
+        hz = 0.5 * aspect[2]
+        inv_ax = 1.0 / aspect[0]
+        inv_ay = 1.0 / aspect[1]
+        inv_az = 1.0 / aspect[2]
+        fx_d = fwd[0]
+        fy_d = fwd[1]
+        fz_d = fwd[2]
+        inv_fx = (1.0 / fx_d) if abs(fx_d) > 1.0e-12 else 1.0e12
+        inv_fy = (1.0 / fy_d) if abs(fy_d) > 1.0e-12 else 1.0e12
+        inv_fz = (1.0 / fz_d) if abs(fz_d) > 1.0e-12 else 1.0e12
+        rx, ry, rz = right[0], right[1], right[2]
+        ux, uy, uz = up[0], up[1], up[2]
+
+        # Key light from upper-front-left relative to camera
+        lx = -0.55 * rx + 0.68 * ux - 0.48 * fx_d
+        ly = -0.55 * ry + 0.68 * uy - 0.48 * fy_d
+        lz = -0.55 * rz + 0.68 * uz - 0.48 * fz_d
+        llen = max(math.sqrt(lx * lx + ly * ly + lz * lz), 1.0e-12)
+        lx /= llen
+        ly /= llen
+        lz /= llen
+        hvx = lx - fx_d
+        hvy = ly - fy_d
+        hvz = lz - fz_d
+        hvlen = max(math.sqrt(hvx * hvx + hvy * hvy + hvz * hvz), 1.0e-12)
+        hvx /= hvlen
+        hvy /= hvlen
+        hvz /= hvlen
+
+        nz1 = nz - 1
+        nx1 = nx - 1
+        ny1 = ny - 1
+        gx_scale = nx1 * inv_ax
+        gy_scale = ny1 * inv_ay
+        gz_scale = nz1 * inv_az
+        inv_n = 1.0 / n_steps
+
+        hit_k = np.empty(8, dtype=np.int32)
+        hit_t = np.empty(8, dtype=np.float64)
+
+        for py in range(H):
+            vv = v0 + py * dv
+            for px in range(W):
+                uu = u0 + px * du
+                rox = uu * rx + vv * ux - 1.5 * fx_d
+                roy = uu * ry + vv * uy - 1.5 * fy_d
+                roz = uu * rz + vv * uz - 1.5 * fz_d
+
+                tx1 = (-hx - rox) * inv_fx
+                tx2 = (hx - rox) * inv_fx
+                ty1 = (-hy - roy) * inv_fy
+                ty2 = (hy - roy) * inv_fy
+                tz1 = (-hz - roz) * inv_fz
+                tz2 = (hz - roz) * inv_fz
+                tmin = max(min(tx1, tx2), max(min(ty1, ty2), min(tz1, tz2)))
+                tmax = min(max(tx1, tx2), min(max(ty1, ty2), max(tz1, tz2)))
+                if tmax <= tmin:
+                    out_rgb[py, px, 0] = bg_r
+                    out_rgb[py, px, 1] = bg_g
+                    out_rgb[py, px, 2] = bg_b
+                    continue
+
+                dt = (tmax - tmin) * inv_n
+                fx_prev = (rox + tmin * fx_d + hx) * inv_ax
+                fy_prev = (roy + tmin * fy_d + hy) * inv_ay
+                fz_prev = (roz + tmin * fz_d + hz) * inv_az
+                gx = min(max(fx_prev * nx1, 0.0), nx1 - 1.0e-6)
+                gy = min(max(fy_prev * ny1, 0.0), ny1 - 1.0e-6)
+                gz = min(max(fz_prev * nz1, 0.0), nz1 - 1.0e-6)
+                ix0, iy0, iz0 = int(gx), int(gy), int(gz)
+                dx_, dy_, dz_ = gx - ix0, gy - iy0, gz - iz0
+                ox_, oy_, oz_ = 1.0 - dx_, 1.0 - dy_, 1.0 - dz_
+                v_prev = (oz_ * (ox_ * (oy_ * vol_lnT[iz0, ix0, iy0] + dy_ * vol_lnT[iz0, ix0, iy0 + 1])
+                                 + dx_ * (oy_ * vol_lnT[iz0, ix0 + 1, iy0] + dy_ * vol_lnT[iz0, ix0 + 1, iy0 + 1]))
+                          + dz_ * (ox_ * (oy_ * vol_lnT[iz0 + 1, ix0, iy0] + dy_ * vol_lnT[iz0 + 1, ix0, iy0 + 1])
+                                   + dx_ * (oy_ * vol_lnT[iz0 + 1, ix0 + 1, iy0] + dy_ * vol_lnT[iz0 + 1, ix0 + 1, iy0 + 1])))
+
+                ar = 0.0
+                ag = 0.0
+                ab = 0.0
+                tr = 1.0
+                for s in range(1, n_steps + 1):
+                    ts = tmin + s * dt
+                    fx_cur = (rox + ts * fx_d + hx) * inv_ax
+                    fy_cur = (roy + ts * fy_d + hy) * inv_ay
+                    fz_cur = (roz + ts * fz_d + hz) * inv_az
+                    gx = min(max(fx_cur * nx1, 0.0), nx1 - 1.0e-6)
+                    gy = min(max(fy_cur * ny1, 0.0), ny1 - 1.0e-6)
+                    gz = min(max(fz_cur * nz1, 0.0), nz1 - 1.0e-6)
+                    ix0, iy0, iz0 = int(gx), int(gy), int(gz)
+                    dx_, dy_, dz_ = gx - ix0, gy - iy0, gz - iz0
+                    ox_, oy_, oz_ = 1.0 - dx_, 1.0 - dy_, 1.0 - dz_
+                    v_cur = (oz_ * (ox_ * (oy_ * vol_lnT[iz0, ix0, iy0] + dy_ * vol_lnT[iz0, ix0, iy0 + 1])
+                                    + dx_ * (oy_ * vol_lnT[iz0, ix0 + 1, iy0] + dy_ * vol_lnT[iz0, ix0 + 1, iy0 + 1]))
+                             + dz_ * (ox_ * (oy_ * vol_lnT[iz0 + 1, ix0, iy0] + dy_ * vol_lnT[iz0 + 1, ix0, iy0 + 1])
+                                      + dx_ * (oy_ * vol_lnT[iz0 + 1, ix0 + 1, iy0] + dy_ * vol_lnT[iz0 + 1, ix0 + 1, iy0 + 1])))
+
+                    n_hit = 0
+                    dv_seg = v_cur - v_prev
+                    for k in range(n_iso):
+                        iso = iso_vals[k]
+                        d0 = v_prev - iso
+                        d1 = v_cur - iso
+                        if (d0 <= 0.0 and d1 > 0.0) or (d0 > 0.0 and d1 <= 0.0):
+                            if n_hit < 8:
+                                tf = (iso - v_prev) / dv_seg if abs(dv_seg) > 1.0e-12 else 0.5
+                                hit_k[n_hit] = k
+                                hit_t[n_hit] = min(max(tf, 0.0), 1.0)
+                                n_hit += 1
+
+                    if n_hit > 0:
+                        # Insertion sort front-to-back by hit_t
+                        for a in range(1, n_hit):
+                            tk = hit_k[a]
+                            tt = hit_t[a]
+                            b = a - 1
+                            while b >= 0 and hit_t[b] > tt:
+                                hit_k[b + 1] = hit_k[b]
+                                hit_t[b + 1] = hit_t[b]
+                                b -= 1
+                            hit_k[b + 1] = tk
+                            hit_t[b + 1] = tt
+
+                        for a in range(n_hit):
+                            hk = hit_k[a]
+                            tf = hit_t[a]
+                            fx_h = fx_prev + tf * (fx_cur - fx_prev)
+                            fy_h = fy_prev + tf * (fy_cur - fy_prev)
+                            fz_h = fz_prev + tf * (fz_cur - fz_prev)
+                            px_g = min(max(fx_h * nx1, 1.0), nx1 - 1.0001)
+                            py_g = min(max(fy_h * ny1, 1.0), ny1 - 1.0001)
+                            pz_g = min(max(fz_h * nz1, 1.0), nz1 - 1.0001)
+                            ixc = int(px_g + 0.5)
+                            iyc = int(py_g + 0.5)
+                            izc = int(pz_g + 0.5)
+                            if ixc < 1:
+                                ixc = 1
+                            elif ixc > nx - 2:
+                                ixc = nx - 2
+                            if iyc < 1:
+                                iyc = 1
+                            elif iyc > ny - 2:
+                                iyc = ny - 2
+                            if izc < 1:
+                                izc = 1
+                            elif izc > nz - 2:
+                                izc = nz - 2
+                            nx_h = 0.5 * (vol_lnT[izc, ixc + 1, iyc] - vol_lnT[izc, ixc - 1, iyc]) * gx_scale
+                            ny_h = 0.5 * (vol_lnT[izc, ixc, iyc + 1] - vol_lnT[izc, ixc, iyc - 1]) * gy_scale
+                            nz_h = 0.5 * (vol_lnT[izc + 1, ixc, iyc] - vol_lnT[izc - 1, ixc, iyc]) * gz_scale
+                            nlen = math.sqrt(nx_h * nx_h + ny_h * ny_h + nz_h * nz_h)
+                            if nlen > 1.0e-12:
+                                inv_nl = 1.0 / nlen
+                                nx_h *= inv_nl
+                                ny_h *= inv_nl
+                                nz_h *= inv_nl
+                            ndotl = abs(nx_h * lx + ny_h * ly + nz_h * lz)
+                            ndoth = abs(nx_h * hvx + ny_h * hvy + nz_h * hvz)
+                            ndotv = abs(nx_h * fx_d + ny_h * fy_d + nz_h * fz_d)
+                            ndoth2 = ndoth * ndoth
+                            ndoth4 = ndoth2 * ndoth2
+                            ndoth8 = ndoth4 * ndoth4
+                            ndoth14 = ndoth8 * ndoth4 * ndoth2
+                            shade = min(max(0.36 + 0.52 * ndotl + 0.24 * ndoth14, 0.18), 1.18)
+                            al = min(max(alphas[hk] * (0.55 + 0.45 * (1.0 - ndotv)), 0.0), 0.95)
+                            wp = tr * al
+                            ar += wp * shade * col_rgb[hk, 0]
+                            ag += wp * shade * col_rgb[hk, 1]
+                            ab += wp * shade * col_rgb[hk, 2]
+                            tr *= (1.0 - al)
+                            if tr < 0.02:
+                                break
+                        if tr < 0.02:
+                            break
+
+                    fx_prev = fx_cur
+                    fy_prev = fy_cur
+                    fz_prev = fz_cur
+                    v_prev = v_cur
+
+                out_rgb[py, px, 0] = min(max(ar + tr * bg_r, 0.0), 1.0)
+                out_rgb[py, px, 1] = min(max(ag + tr * bg_g, 0.0), 1.0)
+                out_rgb[py, px, 2] = min(max(ab + tr * bg_b, 0.0), 1.0)
+
     # ---------------------------------------------------------------- spherical rays (rt_spherical.py)
     @ijit
     def _rts_derivative(b, ix, nz, ny, k0, s, IU, ID, DU, DD):
@@ -1973,6 +2312,46 @@ def _eos_args(eos):
                   float(eos.e_off), int(len(lr)), int(len(le)))
 
 
+class CpuHydroGlobal:
+    """Work arrays and kernel calls of HydroGlobal.step with scheme = "weno5" on the CPU (hydro_global_weno.py; same
+    stages as gpu_hydro_global.FusedGlobalWeno)."""
+
+    def __init__(self, hydro):
+        from .hydro_global_weno import RK3, STAGE_WEIGHT
+
+        h = hydro
+        self.h = h
+        self.rk = tuple(zip(RK3, STAGE_WEIGHT))
+        M, N = h.M, h.N
+        self.W = np.empty((6, M ** 3))
+        self.C2 = np.empty(M ** 3)
+        self.F = np.empty((5, (N + 1) * N * N))
+        self.D = np.empty((6, N ** 3))
+        self.U0 = np.empty((5, N ** 3))
+        self.lr0, self.P0c, self.P0F = _flat(h.ln_rho0), _flat(h.P0c), [_flat(a) for a in h.P0F]
+        bz = np.zeros((M, M, M), dtype=np.uint8)
+        bz[1:M - 1, 1:M - 1, 1:M - 1] = h.bgz
+        self.bgz = bz.reshape(-1)
+        (self.tlP, self.tG), self.ea = _eos_args(h.eos)
+
+    def step(self, dt, Q_rad):
+        """The three stages on the state of the solver (in place), density floor included."""
+        h, N, M = self.h, self.h.N, self.h.M
+        U = tuple(a.reshape(-1) for a in (h.rho, h.mx, h.my, h.mz, h.E))
+        G, Q = [_flat(g) for g in h.G], _flat(Q_rad)
+        s = h.interior
+        for n, a in enumerate((h.rho, h.mx, h.my, h.mz, h.E)):
+            self.U0[n] = a[s].reshape(-1)
+        ef = float(h.e_floor)
+        for (c0, c1), w in self.rk:
+            k_gw_prim(*U, self.lr0, self.W, self.C2, float(h.rho_floor), ef, M, self.tlP, self.tG, *self.ea)
+            for a in range(3):
+                k_gw_flux(self.W, self.C2, self.P0c, self.bgz, self.P0F[a], self.F, ef, a, N)
+                k_gw_div(self.F, G[a], self.D, float(h.dx), a, N)
+            k_gw_update(*U, self.U0, self.D, self.W, G[0], G[1], G[2], Q, float(dt), float(c0), float(c1), N)
+            h._apply_density_floor(w)
+
+
 class CpuHydro:
     """Work arrays and kernel calls of Hydro3D.step on the CPU (closed or open bottom), MUSCL-Hancock or WENO5-Z."""
 
@@ -2019,7 +2398,7 @@ class CpuHydro:
         h = self.h
         rho, mx, my, mz, E = self._cons()
         k_prim(rho, mx, my, mz, E, self.W, float(h.e_floor))
-        k_ghost(self.W, self.g, self.dz, h.nz, h.nx, h.ny, self.tlP, *self.ea)
+        k_ghost(self.W, self.g, self.dz, h.nz, h.nx, h.ny, self.tlP, self.tG, *self.ea)
         if h.bottom == "open":                  # open bottom (= hydro.open_bottom_ghosts, gpu_hydro 'hyd_open_bottom')
             k_open_flux(self.W, self.MF, self.ob_damp, h.nx, h.ny)
             k_open_bottom(self.W, self.MF, float(np.sum(np.maximum(self.MF, 0.0))), float(-np.sum(np.minimum(self.MF, 0.0))),
@@ -2268,6 +2647,26 @@ def raycast_volume(vol_a: np.ndarray, vol_b: np.ndarray, mode_int: int, z0_frac:
                      np.ascontiguousarray(aspect, dtype=np.float64),
                      float(u0), float(du), float(v0), float(dv),
                      float(bg_rgb[0]), float(bg_rgb[1]), float(bg_rgb[2]), out)
+    return out
+
+
+def raycast_isotherms(vol_lnT: np.ndarray, iso_vals: np.ndarray, col_rgb: np.ndarray, alphas: np.ndarray,
+                      W: int, H: int, n_steps: int, right: np.ndarray, up: np.ndarray, fwd: np.ndarray,
+                      aspect: np.ndarray, u0: float, du: float, v0: float, dv: float,
+                      bg_rgb: tuple) -> np.ndarray:
+    """Fast compiled trilinear isosurface ray-caster (Numba @njit with early ray termination)."""
+    vt = np.ascontiguousarray(vol_lnT, dtype=np.float32)
+    iv = np.ascontiguousarray(iso_vals, dtype=np.float32)
+    cr = np.ascontiguousarray(col_rgb, dtype=np.float32)
+    al = np.ascontiguousarray(alphas, dtype=np.float32)
+    out = np.empty((int(H), int(W), 3), dtype=np.float32)
+    k_raycast_isotherms(vt, iv, cr, al, int(n_steps),
+                        np.ascontiguousarray(right, dtype=np.float64),
+                        np.ascontiguousarray(up, dtype=np.float64),
+                        np.ascontiguousarray(fwd, dtype=np.float64),
+                        np.ascontiguousarray(aspect, dtype=np.float64),
+                        float(u0), float(du), float(v0), float(dv),
+                        float(bg_rgb[0]), float(bg_rgb[1]), float(bg_rgb[2]), out)
     return out
 
 

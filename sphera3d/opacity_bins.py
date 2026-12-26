@@ -197,11 +197,13 @@ def _wl_min_nm(teff: float) -> float:
 def _cache_key(cfg, opacity_logT=None, opacity_logP=None, planck_logT=PLANCK_LOGT_DEFAULT) -> str:
     """Key of the binned opacity table (the default ranges give the same key as before the ranges became
     automatic, so existing caches stay valid)."""
+    from sphera.version import PHYSICS_VERSION
+
     lT = cfg.opacity_logT if opacity_logT is None else tuple(opacity_logT)
     lP = cfg.opacity_logP if opacity_logP is None else tuple(opacity_logP)
     items = (cfg.teff, cfg.logg, cfg.m_h, cfg.alpha_m, cfg.c_m, cfg.o_m, cfg.vmicro, cfg.mass_msun,
              tuple(cfg.molecules), cfg.resolving_power, tuple(cfg.bin_edges), cfg.c12_c13, cfg.o16_o18,
-             lT, lP, "binned_v1")
+             lT, lP, "binned_v1", PHYSICS_VERSION)
     items = items + _alpha_item(cfg)
     if tuple(planck_logT) != PLANCK_LOGT_DEFAULT:
         items = items + (tuple(planck_logT),)
@@ -220,8 +222,11 @@ def _alpha_item(cfg) -> tuple:
 
 def _ref_key(cfg) -> str:
     """Key of the 1D reference model (stellar parameters only)."""
+    from sphera.version import PHYSICS_VERSION
+
     items = (cfg.teff, cfg.logg, cfg.m_h, cfg.alpha_m, cfg.c_m, cfg.o_m, cfg.vmicro, cfg.mass_msun,
-             tuple(cfg.molecules), cfg.resolving_power, cfg.c12_c13, cfg.o16_o18, "reference_v1") + _alpha_item(cfg)
+             tuple(cfg.molecules), cfg.resolving_power, cfg.c12_c13, cfg.o16_o18, "reference_v1",
+             PHYSICS_VERSION) + _alpha_item(cfg)
     if getattr(cfg, "solar_abundances", "gas07") != "gas07":   # default GAS07: same key as before the option
         items = items + (cfg.solar_abundances,)
     src = repr(items)

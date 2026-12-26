@@ -65,6 +65,7 @@ from typing import Dict, List, Optional
 import numpy as np
 
 SIGMA_SB = 5.670374419e-5
+TAU_SUBSTEPS = 4                  # opacity look-ups per layer for tau_Ross (BoxSampler.log_tau_3d)
 LOG_TAU_LEVELS = (-4.0, -2.0, -1.0, 0.0, 1.0, 2.0)
 
 # criteria: key -> label (pages and report)
@@ -99,6 +100,30 @@ def autocorr_samples(y) -> float:
     return min(s, float(n))
 
 
+def mean_error(y) -> float:
+    """Standard error of the mean of the correlated series y. The scatter and the autocorrelation measured within the
+    window miss the variance of the window mean itself, which matters when only a few independent samples fit in:
+    that variance is added back to both (self-consistently). Until 2026-12-25 it was left out and the linear trend was
+    removed before the autocorrelation: errors too small by ~20% (correlation time 1/8 of the window) and more."""
+    y = np.asarray(y, dtype=np.float64)
+    y = y[np.isfinite(y)]
+    n = len(y)
+    if n < 4:
+        return float("nan")
+    y = y - y.mean()
+    f = np.fft.rfft(y, 2 * n)
+    c = np.fft.irfft(f * np.conj(f), 2 * n)[:max(n // 2, 2)] / (n - np.arange(max(n // 2, 2)))
+    if not c[0] > 0.0:
+        return 0.0
+    vm = 0.0                                                # variance of the mean
+    for _ in range(6):
+        r = (c + vm) / (c[0] + vm)
+        neg = np.nonzero(r[1:] <= 0.0)[0]
+        m = int(neg[0]) + 1 if len(neg) else len(r)
+        vm = (c[0] + vm) * min(1.0 + 2.0 * float(np.sum(r[1:m])), 0.5 * n) / n
+    return math.sqrt(vm)
+
+
 def series_stats(t, y) -> Dict[str, float]:
     """Mean, scatter, independent samples, error of the mean, linear drift across the window (with its error) and
     the difference of the means of the two halves (with its error) of the series y(t)."""
@@ -117,9 +142,13 @@ def series_stats(t, y) -> Dict[str, float]:
     std = float(np.std(y))
     std_r = float(np.std(res))
     n_eff = max(1.0, n / autocorr_samples(res))
+    sem = mean_error(y)
+    if not math.isfinite(sem):
+        sem = std / math.sqrt(n_eff)
     h = n // 2
     m1, m2 = float(np.mean(y[:h])), float(np.mean(y[h:]))
-    return {"n": n, "mean": float(np.mean(y)), "std": std, "n_eff": n_eff, "sem": std / math.sqrt(n_eff),
+    return {"n": n, "mean": float(np.mean(y)), "std": std, "sem": sem,
+            "n_eff": min(float(n), max(1.0, (std / sem) ** 2)) if sem > 0.0 else n_eff,
             "drift": float(b * W), "drift_err": std_r * math.sqrt(12.0 / n_eff),
             "halves": m2 - m1, "halves_err": 2.0 * std_r / math.sqrt(n_eff)}
 
@@ -204,27 +233,45 @@ class BoxSampler:
         s = ((1.0 - fx) * ((1.0 - fy) * t[i, j] + fy * t[i, j + 1]) + fx * ((1.0 - fy) * t[i + 1, j] + fy * t[i + 1, j + 1]))
         return xp.nanmean(s, axis=(1, 2))
 
-    def log_tau_3d(self, rho, T, P, chi, S):
-        """Calibrated log10(tau_Ross) on the full 3D interior grid (nz, nx, ny), decreasing with k (upwards)."""
+    def _kappa_ross(self, rho, T, P, chi, S):
+        """Calibrated Rosseland opacity [cm^2/g] of the bins (chi = rho kappa_b, S = B_b(T)), arrays of any shape."""
         xp = self.xp
-        nb = chi.shape[0]
         xB = xp.clip((xp.log10(xp.maximum(T, 1.0) * 1.001) - self.lT_B0) * self.lT_Bdxi, 0.0, self.nTB - 1.000001)
         iB = xB.astype(xp.int64)
         fB = xB - iB
         num = xp.zeros_like(T)
         den = xp.zeros_like(T)
-        for b in range(nb):                                # Rosseland mean of the bins, one bin at a time
+        for b in range(chi.shape[0]):                      # Rosseland mean of the bins, one bin at a time
             lnb = self.lnB[b]
             dB = xp.maximum(xp.exp((1.0 - fB) * lnb[iB] + fB * lnb[iB + 1]) - S[b], 0.0)
             num += dB
             den += dB * rho / xp.maximum(chi[b], 1e-300)
         kap = xp.where(num > 0.0, num / xp.maximum(den, 1e-300),
                        xp.mean(chi, axis=0) / xp.maximum(rho, 1e-300))
-        kap = kap * xp.exp(xp.interp(xp.log(xp.maximum(P, 1e-300)), self.corr[0], self.corr[1]))
+        return kap * xp.exp(xp.interp(xp.log(xp.maximum(P, 1e-300)), self.corr[0], self.corr[1]))
+
+    def log_tau_3d(self, rho, T, P, chi, S):
+        """Calibrated log10(tau_Ross) on the full 3D interior grid (nz, nx, ny), decreasing with k (upwards).
+
+        Between two cells ln T, ln P and ln rho are linear in z, with the opacity looked up at TAU_SUBSTEPS steps, as in
+        the radiative transfer (ray_tables.py). With the plain trapezoid (until 2026-12-25) the opaque cell below the
+        steep front of a giant counted for half of the step above it: tau = 1 too high up, in gas ~60 K too cool."""
+        xp = self.xp
+        nz = T.shape[0]
+        kap = self._kappa_ross(rho, T, P, chi, S)
         kr = kap * rho
         tau = xp.empty_like(kr)
         tau[-1] = kap[-1] * P[-1] / self.g_top
-        d = 0.5 * (kr[:-1] + kr[1:]) * self.dzc_d
+        d = 0.5 * (kr[:-1] + kr[1:])
+        for k0 in range(0, nz - 1, 16):                    # blocks of layers: small arrays on the GPU
+            a, b = slice(k0, min(k0 + 16, nz - 1)), slice(k0 + 1, min(k0 + 17, nz))
+            lT0, lP0, lr0 = xp.log(T[a]), xp.log(P[a]), xp.log(rho[a])
+            dT, dP, dr = xp.log(T[b]) - lT0, xp.log(P[b]) - lP0, xp.log(rho[b]) - lr0
+            for j in range(1, TAU_SUBSTEPS):
+                f = j / TAU_SUBSTEPS
+                Ts, Ps, rs = xp.exp(lT0 + f * dT), xp.exp(lP0 + f * dP), xp.exp(lr0 + f * dr)
+                d[a] += rs * self._kappa_ross(rs, Ts, Ps, rs[None] * self.opa.kappa(xp, Ts, Ps), self.opa.planck(xp, Ts))
+        d *= self.dzc_d / TAU_SUBSTEPS
         tau[:-1] = tau[-1][None] + xp.cumsum(d[::-1], axis=0)[::-1]
         return xp.log10(xp.maximum(tau, 1e-300))
 
@@ -326,6 +373,8 @@ class RelaxTracker:
         self.avg_z_tol = None                               # [cm] allowed |mean z(tau_Ross = 1)| (box, re-centring on)
         self.avg_t0 = self.avg_n0 = float("nan")            # start of the phase: time, turnovers
         self.avg_moved = False                              # the first test failed: the window moves along
+        self.fixed_window = (None if cfg.run_until_relaxed else      # a run of fixed length: its Teff averaging window
+                             ((1.0 - float(cfg.teff_average_fraction)) * float(cfg.t_end), float(cfg.t_end)))
         self.t: List[float] = []
         self.scal: Dict[str, List[float]] = {}
         self.prof: Dict[str, List[np.ndarray]] = {}
@@ -377,6 +426,16 @@ class RelaxTracker:
     def averaging(self) -> bool:
         """The model was relaxed and the run is in its averaging phase."""
         return self.avg_turn > 0.0 and math.isfinite(self.avg_n0)
+
+    def averaging_window(self):
+        """(t0, t1) [s] of the time average as known so far, for the plots: the last teff_average_fraction of a run of
+        fixed length, else the averaging phase up to now; None before it."""
+        if self.fixed_window is not None:
+            return self.fixed_window
+        if not self.averaging:
+            return None
+        t0, t1 = self.trailing_window(self.avg_turn)
+        return max(t0, self.avg_t0), t1
 
     def averaging_done(self) -> float:
         """Turnovers since the start of the averaging phase."""
@@ -834,6 +893,7 @@ _RX_PLUM = "#7D3C98"
 _RX_OK = "#1E8449"
 _RX_WIN = "#64748B"
 _RX_PALETTE = (_RX_RED, "#E67E22", _RX_NAVY, _RX_BLUE, _RX_PLUM, _RX_TEAL, "#D81B60", "#6D4C41", "#2E7D32")
+_RX_STYLES = ("-", "-", "-", "--", "-", "-", "--", ":", ":")
 
 
 def _grid_axes(fig, nrows, ncols, top=7.55, bottom=0.62, left=0.92, right=15.65, hgap=0.75, vgap=0.5):
@@ -855,7 +915,7 @@ def _legend(ax, fontsize=9.5, loc="best", compact=False, **kw):
     if n:
         ncol = kw.pop("ncol", max(1, math.ceil(n / LEGEND_MAX_ROWS)))
         ax.legend(fontsize=fontsize, loc=loc, ncol=ncol, frameon=True, framealpha=0.92,
-                  columnspacing=0.6 if compact else 1.0, handlelength=1.1 if compact else 1.6,
+                  columnspacing=0.6 if compact else 1.0, handlelength=1.9 if compact else 1.8,
                   handletextpad=0.4 if compact else 0.7, borderaxespad=0.35, **kw)
 
 
@@ -897,8 +957,9 @@ def _metric_plot(ax, d, unit_s, keys=None):
             continue
         y = np.asarray(d["metrics"][k], dtype=np.float64)
         y = np.where(np.isfinite(y) & (y > 0), y, np.nan)
-        ax.plot(mt, y, lw=1.5, color=_RX_PALETTE[i % len(_RX_PALETTE)],
-                ls="-" if i < len(_RX_PALETTE) else "--", label=f"{label}: {_ratio_str(d, k)}")
+        ls = _RX_STYLES[i] if i < len(_RX_STYLES) else "-."
+        ax.plot(mt, y, lw=1.7 if ls == ":" else 1.5, color=_RX_PALETTE[i % len(_RX_PALETTE)],
+                ls=ls, label=f"{label}: {_ratio_str(d, k)}")
     ax.set_yscale("log")
     ax.set_ylim(1e-2, 2e2)
 
@@ -1041,6 +1102,29 @@ def _recent_mean(y) -> float:
     return float("nan")
 
 
+def _hold_to_frame_time(d: dict, t: float) -> dict:
+    """page_data with all time series continued to the frame time t with their last sample (samples can be further
+    apart than the frames: the time axes then advanced only every 2-3 frames)."""
+    ts = np.asarray(d["t"], dtype=np.float64)
+    if not len(ts) or not t > ts[-1]:
+        return d
+
+    def hold(a, end=None):
+        a = np.asarray(a, dtype=np.float64)
+        return np.append(a, a[-1] if end is None else end) if len(a) else a
+
+    out = dict(d)
+    out["t"], out["metric_t"] = hold(d["t"], t), hold(d["metric_t"], t)
+    for k in ("n_turn", "t_turn", "teff_win", "flux_inst"):
+        if k in d:
+            out[k] = hold(d[k])
+    for k in ("scal", "metrics"):
+        out[k] = {n: hold(v) for n, v in d[k].items()}
+    if d["window"][1] >= ts[-1] > 0.0:                      # shaded test window: up to now
+        out["window"] = (d["window"][0], t)
+    return out
+
+
 def render_relax_page(path: str, page: int, d: dict, t: float, title: str, width: int, height: int,
                       t_unit_s: float, t_unit: str, subtitle: str = "") -> None:
     """One relaxation page (page 1..n_pages) at time t."""
@@ -1053,6 +1137,7 @@ def render_relax_page(path: str, page: int, d: dict, t: float, title: str, width
 
     with plt.rc_context(_rc_theme(dark=False, font_size=11.0)):
         fig, dpi = _canvas(width, height, facecolor=_RX_BG)
+        d = _hold_to_frame_time(d, t)
         tt = np.asarray(d["t"], dtype=np.float64) / t_unit_s
         mt = np.asarray(d["metric_t"], dtype=np.float64) / t_unit_s
         S = d["scal"]

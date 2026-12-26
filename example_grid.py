@@ -17,7 +17,8 @@ Tables are kept between models (``reuse_tables=True``) and their on-disk caches 
 the script (or extending the grid) reuses everything already built. Between models the kept tables release their
 RAM (atomic cells go back to the on-disk cell cache, GPU-staged molecular tables keep only their VRAM copy), so the
 grid needs no more memory per model than a single example.py run. Models whose .atm and .mod files already exist
-are skipped (``skip_existing``), and a failed model is reported and skipped without stopping the grid.
+are skipped (``skip_existing``) unless an older version of SPHERA's physics made them (``recompute_outdated``), and a
+failed model is reported and skipped without stopping the grid.
 """
 
 import math
@@ -45,7 +46,9 @@ if cpu_cores is not None:
 from sphera import (  # noqa: E402
     calculate_model_atmosphere,
     clear_reused_tables,
+    PHYSICS_VERSION,
     default_output_stem,
+    output_physics_version,
     resolve_output_dir,
 )
 
@@ -80,6 +83,7 @@ resolving_power = 20000.0      # Opacity-sampling spectral resolution (10000.0 f
 n_layers = 72                  # Depth layers in tau_Ross [-6.875, +2.0]: 72 (standard) or 144 (2x finer)
 use_gpu = True                 # Set False for CPU-only mode (uses cpu_cores threads)
 make_detailed_plots = True    # Save a multi-page diagnostic PDF per model (adds time per model)
+recompute_outdated = True     # Recompute (overwrite) existing models made by another version of SPHERA's physics (see their .log)
 skip_existing = True           # Skip models whose .atm and .mod already exist in output_dir (resume an interrupted grid)
 
 # Available ExoMol molecules (31 total):
@@ -144,11 +148,16 @@ def main() -> None:
         label = (f"Teff={teff:.0f} K, logg={logg:+.2f}, [M/H]={m_h:+.2f}, [a/M]={alpha_m:+.2f}, [C/M]={c_m:+.2f}"
                  + ("" if o_m is None else f", [O/M]={o_m:+.2f}"))
         stem = default_output_stem(teff, logg, m_h, alpha_m, c_m, o_m, vmicro, c12_c13, alpha_mlt,
-                                   resolving_power, n_layers, solar_abundances=solar_abundances)
+                                   resolving_power, n_layers, solar_abundances=solar_abundances,
+                                   mass_msun=mass_msun, geometry=geometry, O16_O18=o16_o18, molecules=molecules)
         if skip_existing and all(os.path.exists(os.path.join(out_dir, stem + ext)) for ext in (".atm", ".mod")):
-            skipped += 1
-            print(f"[GRID] ({idx}/{len(models)}) {label}: output exists, skipped")
-            continue
+            made_by = output_physics_version(os.path.join(out_dir, stem))
+            old = "" if made_by == PHYSICS_VERSION else f"physics version {made_by or 'unknown (before 2026-12-25, or its run did not finish)'}, now {PHYSICS_VERSION}"
+            if not (old and recompute_outdated):
+                skipped += 1
+                print(f"[GRID] ({idx}/{len(models)}) {label}: output exists, skipped" + (f" (NOTE: {old})" if old else ""))
+                continue
+            print(f"[GRID] ({idx}/{len(models)}) {label}: output exists but is outdated ({old}), recomputing")
 
         print(f"[GRID] ({idx}/{len(models)}) Running {label} ...")
         t0 = time.perf_counter()

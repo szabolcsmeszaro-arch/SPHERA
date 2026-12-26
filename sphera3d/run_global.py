@@ -172,10 +172,10 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
     e_th_c = 1.5 * float(P_c[0]) / rho_c                       # thermal energy per gram at the centre (scale)
     hydro = HydroGlobal(xp, eos_dev, N, dx, smp, GM, r0, rho_floor, cfg.cfl, r_core=r0,
                         adiabat=adiabat_e_of_rho(eos_tab, prof["s_core"]), t_relax=t_relax, t_drag=t_drag,
-                        self_gravity=sg, GM_point=prof["GM_point"])
-    if cfg.hydro_scheme != "muscl":
-        print(f"[3D] Note: hydro_scheme = '{cfg.hydro_scheme}' is implemented for the box-in-a-star model only; the "
-              "star-in-a-box model uses MUSCL-Hancock + HLLC")
+                        self_gravity=sg, GM_point=prof["GM_point"], scheme=cfg.hydro_scheme)
+    print("[3D] Hydrodynamics: " + ("WENO5-Z reconstruction + HLLC-LM fluxes + SSP-RK3 (hydro_scheme = 'weno5')"
+                                    if cfg.hydro_scheme == "weno5" else
+                                    "MUSCL-Hancock + HLLC (hydro_scheme = 'muscl')"))
     print(f"[3D] Gravity: " + (f"self-gravity of the gas (monopole, updated every step) + a point mass of "
           f"{prof['GM_point'] / GM * cfg.mass_msun:.4g} Msun for the unresolved core" if sg else
           f"point mass of {cfg.mass_msun:g} Msun (the gas does not gravitate)") + f", smoothed inside ~{r0 / R1:.2g} R1")
@@ -416,6 +416,7 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
         nonlocal frame
         rho, vx, vy, vz, T = prims[0], prims[1], prims[2], prims[3], prims[6]
         hist_now = {k: np.array(v, dtype=np.float64) for k, v in hist.items()}
+        hist_now["avg_window"] = tracker.averaging_window()
         if cfg.plot_on("frames"):                                     # cfg.plots: which plots are drawn
             cc = smp["centres"][NGG:NGG + N]
             X, Z = cc[:, None], cc[None, :]
@@ -483,6 +484,7 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
 
     E_core_prev, dt_prev = 0.0, 0.0
     t_ctrl = 8.0 * t_dyn          # integral time of the luminosity controller
+    t_ctrl_limit, ctrl_warned = 0.0, False      # time the controller spent at the limit of the core shift
     # radiated L smoothed over t_dyn / 2 (luminosity controller); on a restart from the last recorded value, not 0
     L_rad_s = (float(hist["L_ratio"][-1]) * L_in if restart_from and hist.get("L_ratio")
                and math.isfinite(float(hist["L_ratio"][-1])) else 0.0)
@@ -550,6 +552,13 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
                 # heat that downflows bring), too low -> hotter; bounded to +-50% of the central thermal energy
                 hydro.de_core = min(max(hydro.de_core + (dt / t_ctrl) * (L_in - L_rad_s) / L_in * e_th_c,
                                         -0.5 * e_th_c), 0.5 * e_th_c)
+                if abs(hydro.de_core) >= 0.499 * e_th_c:
+                    t_ctrl_limit += dt
+                    if not ctrl_warned and t_ctrl_limit > 0.5 * t_dyn:
+                        print(f"[3D] WARNING: the core shift is at its limit ({hydro.de_core / e_th_c:+.2f} of the central "
+                              f"thermal energy) while the star radiates {L_rad_s / L_in:.2f} L: the controller cannot bring "
+                              f"this model to the requested Teff. It has settled on another luminosity, not on the input star")
+                        ctrl_warned = True
             hist["de_core"].append(hydro.de_core / e_th_c)
             if tracker.due(t):                        # relaxation sample (latest history entry + shell profiles)
                 sh_prof = shell_profiles(prims, Q_eff, L_out) if extra_ext is not None else None
@@ -656,13 +665,13 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
                              cfg.video_fps, cfg.video_crf, f"{pre}_*.png")
             if v:
                 extra_mp4[key] = v
-        try:                                         # MARCS / ATLAS9 files of the shell-averaged 3D model
+        try:                                         # MARCS / ATLAS9 files of the averaged 3D model
             from .export1d import export_global
             avg1d = export_global(cfg, out, snap_dir, ref, opa, abund, eos_solver, GM, prof["GM_point"], dx,
                                   L_mean * L_in, alpha_env)
         except Exception as exc:                     # never lose a finished run over the 1D files
             avg1d = {"error": f"{type(exc).__name__}: {exc}"}
-        from .compare1d import structure_plot        # page 1 of the 1D PDF with the shell average drawn over it
+        from .compare1d import structure_plot        # page 1 of the 1D PDF with the 3D average drawn over it
         struct_png = (structure_plot(out, cfg, ref, avg1d, eos_solver, teff_mean, teff_std, "star-in-box",
                                      frame_subtitle) if cfg.plot_on("structure_1d_vs_3d") else "")
         if isinstance(avg1d, dict):
@@ -670,6 +679,7 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
         summary = {
             "run_name": cfg.run_name,
             "model_type": "star-in-box",
+            "hydro_scheme": cfg.hydro_scheme,
             "rt_ray_sampling": cfg.rt_ray_sampling,
             "rt_substeps": int(cfg.rt_substeps),
             "teff_3d_K": round(teff_mean, 2),
@@ -699,6 +709,7 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
             "gas_mass_start_Msun": mass0 / M_SUN_G,
             "mixing_length_alpha_start": alpha_env,
             "core_adiabat_shift_final_fraction_of_central_e_th": hydro.de_core / e_th_c,
+            "time_at_core_shift_limit_s": t_ctrl_limit,
             "grid": [N, N, N], "box_side_R1": 2 * half / R1, "dx_over_Hp": dx / Hp, "core_radius_R1": r0 / R1,
             "t_dyn_s": t_dyn, "t_end_s": t, "steps": step, "frames": frame,
             "wall_time_s": round(time.time() - t_wall0, 1), "backend": backend_desc, "video": mp4,
@@ -716,6 +727,9 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
               f"{t / t_unit_s:.4g} {t_unit}; 1D nominal Teff {cfg.teff:.0f} K)")
         print(f"[3D] Continuum photosphere (tau = 1 of the deepest-forming bin, shell average): R_c/R1 = {Rc_mean:.4f}, "
               f"Teff_c = (L / 4 pi sigma R_c^2)^1/4 = {teffc_mean:.1f} +/- {teffc_std:.1f} K")
+        if t_ctrl_limit > 0.0:
+            print(f"[3D] {'WARNING: ' if t_ctrl_limit > 0.05 * t else ''}The core shift was at its limit for "
+                  f"{100 * t_ctrl_limit / max(t, 1e-300):.0f}% of the run: Teff(3D) is then a result, not the input Teff")
         print(f"[3D] Energy radiated / supplied by the core over the run: "
               f"{summary['energy_radiated_over_supplied_by_core']:.4f}; mass in "
               f"the box {100 * summary['mass_in_box_change_fraction']:+.3f}% (density floor added "
@@ -728,7 +742,8 @@ def run_global(cfg_user, ref, spec, ref_states, abund, eos_solver, xp: Any, on_g
         if extra_mp4:
             used_dirs = ", ".join(extra_dirs[k] for k in extra_mp4)
             print(f"[3D] Extra diagnostic frames: {used_dirs}\n[3D] Extra videos: " + ", ".join(extra_mp4.values()))
-        from .run import _print_1d_files
+        from .run import _print_1d_files, _print_velocities
+        _print_velocities(avg1d, cfg.vmicro)
         _print_1d_files(avg1d)
         if struct_png:
             print(f"[3D] 1D vs 3D structure plot: {struct_png}")

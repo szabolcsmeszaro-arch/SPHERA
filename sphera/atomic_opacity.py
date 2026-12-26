@@ -915,6 +915,7 @@ def _compute_hydrogen_grid_numba(
             # Doppler-equivalent temperature T_D = T + m_H * xi^2 / (2 k) (same v_D as sqrt(2kT/m_H + xi^2)),
             # blended back to the true-T table within ~8 Doppler widths so Stark wings keep thermal T.
             use_dop = v_micro2 > 0.0
+            T_dop = T
             jt_d = jt
             wt_d = wt
             if use_dop:
@@ -995,6 +996,14 @@ def _compute_hydrogen_grid_numba(
             )
             dIdnu_0 = math.exp(ln_p_c) if ln_p_c > -700.0 else 0.0
             dnu_eff = dnu_D if dIdnu_0 <= 0.0 else max(dnu_D, inv_sqrt_pi / dIdnu_0)
+            # Lower limit of the profile: a Doppler profile convolved with any symmetric Stark profile S obeys
+            # P(v) = int S(u) G(v - u) du >= P(0) exp(-v^2), v = dnu / dnu_D (the factor under the integral is
+            # cosh(2 v u) >= 1). At low n_e the tables sample the Doppler core with only a few points (gaps up to a
+            # factor 4 in dnu) and lie far below this limit between them, so the ln-ln interpolation in dnu and at fixed
+            # dnu / F0 in n_e lost up to 30% of the area of H alpha (until 2026-12-25). P(0) of a Doppler core goes as
+            # T_D^-1/2: corrected for its ln-linear interpolation in T, by its Doppler fraction P(0) sqrt(pi) dnu_D.
+            lnT_nodes = (1.0 - wt_d) * math.log(sh_temps_flat[t0_off + jt_d]) + wt_d * math.log(sh_temps_flat[t0_off + jt_d + 1])
+            ln_floor0 = ln_p_c + min(1.0, dIdnu_0 * dnu_D / inv_sqrt_pi) * 0.5 * (lnT_nodes - math.log(T_dop))
             a_eff = gam_self * inv_4pi / dnu_eff
             coeff_eff = prefac_voigt * n_div_u * gf * occ / dnu_eff
 
@@ -1075,6 +1084,9 @@ def _compute_hydrogen_grid_numba(
                             lnd1 = (1.0 - wne) * ((1.0 - wt_d) * sh_ln_prof_flat[d100] + wt_d * sh_ln_prof_flat[d100 + 1]) + wne * ((1.0 - wt_d) * sh_ln_prof_flat[d110] + wt_d * sh_ln_prof_flat[d110 + 1])
                             lnp_dop = (1.0 - wx) * lnd0 + wx * lnd1 - dln_f0_hi
                             lnp = w_core * lnp_dop + (1.0 - w_core) * lnp
+                    lnp_floor = ln_floor0 - (dnu_abs / dnu_D) ** 2
+                    if lnp_floor > lnp:
+                        lnp = lnp_floor
                     dIdnu = math.exp(lnp) if lnp > -700.0 else 0.0
                     val = amp * dIdnu
                     v_abs = abs(nu_k - nu0)
@@ -1558,7 +1570,7 @@ def _compute_alkali_resonance_grid_numba(
     return kappa_alk
 
 
-_ATOMIC_OS_CACHE_TAG = "v19_invT76_50k_logP51m7_shv5f0norm_shvmic_abo2_grnorm_tb09br_hooper_ag66_alkalihe_cowtm05_cutrel1e-4"
+_ATOMIC_OS_CACHE_TAG = "v20_hcore_invT76_50k_logP51m7_shv5f0norm_shvmic_abo2_grnorm_tb09br_hooper_ag66_alkalihe_cowtm05_cutrel1e-4"
 # Atomic/H line cut-off as a fraction of the local continuum absorption kappa_c(lambda) of each (T, P) cell
 LINE_CUTOFF_REL_CONT = 1.0e-4
 
